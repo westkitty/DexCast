@@ -1,6 +1,8 @@
 package com.westkitty.dexcast.tablet
 
 import android.media.MediaCodec
+import android.media.MediaCodecInfo
+import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.util.Log
 import android.view.Surface
@@ -63,6 +65,8 @@ class VideoDecoder(
     @Volatile var width = 0; private set
     @Volatile var height = 0; private set
     var errors = 0; private set
+    /** Name of the hardware decoder actually used, for the overlay (e.g. c2.qti.hevc.decoder). */
+    @Volatile var codecName = ""; private set
 
     fun start() {
         val f = MediaFormat.createVideoFormat(mime, maxWidth, maxHeight)
@@ -73,7 +77,8 @@ class VideoDecoder(
         f.setInteger(MediaFormat.KEY_MAX_HEIGHT, maxHeight)     // being shown can change size
         f.setInteger("vendor.qti-ext-dec-low-latency.enable", 1)
         f.setInteger("vendor.qti-ext-dec-picture-order.enable", 1)
-        val c = MediaCodec.createDecoderByType(mime)
+        val c = pickDecoderName(mime)?.let { MediaCodec.createByCodecName(it) } ?: MediaCodec.createDecoderByType(mime)
+        codecName = c.name
         c.configure(f, surface, null, 0)
         c.start()
         mc = c
@@ -157,5 +162,24 @@ class VideoDecoder(
         }
     }
 
-    companion object { private const val TAG = "DexCastDecoder" }
+    companion object {
+        private const val TAG = "DexCastDecoder"
+
+        /**
+         * Prefers a hardware decoder that advertises FEATURE_LowLatency (Qualcomm also ships
+         * dedicated "...low_latency" variants), then any hardware decoder, else the platform default.
+         */
+        fun pickDecoderName(mime: String): String? = try {
+            val all = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.filter { info ->
+                !info.isEncoder && info.supportedTypes.any { it.equals(mime, ignoreCase = true) } &&
+                    info.isHardwareAccelerated && !info.isAlias
+            }
+            fun lowLatency(i: MediaCodecInfo) = try {
+                i.getCapabilitiesForType(mime).isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency)
+            } catch (_: Exception) { false }
+            (all.firstOrNull { it.name.contains("low_latency") }
+                ?: all.firstOrNull { lowLatency(it) }
+                ?: all.firstOrNull())?.name
+        } catch (e: Exception) { Log.w(TAG, "codec list failed", e); null }
+    }
 }

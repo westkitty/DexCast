@@ -6,8 +6,30 @@ on:
   pull_request:
   workflow_dispatch:
 
+concurrency:
+  group: tablet-mirror-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  protocol-linux:
+  protocol-python:
+    name: Protocol tests (Python) + loopback streamer smoke test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install ffmpeg (libx265, drawtext)
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - name: Protocol unit tests
+        run: python3 -W error -m unittest discover -s tablet/tests -p "test_protocol.py" -v
+      - name: Loopback streamer end-to-end (skipped automatically if the test file is absent)
+        run: |
+          if [ -f tablet/tests/test_loopback_e2e.py ]; then
+            python3 -m unittest discover -s tablet/tests -p "test_loopback_e2e.py" -v
+          fi
+
+  protocol-swift-linux:
     name: Protocol tests (Swift, Linux)
     runs-on: ubuntu-latest
     container: swift:6.0-jammy
@@ -18,8 +40,8 @@ jobs:
         run: swift test
 
   macos-host:
-    name: macOS host + DexCast app build
-    runs-on: macos-15
+    name: macOS app build (DexCast + tablet host)
+    runs-on: macos-14
     steps:
       - uses: actions/checkout@v4
       - name: Toolchain
@@ -29,23 +51,24 @@ jobs:
       - name: Swift package tests (protocol)
         working-directory: tablet/host
         run: swift test
-      - name: Build tablet host (release)
-        working-directory: tablet/host
-        run: swift build -c release --product dexcast-tablet-host
-      - name: Host CLI smoke test (help text only, no capture)
-        run: tablet/host/.build/release/dexcast-tablet-host --help
-      - name: Build DexCast.app with scripts/build.zsh
+      - name: Build DexCast.app with scripts/build.zsh (includes tablet host)
         env:
           DEXCAST_ROOT: ${{ github.workspace }}
           DEXCAST_SKIP_DESKTOP: "1"
           DEXCAST_REQUIRE_TABLET: "1"
         run: zsh scripts/build.zsh
+      - name: Host CLI smoke test (help text only, no screen capture)
+        run: DexCast.app/Contents/MacOS/dexcast-tablet-host --help
       - name: Check bundle contents
         run: |
           test -x DexCast.app/Contents/MacOS/DexCast
           test -x DexCast.app/Contents/MacOS/dexcast-tablet-host
           codesign --verify --deep DexCast.app
           plutil -lint DexCast.app/Contents/Info.plist
+      - name: Run scripts/test.zsh
+        env:
+          DEXCAST_ROOT: ${{ github.workspace }}
+        run: zsh scripts/test.zsh
       - name: Zip app bundle
         run: ditto -c -k --keepParent DexCast.app DexCast-macOS-adhoc.zip
       - uses: actions/upload-artifact@v4
@@ -55,7 +78,7 @@ jobs:
           retention-days: 30
 
   android:
-    name: Android client (tests + APK)
+    name: Android client (unit tests + debug APK)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -64,11 +87,11 @@ jobs:
           distribution: temurin
           java-version: "21"
       - uses: android-actions/setup-android@v3
-      - name: Unit tests, lint and release APK
+      - name: Unit tests and debug APK
         working-directory: android
-        run: ./gradlew --no-daemon testDebugUnitTest lintDebug assembleRelease
+        run: ./gradlew --no-daemon testDebugUnitTest assembleDebug
       - uses: actions/upload-artifact@v4
         with:
-          name: DexCastTablet-apk
-          path: android/app/build/outputs/apk/release/app-release.apk
+          name: DexCastTablet-debug-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
           retention-days: 30

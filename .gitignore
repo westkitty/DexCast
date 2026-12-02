@@ -36,3 +36,7 @@ android/build/
 android/app/build/
 android/local.properties
 android/.kotlin/
+
+# Python caches (tablet/tools, tablet/tests)
+__pycache__/
+*.pyc

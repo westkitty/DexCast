@@ -94,12 +94,14 @@ final class DisplayPipeline: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
-    /// Ask for an IDR frame now. If the screen is idle (ScreenCaptureKit sends no new
-    /// frames), the last captured image is re-encoded so the tablet gets a picture at once.
+    /// Ask for an IDR frame now. Uses kVTEncodeFrameOptionKey_ForceKeyFrame on the running
+    /// session (no encoder restart), so recovery after packet loss costs one frame.
+    /// If the screen is idle (ScreenCaptureKit sends no new frames), the last captured
+    /// image is re-encoded so the tablet gets a picture at once.
     func requestKeyframe() {
         queue.async {
             let now = HostClock.nowUs()
-            if now - self.lastKeyframeRequestUs < 50_000 { return }   // coalesce bursts
+            if now - self.lastKeyframeRequestUs < 20_000 { return }   // coalesce duplicate requests within one frame
             self.lastKeyframeRequestUs = now
             self.forceKeyframe = true
             if let pb = self.lastPixelBuffer { self.encode(pb, captureUs: now) }

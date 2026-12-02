@@ -106,9 +106,10 @@ class Reassembler(val stream: Int) {
     var framesLost = 0; private set
     var fragmentsRecovered = 0; private set
 
-    fun reset() { pending.clear(); lastDelivered = null; waitingForKeyframe = true }
+    @Synchronized fun reset() { pending.clear(); lastDelivered = null; waitingForKeyframe = true }
 
-    fun push(packet: ByteArray, len: Int = packet.size): List<Event> {
+    /** Network thread; synchronized because the UI thread may reset() during a screen switch. */
+    @Synchronized fun push(packet: ByteArray, len: Int = packet.size): List<Event> {
         val h = PacketHeader.decode(packet, len) ?: return emptyList()
         if (h.stream != stream || h.dataCount == 0) return emptyList()
         lastDelivered?.let { if (!seqNewer(h.frameSeq, it)) return emptyList() }
@@ -236,6 +237,9 @@ object Control {
         val body = o.toString().toByteArray(Charsets.UTF_8)
         return ByteBuffer.allocate(4 + body.size).putInt(body.size).put(body).array()
     }
+
+    /** `{"type":"state","mode":"single"|"both","stream":n}` -> (both, stream). */
+    fun parseState(o: JSONObject): Pair<Boolean, Int> = (o.optString("mode") == "both") to o.optInt("stream", 0)
 
     fun parseWelcome(o: JSONObject): Welcome {
         val w = o.getJSONObject("welcome")

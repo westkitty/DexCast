@@ -30,7 +30,8 @@ class HostConnection(
         fun onWelcome(w: Welcome)
         fun onState(both: Boolean, stream: Int)
         fun onPacket(data: ByteArray, len: Int, arrivalUs: Long)
-        fun onClosed(reason: String)
+        /** cause tells the activity whether an automatic reconnect makes sense. */
+        fun onClosed(reason: String, cause: ReconnectPolicy.Cause)
     }
 
     val clock = ClockSync()
@@ -46,14 +47,13 @@ class HostConnection(
         thread("dexcast-control") { runControl() }
     }
 
-    fun close(reason: String = "Disconnected") {
-        if (closed) return
-        closed = true
+    fun close(reason: String = "Disconnected", cause: ReconnectPolicy.Cause = ReconnectPolicy.Cause.NETWORK) {
+        synchronized(this) { if (closed) return; closed = true }
         try { control?.close() } catch (_: Exception) {}
         try { udp?.close() } catch (_: Exception) {}
         try { tcpVideo?.close() } catch (_: Exception) {}
         sender.shutdown()
-        listener.onClosed(reason)
+        listener.onClosed(reason, cause)
     }
 
     fun select(both: Boolean, stream: Int) = send(Control.select(both, stream))
@@ -72,7 +72,14 @@ class HostConnection(
     private fun thread(name: String, body: () -> Unit) {
         val t = Thread({
             try { body() } catch (e: Exception) {
-                if (!closed) { Log.w("DexCast", "$name failed", e); close(e.message ?: "Connection error") }
+                if (!closed) {
+                    Log.w("DexCast", "$name failed", e)
+                    close(when (e) {
+                        is java.net.SocketTimeoutException -> "No reply from the Mac"
+                        is java.net.ConnectException -> "Can't reach the Mac (is Cast to Tablet running?)"
+                        else -> e.message ?: "Connection error"
+                    })
+                }
             }
         }, name)
         t.isDaemon = true
@@ -87,6 +94,10 @@ class HostConnection(
         s.tcpNoDelay = true
         s.trafficClass = 0xA0   // DSCP CS5 (video): Wi-Fi WMM "video" access category
         s.connect(InetSocketAddress(host, port), 4000)
+        // The host answers our 500 ms pings, so silence means the link is dead (Wi-Fi drop,
+        // Mac asleep). Without a read timeout a dead link would block forever and never reconnect.
+        // Longer before the welcome: the host may be starting capture or waiting on a permission.
+        s.soTimeout = 10_000
         control = s
         controlOut = s.getOutputStream()
         controlOut!!.write(Control.frame(Control.hello(pairCode, deviceName, maxWidth, maxHeight, maxFps, usb)))
@@ -105,6 +116,7 @@ class HostConnection(
         when (o.optString("type")) {
             "welcome" -> {
                 val w = Control.parseWelcome(o)
+                control?.soTimeout = 3_000
                 listener.onWelcome(w)
                 if (usb) thread("dexcast-tcp-video") { runTcpVideo(w) } else thread("dexcast-udp-video") { runUdp(w) }
                 thread("dexcast-ping") {
@@ -115,8 +127,8 @@ class HostConnection(
                 }
             }
             "pong" -> clock.add(o.getLong("t"), o.getLong("host"), nowUs())
-            "state" -> listener.onState(o.optString("mode") == "both", o.optInt("stream", 0))
-            "reject" -> close(o.optString("reason", "The Mac refused the connection"))
+            "state" -> Control.parseState(o).let { (both, stream) -> listener.onState(both, stream) }
+            "reject" -> close(o.optString("reason", "The Mac refused the connection"), ReconnectPolicy.Cause.REJECTED)
         }
     }
 
@@ -154,7 +166,7 @@ class HostConnection(
         tcpVideo = s
         s.getOutputStream().apply { write(ClientHello.encode(w.session)); flush() }
         val input = s.getInputStream()
-        val deframer = StreamDeframer(2, 4096)
+        val deframer = StreamDeframer(2, 0xFFFF)
         val buf = ByteArray(256 * 1024)
         while (!closed) {
             val n = input.read(buf)

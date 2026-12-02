@@ -362,9 +362,11 @@ final class ClientSession {
         lock.unlock()
         let bitrate = newMode == .both ? options.bitrateBoth : options.bitrateSingle
         for (id, p) in ps where newActive.contains(id) { p.setBitrate(bitrate) }
-        for id in added {
+        // Every select forces an IDR (with in-band VPS/SPS/PPS) on each shown screen:
+        // the tablet keeps one decoder across switches and resets its reassembler.
+        for id in newActive {
             guard let p = ps[id] else { continue }
-            if options.warmStandby {
+            if options.warmStandby || !added.contains(id) {
                 p.requestKeyframe()
             } else {
                 Task { try? await p.start(); p.requestKeyframe() }

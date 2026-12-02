@@ -1,5 +1,7 @@
 # DexCast tablet-mirror protocol v1
 
+**Protocol version: 1 (frozen 2026-12-02). Any wire change must bump this line and the `version` byte.**
+
 Implemented twice and tested against the same golden vectors:
 Swift `tablet/host/Sources/DexMirrorProtocol` and Kotlin `android/app/src/main/java/.../Protocol.kt`.
 
