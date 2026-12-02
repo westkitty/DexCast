@@ -11,10 +11,10 @@
 
 ## Git State
 - Summary: Repo root: /Users/andrew/DexCast | Branch: main | Status: dirty | Remote: git@github.com:westkitty/DexCast.git
-- Latest commit: 7c94c4201f31d3bc2cf838b6eb8af27df2ad633e Fix: Launch Sunshine via signed .app bundle so macOS correctly attributes Screen Recording permission.
-- Tracked modified count: 0
-- Untracked count: 4
-- Staged count: 0
+- Latest commit: bcf10314db875604d4b991d9f4a17d35146e4b13 Save local work 20260701-195134
+- Tracked modified count: 3
+- Untracked count: 0
+- Staged count: 1
 
 ## Commands Detected
 - None detected.
@@ -38,5 +38,5 @@ No secret-risk matches detected.
 5. Review the generated handoff before changing code.
 
 ## Scan Metadata
-- Timestamp: 2026-06-27T20:52:34+00:00
+- Timestamp: 2026-07-01T23:52:41+00:00
 - Scanner version: 1.1.0

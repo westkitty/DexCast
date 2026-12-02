@@ -16,7 +16,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     func setupMenu() {
         let menu = NSMenu()
         
-        menu.addItem(NSMenuItem(title: "🐾 Sit With Dexter", action: #selector(sitWithDexter), keyEquivalent: "d"))
+        menu.addItem(NSMenuItem(title: "🐾 Cast to Tablet (start/stop)", action: #selector(toggleTabletMirror), keyEquivalent: "t"))
+        menu.addItem(NSMenuItem.separator())
+        menu.addItem(NSMenuItem(title: "Sit With Dexter (Fire Stick, legacy)", action: #selector(sitWithDexter), keyEquivalent: "d"))
         menu.addItem(NSMenuItem(title: "🛑 Stop Sunshine", action: #selector(stopSunshine), keyEquivalent: "s"))
         menu.addItem(NSMenuItem(title: "Stop Mirrors", action: #selector(stopMirrors), keyEquivalent: "m"))
         
@@ -40,6 +42,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         AppState.shared.runAction("stop-mirrors")
     }
     
+    @objc func toggleTabletMirror() {
+        TabletMirrorController.shared.toggle()
+    }
+    
     @objc func openDashboard() {
         NSApp.activate(ignoringOtherApps: true)
         if let window = NSApp.windows.first {
@@ -61,7 +67,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         
         let handler: EventHandlerUPP = { (nextHandler, theEvent, userData) -> OSStatus in
             DispatchQueue.main.async {
-                AppState.shared.runAction("mac-fire")
+                // Primary flow: the global hotkey now starts/stops casting to the tablet.
+                TabletMirrorController.shared.toggle()
             }
             return CallNextEventHandler(nextHandler, theEvent)
         }

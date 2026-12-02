@@ -1,0 +1,106 @@
+# DexCast Tablet Mirror — design (v0.1)
+
+Goal: show either of the MacBook Air's two screens (built-in display or the one external monitor)
+on a Galaxy Tab S9 Ultra over Wi-Fi with as little delay as possible, switch between them instantly,
+and keep the Mac's own two-screen layout exactly as it is. Nothing is added to or changed in the
+Mac's display arrangement: the tablet *mirrors* existing screens.
+
+> Status: built and unit-tested; **latency and real-device behaviour are UNTESTED** (nothing has
+> run on the real Mac or tablet yet).
+
+## What this does that Parsec doesn't (here)
+
+| | Parsec (free, Android client) | DexCast Tablet |
+|---|---|---|
+| Switch screens | Restarts the stream on the other display | Both encoders stay warm; a switch is one control message + one forced keyframe. Target < 100 ms, measured and shown in the overlay ("switch … ms") |
+| Both screens at once | Paid Warp only, and not on Android | Free: side-by-side, two hardware decoders |
+| Switching gesture | Overlay menu / Ctrl+Shift+D | Buttons, swipe left/right, double-tap for both |
+| Latency readout | Encode / decode / network | Per frame: capture+encode, one-way network (clock-synced), decode, sum, RTT, loss, FEC repairs, switch time |
+| Wi-Fi tuning | Generic | `WIFI_MODE_FULL_LOW_LATENCY` lock on the tablet, WMM video class (DSCP CS5) on both sides, XOR FEC so one lost packet doesn't cost a keyframe |
+| Cable option | None for Android→Mac | USB via `adb reverse` (TCP), lower jitter, no Wi-Fi needed |
+| Account/cloud | Parsec account, cloud matchmaking | None: LAN only, 6-digit pairing code |
+
+## Pipeline
+
+```
+Mac (dexcast-tablet-host, launched by DexCast.app)
+  ScreenCaptureKit stream per display (NV12, queueDepth 3, cursor on, ≤ 60 fps on this Mac)
+    -> VideoToolbox HEVC (or H.264): RealTime, no frame reordering (no B-frames),
+       low-latency rate control when the OS grants it, 2 s max GOP + on-demand IDR,
+       PrioritizeEncodingSpeedOverQuality, average + hard 1.5x data-rate cap
+    -> Annex B -> 1200-byte fragments + XOR parity every 8 fragments
+    -> UDP (Wi-Fi)  |  length-prefixed TCP (USB, adb reverse)
+Tablet (DexCast Tablet app)
+  receive thread (URGENT_DISPLAY priority) -> reassembler (repairs 1 loss/group,
+  drops stale frames, waits for keyframe after unrecoverable loss)
+    -> MediaCodec hardware decoder, KEY_LOW_LATENCY=1, realtime priority,
+       Qualcomm low-latency vendor key -> SurfaceView, released the instant it decodes
+```
+
+Control channel: TCP 47100 (length-prefixed JSON). Video: UDP 47102 or TCP 47101. Bonjour
+`_dexmirror._tcp` for discovery, manual IP fallback. See [PROTOCOL.md](PROTOCOL.md).
+
+### Instant switching
+- While a tablet is connected, **both** displays are captured and encoded all the time.
+  Frames for the screen that isn't shown are dropped before the network, so Wi-Fi only carries
+  what's on the tablet.
+- Switching sends `select`; the host forces an IDR on the newly shown encoder. If that screen is
+  idle (ScreenCaptureKit sends no new frames), the host re-encodes the last captured image so the
+  picture appears at once.
+- The tablet keeps one decoder for single-screen mode and feeds it the new stream's in-band
+  VPS/SPS/PPS + IDR. The decoder is configured with `KEY_MAX_WIDTH/HEIGHT` (adaptive playback) so a
+  size change doesn't need a new decoder.
+- Expected switch time ≈ one capture interval (≤ 16.7 ms at 60 Hz, 0 when re-encoding the cached
+  frame) + one IDR encode (~5–15 ms, bigger than a P-frame) + transfer of a larger frame
+  (~3–10 ms on good 5 GHz Wi-Fi) + decode. **Estimate 25–60 ms; unmeasured.**
+- `--no-warm` turns warm standby off to save power; switching then starts a capture (slower).
+
+### Both-screens mode
+Two SurfaceViews side by side, each with its own decoder and aspect-correct letterboxing. The
+host lowers each stream to `--both-bitrate-mbps` (default 20) so the total stays ~40 Mbps.
+
+### Latency budget (estimate, not measured)
+
+| Stage | Estimate | Notes |
+|---|---|---|
+| Wait for capture | 0–16.7 ms | The M1 Air's screens refresh at 60 Hz; capture can't beat the source |
+| Capture → encoder output | 4–10 ms | Hardware HEVC at ~2560×1600; reported per frame |
+| Network (5 GHz Wi-Fi 6) | 2–6 ms, spikes higher | Lowered by the tablet's low-latency Wi-Fi lock; USB avoids spikes |
+| Decode (Snapdragon 8 Gen 2) | 3–8 ms | Low-latency mode; reported per frame |
+| Tablet display (120 Hz) | 0–8.3 ms | 120 Hz halves the scan-out wait compared to 60 Hz |
+| **Glass to glass** | **~15–45 ms** | Comparable to the best existing tools, with instant switching and both-screen view on top |
+
+"Negligible" is not literally zero: a 60 Hz source puts a floor of a few ms on any mirror.
+
+### 120 Hz tablet
+The tablet asks for up to its refresh rate (`maxFps`); the host caps at `--fps` (default 60,
+because both of this Mac's screens are 60 Hz; set 120 only for a 120 Hz external monitor).
+Decoded frames are released immediately rather than paced to vsync, so the 120 Hz panel shows
+each frame at most ~8 ms after it decodes.
+
+### Security and privacy
+- LAN only: peers outside loopback / RFC 1918 / link-local / IPv6 ULA are refused. No cloud,
+  no account, no relay.
+- 6-digit pairing code (random each start, shown in DexCast), 5 wrong tries → 30 s lockout.
+- Video goes only to the UDP/TCP endpoint that presents the per-session 64-bit token from the
+  control handshake.
+- **Not encrypted in v0.1.** Anyone on the same Wi-Fi who can sniff traffic could reconstruct the
+  picture. Use trusted Wi-Fi or USB. Encryption (e.g. AES-GCM per packet with a key derived from
+  the pairing code) is on the roadmap.
+- The host only *reads* the screen (Screen Recording permission). There is no input injection.
+
+## Phases
+1. **v0.1 (this PR)**: read-only mirroring, switching, both mode, overlay, Wi-Fi + USB transports.
+2. Measure on the real devices (photo-of-both-screens stopwatch test + overlay numbers); tune
+   bitrate/FEC/GOP; maybe intra-refresh instead of IDRs to avoid keyframe spikes.
+3. Encryption of the video and control channels.
+4. Touch input (tap/drag/scroll → CGEvent on the Mac; needs Accessibility permission).
+
+## Known limits
+- Only one tablet at a time. Two screens max (built-in + first external).
+- Plugging/unplugging a monitor mid-session isn't handled yet: reconnect the tablet.
+- Screens are encoded at their pixel size fitted into the tablet's 2960×1848 (e.g. a 4K monitor
+  becomes 2960×1664). Retina text on the MacBook screen (2560×1600) is sent at full resolution.
+- HEVC low-latency rate control may not be available on every macOS version; the host falls back
+  to the regular real-time encoder and logs which one it got. `--codec h264` is the alternative.
+- The DexCast app's existing Fire Stick features are unchanged but no longer the default.
