@@ -182,10 +182,22 @@ struct SidebarView: View {
             }
             .padding(.bottom, 8)
             
+            Button(action: { selectedTab = 4 }) {
+                HStack {
+                    Image(systemName: "ipad.landscape")
+                    Text("Tablet")
+                    Spacer()
+                }
+                .padding(10)
+                .background(RoundedRectangle(cornerRadius: 8).fill(selectedTab == 4 ? Color.white.opacity(0.08) : Color.clear))
+                .foregroundColor(selectedTab == 4 ? .white : .secondary)
+            }
+            .buttonStyle(.plain)
+            
             Button(action: { selectedTab = 1 }) {
                 HStack {
                     Image(systemName: "square.grid.2x2.fill")
-                    Text("Dashboard")
+                    Text("Fire Stick (legacy)")
                     Spacer()
                 }
                 .padding(10)
@@ -227,7 +239,17 @@ struct SidebarView: View {
                 .foregroundColor(.secondary)
                 .padding(.horizontal, 4)
             
-            MiniActionButton(title: "🐾 Sit With Dexter", icon: "play.display.fill", color: .orange) {
+            MiniActionButton(title: "🐾 Cast to Tablet", icon: "ipad.landscape", color: .orange) {
+                selectedTab = 4
+                TabletMirrorController.shared.start()
+            }
+            
+            Text("FIRE STICK (LEGACY)")
+                .font(.system(size: 9, weight: .bold))
+                .foregroundColor(.secondary)
+                .padding(.horizontal, 4)
+            
+            MiniActionButton(title: "Sit With Dexter (Fire Stick)", icon: "play.display.fill", color: .secondary) {
                 state.runAction("mac-fire")
             }
             
@@ -305,9 +327,9 @@ struct HeaderView: View {
     var body: some View {
         HStack {
             VStack(alignment: .leading, spacing: 2) {
-                Text(selectedTab == 1 ? "Daily Workspace Casting" : "First-Time Config Wizard")
+                Text(selectedTab == 4 ? "Tablet Mirror" : (selectedTab == 1 ? "Daily Workspace Casting" : "First-Time Config Wizard"))
                     .font(.system(size: 20, weight: .bold))
-                Text(selectedTab == 1 ? "Stream your laptop display directly to the Fire Stick." : "Follow these click-through steps to register and authorize your devices.")
+                Text(selectedTab == 4 ? "Mirror either screen to the Galaxy Tab with the low-latency DexCast engine." : (selectedTab == 1 ? "Stream your laptop display directly to the Fire Stick." : "Follow these click-through steps to register and authorize your devices."))
                     .font(.system(size: 11))
                     .foregroundColor(.secondary)
             }
@@ -701,7 +723,7 @@ struct LogView: View {
 
 struct ContentView: View {
     @StateObject private var state = AppState.shared
-    @State private var selectedTab = 1 // default to Dashboard
+    @State private var selectedTab = 4 // default to Tablet (primary flow); Fire Stick dashboard is tab 1
     @State private var wizardStep = 0
     
     let wizardSteps = [
@@ -761,6 +783,8 @@ struct ContentView: View {
                         SetupWizardView(state: state, wizardStep: $wizardStep, wizardSteps: wizardSteps)
                     } else if selectedTab == 3 {
                         LogView()
+                    } else if selectedTab == 4 {
+                        TabletView(tablet: TabletMirrorController.shared)
                     }
                 }
             }

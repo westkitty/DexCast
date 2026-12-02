@@ -1,0 +1,74 @@
+name: Tablet mirror
+
+on:
+  push:
+    branches: [main, "feature/**"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  protocol-linux:
+    name: Protocol tests (Swift, Linux)
+    runs-on: ubuntu-latest
+    container: swift:6.0-jammy
+    steps:
+      - uses: actions/checkout@v4
+      - name: swift test
+        working-directory: tablet/host
+        run: swift test
+
+  macos-host:
+    name: macOS host + DexCast app build
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: |
+          xcodebuild -version
+          swift --version
+      - name: Swift package tests (protocol)
+        working-directory: tablet/host
+        run: swift test
+      - name: Build tablet host (release)
+        working-directory: tablet/host
+        run: swift build -c release --product dexcast-tablet-host
+      - name: Host CLI smoke test (help text only, no capture)
+        run: tablet/host/.build/release/dexcast-tablet-host --help
+      - name: Build DexCast.app with scripts/build.zsh
+        env:
+          DEXCAST_ROOT: ${{ github.workspace }}
+          DEXCAST_SKIP_DESKTOP: "1"
+          DEXCAST_REQUIRE_TABLET: "1"
+        run: zsh scripts/build.zsh
+      - name: Check bundle contents
+        run: |
+          test -x DexCast.app/Contents/MacOS/DexCast
+          test -x DexCast.app/Contents/MacOS/dexcast-tablet-host
+          codesign --verify --deep DexCast.app
+          plutil -lint DexCast.app/Contents/Info.plist
+      - name: Zip app bundle
+        run: ditto -c -k --keepParent DexCast.app DexCast-macOS-adhoc.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DexCast-macOS-adhoc-signed
+          path: DexCast-macOS-adhoc.zip
+          retention-days: 30
+
+  android:
+    name: Android client (tests + APK)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: android-actions/setup-android@v3
+      - name: Unit tests, lint and release APK
+        working-directory: android
+        run: ./gradlew --no-daemon testDebugUnitTest lintDebug assembleRelease
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DexCastTablet-apk
+          path: android/app/build/outputs/apk/release/app-release.apk
+          retention-days: 30

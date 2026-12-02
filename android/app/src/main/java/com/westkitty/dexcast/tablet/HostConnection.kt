@@ -1,0 +1,167 @@
+package com.westkitty.dexcast.tablet
+
+import android.util.Log
+import org.json.JSONObject
+import java.io.InputStream
+import java.io.OutputStream
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Socket
+
+/**
+ * Talks to dexcast-tablet-host: TCP control channel plus a video channel that is
+ * UDP on Wi-Fi or a length-prefixed TCP stream over USB (adb reverse to 127.0.0.1).
+ * All callbacks arrive on background threads.
+ */
+class HostConnection(
+    private val host: String,
+    private val port: Int,
+    private val pairCode: String,
+    private val deviceName: String,
+    private val maxWidth: Int,
+    private val maxHeight: Int,
+    private val maxFps: Int,
+    private val usb: Boolean,
+    private val listener: Listener,
+) {
+    interface Listener {
+        fun onWelcome(w: Welcome)
+        fun onState(both: Boolean, stream: Int)
+        fun onPacket(data: ByteArray, len: Int, arrivalUs: Long)
+        fun onClosed(reason: String)
+    }
+
+    val clock = ClockSync()
+    @Volatile private var closed = false
+    private var control: Socket? = null
+    private var controlOut: OutputStream? = null
+    private var udp: DatagramSocket? = null
+    private var tcpVideo: Socket? = null
+    private val threads = ArrayList<Thread>()
+    @Volatile var bytesReceived = 0L
+
+    fun start() {
+        thread("dexcast-control") { runControl() }
+    }
+
+    fun close(reason: String = "Disconnected") {
+        if (closed) return
+        closed = true
+        try { control?.close() } catch (_: Exception) {}
+        try { udp?.close() } catch (_: Exception) {}
+        try { tcpVideo?.close() } catch (_: Exception) {}
+        sender.shutdown()
+        listener.onClosed(reason)
+    }
+
+    fun select(both: Boolean, stream: Int) = send(Control.select(both, stream))
+    fun requestKeyframe(stream: Int) = send(Control.keyframe(stream))
+
+    private val sender = java.util.concurrent.Executors.newSingleThreadExecutor()
+
+    private fun send(o: JSONObject) {
+        val out = controlOut ?: return
+        val bytes = Control.frame(o)
+        sender.execute {
+            try { out.write(bytes); out.flush() } catch (e: Exception) { close("Connection lost") }
+        }
+    }
+
+    private fun thread(name: String, body: () -> Unit) {
+        val t = Thread({
+            try { body() } catch (e: Exception) {
+                if (!closed) { Log.w("DexCast", "$name failed", e); close(e.message ?: "Connection error") }
+            }
+        }, name)
+        t.isDaemon = true
+        synchronized(threads) { threads.add(t) }
+        t.start()
+    }
+
+    private fun nowUs() = System.nanoTime() / 1000
+
+    private fun runControl() {
+        val s = Socket()
+        s.tcpNoDelay = true
+        s.trafficClass = 0xA0   // DSCP CS5 (video): Wi-Fi WMM "video" access category
+        s.connect(InetSocketAddress(host, port), 4000)
+        control = s
+        controlOut = s.getOutputStream()
+        controlOut!!.write(Control.frame(Control.hello(pairCode, deviceName, maxWidth, maxHeight, maxFps, usb)))
+        controlOut!!.flush()
+        val input: InputStream = s.getInputStream()
+        val deframer = StreamDeframer(4, 64 * 1024)
+        val buf = ByteArray(16 * 1024)
+        while (!closed) {
+            val n = input.read(buf)
+            if (n < 0) { close("The Mac closed the connection"); return }
+            for (m in deframer.push(buf, n)) handleControl(JSONObject(String(m, Charsets.UTF_8)))
+        }
+    }
+
+    private fun handleControl(o: JSONObject) {
+        when (o.optString("type")) {
+            "welcome" -> {
+                val w = Control.parseWelcome(o)
+                listener.onWelcome(w)
+                if (usb) thread("dexcast-tcp-video") { runTcpVideo(w) } else thread("dexcast-udp-video") { runUdp(w) }
+                thread("dexcast-ping") {
+                    while (!closed) {
+                        send(Control.ping(nowUs()))
+                        Thread.sleep(500)
+                    }
+                }
+            }
+            "pong" -> clock.add(o.getLong("t"), o.getLong("host"), nowUs())
+            "state" -> listener.onState(o.optString("mode") == "both", o.optInt("stream", 0))
+            "reject" -> close(o.optString("reason", "The Mac refused the connection"))
+        }
+    }
+
+    private fun runUdp(w: Welcome) {
+        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY)
+        val sock = DatagramSocket()
+        sock.receiveBufferSize = 4 * 1024 * 1024
+        sock.trafficClass = 0xA0
+        udp = sock
+        val addr = InetAddress.getByName(host)
+        val hello = ClientHello.encode(w.session)
+        // Keepalive: the host only sends to an address that presented the session token.
+        thread("dexcast-udp-hello") {
+            while (!closed) {
+                sock.send(DatagramPacket(hello, hello.size, addr, w.udpPort))
+                Thread.sleep(1000)
+            }
+        }
+        val buf = ByteArray(65536)
+        val pkt = DatagramPacket(buf, buf.size)
+        while (!closed) {
+            pkt.setLength(buf.size)
+            sock.receive(pkt)
+            bytesReceived += pkt.length
+            listener.onPacket(buf, pkt.length, nowUs())
+        }
+    }
+
+    private fun runTcpVideo(w: Welcome) {
+        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY)
+        val s = Socket()
+        s.tcpNoDelay = true
+        s.receiveBufferSize = 2 * 1024 * 1024
+        s.connect(InetSocketAddress(host, w.tcpVideoPort), 4000)
+        tcpVideo = s
+        s.getOutputStream().apply { write(ClientHello.encode(w.session)); flush() }
+        val input = s.getInputStream()
+        val deframer = StreamDeframer(2, 4096)
+        val buf = ByteArray(256 * 1024)
+        while (!closed) {
+            val n = input.read(buf)
+            if (n < 0) { close("USB video stream ended"); return }
+            bytesReceived += n
+            val now = nowUs()
+            for (p in deframer.push(buf, n)) listener.onPacket(p, p.size, now)
+        }
+    }
+}

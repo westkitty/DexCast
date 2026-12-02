@@ -1,0 +1,272 @@
+package com.westkitty.dexcast.tablet
+
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+
+/**
+ * DexCast tablet-mirror protocol v1. Must match tablet/host/Sources/DexMirrorProtocol
+ * (see tablet/PROTOCOL.md). All integers are big-endian.
+ */
+object Wire {
+    const val MAGIC = 0x444D
+    const val VERSION = 1
+    const val HEADER_SIZE = 32
+    const val FLAG_KEYFRAME = 1
+    const val FLAG_PARITY = 2
+    const val FLAG_PARAMETER_SETS = 4
+    const val DEFAULT_CONTROL_PORT = 47100
+    const val SERVICE_TYPE = "_dexmirror._tcp."
+}
+
+data class PacketHeader(
+    val flags: Int,
+    val stream: Int,
+    val fecGroup: Int,
+    val fragSize: Int,
+    val index: Int,
+    val dataCount: Int,
+    val frameSeq: Long,
+    val frameLen: Int,
+    val captureUs: Long,
+    val encodeUs: Long,
+) {
+    val keyframe get() = flags and Wire.FLAG_KEYFRAME != 0
+    val parity get() = flags and Wire.FLAG_PARITY != 0
+    val parameterSets get() = flags and Wire.FLAG_PARAMETER_SETS != 0
+
+    fun encode(): ByteArray {
+        val b = ByteBuffer.allocate(Wire.HEADER_SIZE)
+        b.putShort(Wire.MAGIC.toShort()); b.put(Wire.VERSION.toByte()); b.put(flags.toByte())
+        b.put(stream.toByte()); b.put(fecGroup.toByte()); b.putShort(fragSize.toShort())
+        b.putShort(index.toShort()); b.putShort(dataCount.toShort()); b.putInt(frameSeq.toInt())
+        b.putInt(frameLen); b.putLong(captureUs); b.putInt(encodeUs.toInt())
+        return b.array()
+    }
+
+    companion object {
+        /** Returns null for anything that isn't a v1 DexCast packet. */
+        fun decode(p: ByteArray, len: Int = p.size): PacketHeader? {
+            if (len < Wire.HEADER_SIZE) return null
+            val b = ByteBuffer.wrap(p, 0, len)
+            if (b.short.toInt() and 0xFFFF != Wire.MAGIC) return null
+            if (b.get().toInt() and 0xFF != Wire.VERSION) return null
+            return PacketHeader(
+                flags = b.get().toInt() and 0xFF,
+                stream = b.get().toInt() and 0xFF,
+                fecGroup = b.get().toInt() and 0xFF,
+                fragSize = b.short.toInt() and 0xFFFF,
+                index = b.short.toInt() and 0xFFFF,
+                dataCount = b.short.toInt() and 0xFFFF,
+                frameSeq = b.int.toLong() and 0xFFFFFFFFL,
+                frameLen = b.int,
+                captureUs = b.long,
+                encodeUs = b.int.toLong() and 0xFFFFFFFFL,
+            )
+        }
+    }
+}
+
+object ClientHello {
+    private val PREFIX = "DMC1".toByteArray(Charsets.US_ASCII)
+    const val SIZE = 12
+    fun encode(token: Long): ByteArray = ByteBuffer.allocate(SIZE).put(PREFIX).putLong(token).array()
+}
+
+/** Serial-number comparison for wrapping 32-bit frame counters. */
+fun seqNewer(a: Long, b: Long): Boolean = a != b && ((a - b) and 0xFFFFFFFFL) < 0x80000000L
+
+/**
+ * Rebuilds frames from datagrams and repairs one lost fragment per XOR parity group.
+ * Mirrors the Swift Reassembler: newest complete frame wins; after any loss, P-frames
+ * are withheld until a keyframe arrives (and the caller asks the host for one).
+ */
+class Reassembler(val stream: Int) {
+    class Frame(
+        val stream: Int, val frameSeq: Long, val keyframe: Boolean, val hasParameterSets: Boolean,
+        val captureUs: Long, val encodeUs: Long, val data: ByteArray, val recoveredFragments: Int,
+    )
+
+    sealed class Event {
+        class Delivered(val frame: Frame) : Event()
+        data class NeedKeyframe(val stream: Int) : Event()
+    }
+
+    private class Pending(val h: PacketHeader) {
+        val fragments = arrayOfNulls<ByteArray>(h.dataCount)
+        val parity = HashMap<Int, ByteArray>()
+        var received = 0
+        var recovered = 0
+    }
+
+    private val pending = HashMap<Long, Pending>()
+    private var lastDelivered: Long? = null
+    private var waitingForKeyframe = true
+    var framesLost = 0; private set
+    var fragmentsRecovered = 0; private set
+
+    fun reset() { pending.clear(); lastDelivered = null; waitingForKeyframe = true }
+
+    fun push(packet: ByteArray, len: Int = packet.size): List<Event> {
+        val h = PacketHeader.decode(packet, len) ?: return emptyList()
+        if (h.stream != stream || h.dataCount == 0) return emptyList()
+        lastDelivered?.let { if (!seqNewer(h.frameSeq, it)) return emptyList() }
+        val p = pending.getOrPut(h.frameSeq) {
+            Pending(h).also {
+                if (pending.size >= MAX_PENDING) {
+                    var oldest: Long? = null
+                    for (k in pending.keys) if (oldest == null || seqNewer(oldest, k)) oldest = k
+                    oldest?.let { o -> pending.remove(o) }
+                }
+            }
+        }
+        val payload = packet.copyOfRange(Wire.HEADER_SIZE, len)
+        if (h.parity) {
+            p.parity[h.index] = payload
+        } else {
+            if (h.index >= p.fragments.size || p.fragments[h.index] != null) return emptyList()
+            p.fragments[h.index] = payload
+            p.received++
+        }
+        repair(p)
+        return if (p.received == p.fragments.size) complete(p) else emptyList()
+    }
+
+    private fun expectedLength(h: PacketHeader, i: Int): Int =
+        if (i < h.dataCount - 1) h.fragSize else h.frameLen - (h.dataCount - 1) * h.fragSize
+
+    private fun repair(p: Pending) {
+        val k = p.h.fecGroup
+        if (k == 0) return
+        for ((g, par) in p.parity) {
+            val lo = g * k
+            val hi = minOf(lo + k, p.fragments.size)
+            if (lo >= hi) continue
+            var missing = -1
+            var count = 0
+            for (j in lo until hi) if (p.fragments[j] == null) { missing = j; count++ }
+            if (count != 1) continue
+            val acc = par.copyOf()
+            for (j in lo until hi) if (j != missing) {
+                val f = p.fragments[j]!!
+                for (x in 0 until minOf(acc.size, f.size)) acc[x] = (acc[x].toInt() xor f[x].toInt()).toByte()
+            }
+            val len = expectedLength(p.h, missing)
+            if (len < 0 || len > acc.size) continue
+            p.fragments[missing] = acc.copyOf(len)
+            p.received++
+            p.recovered++
+        }
+    }
+
+    private fun complete(p: Pending): List<Event> {
+        val h = p.h
+        val older = pending.keys.filter { it != h.frameSeq && !seqNewer(it, h.frameSeq) }
+        var lost = older.size
+        lastDelivered?.let { last ->
+            val gap = ((h.frameSeq - last) and 0xFFFFFFFFL)
+            if (gap > 1) lost = maxOf(lost, (gap - 1).toInt())
+        }
+        older.forEach { pending.remove(it) }
+        pending.remove(h.frameSeq)
+        lastDelivered = h.frameSeq
+        fragmentsRecovered += p.recovered
+        if (lost > 0) {
+            framesLost += lost
+            if (!h.keyframe) waitingForKeyframe = true
+        }
+        if (waitingForKeyframe && !h.keyframe) return listOf(Event.NeedKeyframe(stream))
+        waitingForKeyframe = false
+        val out = ByteArrayOutputStream(h.frameLen)
+        for (f in p.fragments) out.write(f!!)
+        return listOf(Event.Delivered(Frame(h.stream, h.frameSeq, h.keyframe, h.parameterSets,
+            h.captureUs, h.encodeUs, out.toByteArray(), p.recovered)))
+    }
+
+    companion object { const val MAX_PENDING = 8 }
+}
+
+/** Incremental de-framer for length-prefixed TCP streams (4-byte control, 2-byte USB video). */
+class StreamDeframer(private val lengthBytes: Int, private val maxMessage: Int = 1 shl 20) {
+    private var buf = ByteArray(64 * 1024)
+    private var size = 0
+
+    fun push(chunk: ByteArray, len: Int = chunk.size): List<ByteArray> {
+        if (size + len > buf.size) buf = buf.copyOf(maxOf(buf.size * 2, size + len))
+        System.arraycopy(chunk, 0, buf, size, len)
+        size += len
+        val out = ArrayList<ByteArray>()
+        var pos = 0
+        while (size - pos >= lengthBytes) {
+            var l = 0
+            for (i in 0 until lengthBytes) l = (l shl 8) or (buf[pos + i].toInt() and 0xFF)
+            require(l <= maxMessage) { "message too large: $l" }
+            if (size - pos - lengthBytes < l) break
+            out.add(buf.copyOfRange(pos + lengthBytes, pos + lengthBytes + l))
+            pos += lengthBytes + l
+        }
+        if (pos > 0) { System.arraycopy(buf, pos, buf, 0, size - pos); size -= pos }
+        return out
+    }
+}
+
+data class DisplayInfo(val stream: Int, val name: String, val width: Int, val height: Int, val builtin: Boolean)
+
+data class Welcome(
+    val session: Long, val udpPort: Int, val tcpVideoPort: Int, val codec: String, val fps: Int,
+    val displays: List<DisplayInfo>,
+)
+
+/** Control messages: 4-byte big-endian length + JSON object with a "type" key. */
+object Control {
+    fun hello(pairCode: String, name: String, maxWidth: Int, maxHeight: Int, maxFps: Int, usb: Boolean): JSONObject =
+        JSONObject().put("type", "hello").put("hello", JSONObject()
+            .put("proto", 1).put("pairCode", pairCode).put("name", name)
+            .put("maxWidth", maxWidth).put("maxHeight", maxHeight).put("maxFps", maxFps)
+            .put("transport", if (usb) "tcp" else "udp"))
+
+    fun select(both: Boolean, stream: Int): JSONObject =
+        JSONObject().put("type", "select").put("mode", if (both) "both" else "single").put("stream", stream)
+
+    fun keyframe(stream: Int): JSONObject = JSONObject().put("type", "keyframe").put("stream", stream)
+    fun ping(clientUs: Long): JSONObject = JSONObject().put("type", "ping").put("t", clientUs)
+
+    fun frame(o: JSONObject): ByteArray {
+        val body = o.toString().toByteArray(Charsets.UTF_8)
+        return ByteBuffer.allocate(4 + body.size).putInt(body.size).put(body).array()
+    }
+
+    fun parseWelcome(o: JSONObject): Welcome {
+        val w = o.getJSONObject("welcome")
+        val ds: JSONArray = w.getJSONArray("displays")
+        val displays = (0 until ds.length()).map {
+            val d = ds.getJSONObject(it)
+            DisplayInfo(d.getInt("stream"), d.getString("name"), d.getInt("width"), d.getInt("height"), d.getBoolean("builtin"))
+        }
+        // The token is an unsigned 64-bit decimal string.
+        val token = java.lang.Long.parseUnsignedLong(w.getString("session"))
+        return Welcome(token, w.getInt("udpPort"), w.getInt("tcpVideoPort"), w.getString("codec"), w.getInt("fps"), displays)
+    }
+}
+
+/**
+ * Host/tablet clock offset from ping/pong (NTP-style midpoint). Keeps the sample
+ * with the smallest round trip in a sliding window, which is the least skewed one.
+ */
+class ClockSync(private val window: Int = 16) {
+    private data class Sample(val rttUs: Long, val offsetUs: Long)
+    private val samples = ArrayDeque<Sample>()
+
+    /** offset = hostClock - clientClock */
+    fun add(clientSendUs: Long, hostUs: Long, clientRecvUs: Long) {
+        val rtt = clientRecvUs - clientSendUs
+        if (rtt < 0) return
+        samples.addLast(Sample(rtt, hostUs - (clientSendUs + clientRecvUs) / 2))
+        while (samples.size > window) samples.removeFirst()
+    }
+
+    val offsetUs: Long? get() = samples.minByOrNull { it.rttUs }?.offsetUs
+    val lastRttUs: Long? get() = samples.lastOrNull()?.rttUs
+    val bestRttUs: Long? get() = samples.minByOrNull { it.rttUs }?.rttUs
+}

@@ -1,11 +1,84 @@
 # DexCast 🐾
 
-> **Primary command/phrase:** “Sit With Dexter”
-> **Purpose:** Cast your MacBook screen to the Fire TV Stick instantly so you can sit beside Dexter, your aging tricolor Phalène dog. Less fiddling, more time together.
+> **Primary flow:** “Cast to Tablet”: mirror the MacBook screen *or* the external monitor to the Galaxy Tab S9 Ultra, switch between them instantly, or show both side by side.
+> **Purpose:** Less fiddling, more time sitting with Dexter, your aging tricolor Phalène dog.
 
-DexCast is a native macOS SwiftUI application that acts as a control dashboard for connecting, authorizing, and streaming your MacBook workspace or mobile device to a Fire TV Stick via ADB, Sunshine, and Moonlight.
+DexCast is a native macOS SwiftUI app. Its main job is now the **Tablet Mirror**: a custom low-latency engine (ScreenCaptureKit + VideoToolbox HEVC on the Mac, MediaCodec low-latency decoding on Android) that sends either of the Mac's two screens to the **DexCast Tablet** Android app over Wi-Fi or USB. It does not use Sunshine, Moonlight or the Fire Stick.
+
+> ⚠️ **Untested on real hardware.** The code builds and its protocol is unit-tested, but nobody has run it on the real Mac and tablet yet. Latency numbers in [tablet/DESIGN.md](tablet/DESIGN.md) are estimates.
+
+The older Fire Stick casting (ADB + Sunshine + Moonlight) is still in the app under **Fire Stick (legacy)**, unchanged, just no longer the default.
 
 ---
+
+## Cast to Tablet: setup
+
+You need: the MacBook Air and the tablet on the **same Wi-Fi** (5 GHz if you can), or a USB-C cable.
+
+### On the Mac (one command at a time in Terminal)
+
+1. Go to the DexCast folder:
+   ```
+   cd ~/DexCast
+   ```
+2. Check for unsaved local changes (if this lists modified files, stop and commit or stash them first, so nothing is lost):
+   ```
+   git status --short
+   ```
+3. Get the latest code (this branch until it's merged):
+   ```
+   git fetch origin
+   ```
+   ```
+   git checkout feature/tablet-mirror
+   ```
+4. Build the app (this also builds the tablet engine, `dexcast-tablet-host`):
+   ```
+   zsh scripts/build.zsh
+   ```
+5. Open it:
+   ```
+   open ~/DexCast/DexCast.app
+   ```
+6. Click **🐾 Cast to Tablet** (or **Start Tablet Mirror**). The first time, macOS asks for **Screen Recording** permission: open **System Settings → Privacy & Security → Screen & System Audio Recording**, turn on **DexCast**, then quit and reopen DexCast and click Start again. Because DexCast is signed ad hoc, macOS may ask again after each rebuild.
+7. If macOS asks whether DexCast may find devices on your local network or accept incoming connections, click **Allow**.
+8. Note the **6-digit pairing code** DexCast shows.
+
+### On the tablet (sideload the APK)
+
+The APK is built by GitHub Actions: open the PR's **Checks → Tablet mirror** run and download the **DexCastTablet-apk** artifact (a zip containing `app-release.apk`).
+
+Easiest install, from the Mac with the tablet plugged in by USB:
+1. On the tablet: **Settings → About tablet → Software information**, tap **Build number** 7 times, then **Settings → Developer options → USB debugging** on.
+2. On the Mac, unzip the download:
+   ```
+   cd ~/Downloads && unzip -o DexCastTablet-apk.zip
+   ```
+3. Install it:
+   ```
+   adb install -r ~/Downloads/app-release.apk
+   ```
+4. On the tablet, tap **Allow** if it asks to trust this computer, then open **DexCast Tablet**.
+
+Without a cable: copy `app-release.apk` to the tablet (Quick Share, Google Drive…), open it in **My Files**, and allow **Install unknown apps** for My Files when Android asks.
+
+### Connect
+1. In DexCast Tablet, tap your Mac under **Macs found on this Wi-Fi** (or type the Mac's IP), enter the pairing code, tap **Connect**.
+2. While mirroring: **swipe left/right** = the other screen · **double-tap** = both screens · **tap** = buttons (MacBook screen / External monitor / Both / Stats / Disconnect). The green overlay shows encode, network, decode and switch times.
+
+### Optional: USB cable (lowest jitter)
+1. Plug the tablet into the Mac with USB debugging on.
+2. In DexCast on the Mac, click **Use USB cable (adb reverse)**. (Same as running `adb reverse tcp:47100 tcp:47100` and `adb reverse tcp:47101 tcp:47101`.)
+3. In the tablet app, tick **USB cable** and tap **Connect**.
+
+### Run the engine without the app (for testing)
+```
+~/DexCast/DexCast.app/Contents/MacOS/dexcast-tablet-host --help
+```
+
+---
+
+## Fire Stick (legacy)
 
 ## Quick Start
 
@@ -57,7 +130,9 @@ DexCast guides display routing, but **Sunshine** manages the video capture sourc
 ## Developer Scripts
 
 Located in the `scripts/` directory:
-- **`scripts/build.zsh`**: Compiles `src/DexCast.swift`, structures the `.app` bundle, links visual Dexter state assets, and applies codesigning.
+- **`scripts/build.zsh`**: Compiles `src/*.swift`, builds the tablet engine (`tablet/host`), structures the `.app` bundle, links visual Dexter state assets, and applies codesigning. `DEXCAST_ROOT` overrides the checkout path and `DEXCAST_SKIP_DESKTOP=1` skips the Desktop copy (CI uses both).
+- **`tablet/`**: the tablet engine: [design](tablet/DESIGN.md), [protocol](tablet/PROTOCOL.md), Swift package in `tablet/host` (`swift test` runs the protocol tests).
+- **`android/`**: the DexCast Tablet app (`./gradlew testDebugUnitTest assembleRelease`).
 - **`scripts/doctor.zsh`**: Gathers environment diagnostics and writes them to the log.
 - **`scripts/test.zsh`**: Performs script syntax validation (`zsh -n`) and checks app bundle structure integrity.
 

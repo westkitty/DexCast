@@ -27,3 +27,12 @@ logs/
 # Local configurations / Profiles
 profiles/*.env
 profiles/active-profile
+
+# Tablet mirror build outputs
+tablet/host/.build/
+tablet/host/.swiftpm/
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/.kotlin/
