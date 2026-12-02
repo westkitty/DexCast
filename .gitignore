@@ -40,3 +40,4 @@ android/.kotlin/
 # Python caches (tablet/tools, tablet/tests)
 __pycache__/
 *.pyc
+build/
