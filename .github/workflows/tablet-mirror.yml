@@ -2,7 +2,7 @@ name: Tablet mirror
 
 on:
   push:
-    branches: [main, "feature/**"]
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
@@ -41,7 +41,7 @@ jobs:
 
   macos-host:
     name: macOS app build (DexCast + tablet host)
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - name: Toolchain
@@ -86,7 +86,8 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
-      - uses: android-actions/setup-android@v3
+      # The runner image ships an Android SDK (ANDROID_HOME); Gradle fetches any missing
+      # platform/build-tools itself. android-actions/setup-android failed on this image.
       - name: Unit tests and debug APK
         working-directory: android
         run: ./gradlew --no-daemon testDebugUnitTest assembleDebug
