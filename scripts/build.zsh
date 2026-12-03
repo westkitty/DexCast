@@ -69,10 +69,11 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>NSHighResolutionCapable</key>
   <true/>
   <key>NSLocalNetworkUsageDescription</key>
-  <string>DexCast streams your screen to your tablet over your local network.</string>
+  <string>DexCast streams screens between this Mac and your tablet over your local network.</string>
   <key>NSBonjourServices</key>
   <array>
     <string>_dexmirror._tcp</string>
+    <string>_dexshare._tcp</string>
   </array>
 </dict>
 </plist>

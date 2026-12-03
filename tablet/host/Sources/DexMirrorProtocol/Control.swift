@@ -11,6 +11,16 @@ public enum ControlMessage: Equatable {
     case ping(clientUs: Int64)
     case pong(clientUs: Int64, hostUs: Int64)
     case state(mode: ViewMode, stream: UInt8)
+    // Protocol 1.1, reverse direction (Mac views the tablet, Mac -> tablet input).
+    case pointer(action: PointerAction, x: Double, y: Double)
+    case scroll(x: Double, y: Double, dx: Double, dy: Double)
+    case text(String)
+    case key(String)
+
+    /// Touch phases. Coordinates are 0...1 of the shared screen, origin top-left.
+    public enum PointerAction: String, Codable, Equatable { case down, move, up, cancel }
+    /// Keys the tablet understands in `key` messages.
+    public static let knownKeys: Set<String> = ["backspace", "enter", "tab", "back", "home", "recents"]
 
     public enum ViewMode: String, Codable, Equatable { case single, both }
     public enum Transport: String, Codable, Equatable { case udp, tcp }
@@ -64,6 +74,13 @@ public enum ControlMessage: Equatable {
         var stream: UInt8?
         var t: Int64?
         var host: Int64?
+        var action: PointerAction?
+        var x: Double?
+        var y: Double?
+        var dx: Double?
+        var dy: Double?
+        var text: String?
+        var key: String?
     }
 
     public enum CodecError: Error { case unknownType(String), missingField(String) }
@@ -79,6 +96,10 @@ public enum ControlMessage: Equatable {
         case .ping(let t): e.type = "ping"; e.t = t
         case .pong(let t, let h): e.type = "pong"; e.t = t; e.host = h
         case .state(let m, let s): e.type = "state"; e.mode = m; e.stream = s
+        case .pointer(let a, let x, let y): e.type = "pointer"; e.action = a; e.x = x; e.y = y
+        case .scroll(let x, let y, let dx, let dy): e.type = "scroll"; e.x = x; e.y = y; e.dx = dx; e.dy = dy
+        case .text(let t): e.type = "text"; e.text = t
+        case .key(let k): e.type = "key"; e.key = k
         }
         let enc = JSONEncoder()
         enc.outputFormatting = [.sortedKeys]
@@ -100,6 +121,10 @@ public enum ControlMessage: Equatable {
         case "ping": return .ping(clientUs: try need(e.t, "t"))
         case "pong": return .pong(clientUs: try need(e.t, "t"), hostUs: try need(e.host, "host"))
         case "state": return .state(mode: try need(e.mode, "mode"), stream: e.stream ?? 0)
+        case "pointer": return .pointer(action: try need(e.action, "action"), x: try need(e.x, "x"), y: try need(e.y, "y"))
+        case "scroll": return .scroll(x: try need(e.x, "x"), y: try need(e.y, "y"), dx: e.dx ?? 0, dy: e.dy ?? 0)
+        case "text": return .text(try need(e.text, "text"))
+        case "key": return .key(try need(e.key, "key"))
         default: throw CodecError.unknownType(e.type)
         }
     }

@@ -1,6 +1,10 @@
 #if os(macOS)
 import Foundation
-HostMain.run()
+if CommandLine.arguments.dropFirst().first == "view" {
+    ViewerMain.run(Array(CommandLine.arguments.dropFirst(2)))
+} else {
+    HostMain.run()
+}
 #else
 import Foundation
 FileHandle.standardError.write("dexcast-tablet-host only runs on macOS (it needs ScreenCaptureKit and VideoToolbox).\n".data(using: .utf8)!)

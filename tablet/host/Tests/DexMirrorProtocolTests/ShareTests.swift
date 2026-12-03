@@ -1,0 +1,94 @@
+import XCTest
+@testable import DexMirrorProtocol
+
+/// Protocol 1.1: reverse-direction (tablet -> Mac) input messages and viewer helpers.
+final class ShareTests: XCTestCase {
+    func roundTrip(_ m: ControlMessage) throws -> ControlMessage {
+        let framed = try m.framed()
+        var d = StreamDeframer(width: .u32)
+        return try ControlMessage.parse(try d.push(framed).first!)
+    }
+
+    func testInputMessagesRoundTrip() throws {
+        let msgs: [ControlMessage] = [
+            .pointer(action: .down, x: 0.25, y: 0.75), .pointer(action: .move, x: 0, y: 1),
+            .pointer(action: .up, x: 1, y: 0), .pointer(action: .cancel, x: 0.5, y: 0.5),
+            .scroll(x: 0.5, y: 0.5, dx: -0.1, dy: 0.3), .text("héllo 👋"), .key("backspace"),
+        ]
+        for m in msgs { XCTAssertEqual(try roundTrip(m), m) }
+    }
+
+    func testInputWireFormatMatchesProtocolDoc() throws {
+        XCTAssertEqual(String(decoding: try ControlMessage.pointer(action: .down, x: 0.5, y: 0.25).json(), as: UTF8.self),
+                       #"{"action":"down","type":"pointer","x":0.5,"y":0.25}"#)
+        XCTAssertEqual(String(decoding: try ControlMessage.key("enter").json(), as: UTF8.self), #"{"key":"enter","type":"key"}"#)
+        XCTAssertEqual(String(decoding: try ControlMessage.text("a").json(), as: UTF8.self), #"{"text":"a","type":"text"}"#)
+        // Android builds this with org.json; scroll without dx defaults to 0.
+        XCTAssertEqual(try ControlMessage.parse(Data(#"{"type":"scroll","x":0.1,"y":0.2,"dy":0.5}"#.utf8)),
+                       .scroll(x: 0.1, y: 0.2, dx: 0, dy: 0.5))
+    }
+
+    func testPointerMissingFieldsOrBadActionAreErrors() {
+        XCTAssertThrowsError(try ControlMessage.parse(Data(#"{"type":"pointer","action":"down","x":0.1}"#.utf8)))
+        XCTAssertThrowsError(try ControlMessage.parse(Data(#"{"type":"pointer","action":"hover","x":0.1,"y":0.1}"#.utf8)))
+        XCTAssertThrowsError(try ControlMessage.parse(Data(#"{"type":"text"}"#.utf8)))
+    }
+
+    func testV1MessagesUnchanged() throws {
+        // Forward-direction messages still encode exactly as in protocol 1.0.
+        XCTAssertEqual(String(decoding: try ControlMessage.select(mode: .single, stream: 1).json(), as: UTF8.self),
+                       #"{"mode":"single","stream":1,"type":"select"}"#)
+        XCTAssertEqual(String(decoding: try ControlMessage.pong(clientUs: 5, hostUs: 9).json(), as: UTF8.self),
+                       #"{"host":9,"t":5,"type":"pong"}"#)
+    }
+
+    func testVideoFitLetterboxAndClamp() {
+        // 16:10 tablet video in a 2000x1000 window: pillarboxed, 1600 wide, x offset 200.
+        let r = VideoFit.contentRect(viewWidth: 2000, viewHeight: 1000, videoWidth: 2960, videoHeight: 1850)
+        XCTAssertEqual(r.width, 1600, accuracy: 0.001); XCTAssertEqual(r.x, 200, accuracy: 0.001)
+        let c = VideoFit.normalize(x: 1000, y: 500, viewWidth: 2000, viewHeight: 1000, videoWidth: 2960, videoHeight: 1850)!
+        XCTAssertEqual(c.x, 0.5, accuracy: 1e-9); XCTAssertEqual(c.y, 0.5, accuracy: 1e-9)
+        let tl = VideoFit.normalize(x: 200, y: 0, viewWidth: 2000, viewHeight: 1000, videoWidth: 2960, videoHeight: 1850)!
+        XCTAssertEqual(tl.x, 0, accuracy: 1e-9); XCTAssertEqual(tl.y, 0, accuracy: 1e-9)
+        XCTAssertNil(VideoFit.normalize(x: 100, y: 500, viewWidth: 2000, viewHeight: 1000, videoWidth: 2960, videoHeight: 1850))
+        let clamped = VideoFit.normalize(x: 100, y: 1200, viewWidth: 2000, viewHeight: 1000,
+                                         videoWidth: 2960, videoHeight: 1850, clamp: true)!
+        XCTAssertEqual(clamped.x, 0); XCTAssertEqual(clamped.y, 1)
+        XCTAssertNil(VideoFit.normalize(x: 1, y: 1, viewWidth: 0, viewHeight: 0, videoWidth: 10, videoHeight: 10))
+    }
+
+    func testScrollAccumulatorSumsClampsAndClears() {
+        var s = ScrollAccumulator()
+        XCTAssertNil(s.flush())
+        s.add(x: 0.2, y: 0.3, dx: 0, dy: 0.4)
+        s.add(x: 0.25, y: 0.3, dx: 0.001, dy: 0.9)
+        XCTAssertEqual(s.flush(), .scroll(x: 0.25, y: 0.3, dx: 0.001, dy: 1))
+        XCTAssertNil(s.flush())
+        s.add(x: 0.5, y: 0.5, dx: 0.0001, dy: -0.0001)
+        XCTAssertNil(s.flush())
+    }
+
+    func testSplitNALsWithMixedStartCodesAndBackToAVCC() {
+        let vps: [UInt8] = [0x40, 0x01, 0x0C], sps: [UInt8] = [0x42, 0x01, 0x01], pps: [UInt8] = [0x44, 0x01]
+        let idr: [UInt8] = [0x26, 0x01, 0xAF, 0x00, 0x05]
+        var annexB: [UInt8] = []
+        annexB += [0, 0, 0, 1] + vps + [0, 0, 1] + sps + [0, 0, 0, 1] + pps + [0, 0, 1] + idr
+        let nals = AnnexB.splitNALs(Data(annexB))
+        XCTAssertEqual(nals, [Data(vps), Data(sps), Data(pps), Data(idr)])
+        XCTAssertEqual(nals.map { AnnexB.nalType($0, codec: .hevc) }, [32, 33, 34, 19])
+        XCTAssertEqual(nals.map { AnnexB.isParameterSet($0, codec: .hevc) }, [true, true, true, false])
+        XCTAssertTrue(AnnexB.isParameterSet(Data([0x67, 0x42]), codec: .h264))
+        XCTAssertFalse(AnnexB.isParameterSet(Data([0x65, 0x88]), codec: .h264))
+        let avcc = AnnexB.lengthPrefixed([Data(idr)])
+        XCTAssertEqual([UInt8](avcc), [0, 0, 0, 5] + idr)
+        // Round trip through the existing AVCC -> Annex B converter.
+        XCTAssertEqual(AnnexB.splitNALs(try! AnnexB.convert(avcc: AnnexB.lengthPrefixed(nals))), nals)
+        XCTAssertEqual(AnnexB.splitNALs(Data()), [])
+    }
+
+    func testShareDefaultsDoNotCollideWithForwardPorts() {
+        XCTAssertFalse([47100, 47101, 47102].contains(Int(ShareDefaults.controlPort)))
+        XCTAssertFalse([47100, 47101, 47102].contains(Int(ShareDefaults.udpPort)))
+        XCTAssertNotEqual(ShareDefaults.serviceType, "_dexmirror._tcp")
+    }
+}

@@ -58,7 +58,9 @@ jobs:
           DEXCAST_REQUIRE_TABLET: "1"
         run: zsh scripts/build.zsh
       - name: Host CLI smoke test (help text only, no screen capture)
-        run: DexCast.app/Contents/MacOS/dexcast-tablet-host --help
+        run: |
+          DexCast.app/Contents/MacOS/dexcast-tablet-host --help
+          DexCast.app/Contents/MacOS/dexcast-tablet-host view --help
       - name: Check bundle contents
         run: |
           test -x DexCast.app/Contents/MacOS/DexCast

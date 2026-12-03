@@ -142,8 +142,28 @@ final class TabletMirrorController: ObservableObject {
 
 struct TabletView: View {
     @ObservedObject var tablet: TabletMirrorController
+    @ObservedObject var viewer = TabletViewerController.shared
+    @AppStorage("tabletDirection") private var direction = "macToTablet"
 
     var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Picker("Direction", selection: $direction) {
+                Text("Mac → Tablet").tag("macToTablet")
+                Text("Tablet → Mac").tag("tabletToMac")
+            }
+            .pickerStyle(.segmented)
+            .frame(width: 320)
+            .padding(.horizontal, 20)
+            .padding(.top, 16)
+            if direction == "tabletToMac" {
+                TabletViewerPanel(viewer: viewer)
+            } else {
+                mirrorPanel
+            }
+        }
+    }
+
+    private var mirrorPanel: some View {
         VStack(alignment: .leading, spacing: 18) {
             HStack(spacing: 16) {
                 Image(systemName: "ipad.landscape")
@@ -205,6 +225,151 @@ struct TabletView: View {
             }
 
             Text("On the tablet, open DexCast Tablet, pick this Mac (or type its IP), and enter the pairing code. Latency and real-device behaviour are untested.")
+                .font(.system(size: 11))
+                .foregroundColor(.secondary)
+        }
+        .padding(20)
+    }
+}
+
+/// "Tablet → Mac": runs `dexcast-tablet-host view`, which opens a window showing the tablet's
+/// screen and sends clicks, drags, scrolls and typing back to it.
+final class TabletViewerController: ObservableObject {
+    static let shared = TabletViewerController()
+
+    @Published var running = false
+    @Published var statusLine = "Not viewing"
+    @Published var lastError = ""
+    @Published var stats = ""
+    @Published var host = UserDefaults.standard.string(forKey: "tabletViewerHost") ?? ""
+    @Published var code = ""
+
+    private var process: Process?
+    private var buffer = Data()
+
+    func toggle() { running ? stop() : start() }
+
+    func start() {
+        guard process == nil else { return }
+        guard let path = TabletMirrorController.shared.helperPath else {
+            lastError = "Tablet helper isn't built. Use the CI-built DexCast.app or run scripts/build.zsh."
+            return
+        }
+        let c = code.trimmingCharacters(in: .whitespaces)
+        guard c.count == 6, c.allSatisfy(\.isNumber) else {
+            lastError = "Type the 6-digit code shown on the tablet."
+            return
+        }
+        let h = host.trimmingCharacters(in: .whitespaces)
+        UserDefaults.standard.set(h, forKey: "tabletViewerHost")
+        var args = ["view", "--pair-code", c]
+        if !h.isEmpty { args += ["--host", h] }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: path)
+        p.arguments = args
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        out.fileHandleForReading.readabilityHandler = { [weak self] fh in
+            let d = fh.availableData
+            guard !d.isEmpty else { return }
+            DispatchQueue.main.async { self?.consume(d) }
+        }
+        p.terminationHandler = { [weak self] _ in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                out.fileHandleForReading.readabilityHandler = nil
+                self.process = nil
+                self.running = false
+                self.stats = ""
+                self.statusLine = "Not viewing"
+            }
+        }
+        do {
+            lastError = ""
+            try p.run()
+            process = p
+            running = true
+            statusLine = h.isEmpty ? "Looking for the tablet…" : "Connecting to \(h)…"
+        } catch {
+            lastError = "Couldn't start the viewer: \(error.localizedDescription)"
+        }
+    }
+
+    func stop() { process?.terminate() }
+
+    private func consume(_ d: Data) {
+        buffer.append(d)
+        while let nl = buffer.firstIndex(of: 0x0A) {
+            let line = String(decoding: buffer[buffer.startIndex..<nl], as: UTF8.self)
+            buffer.removeSubrange(buffer.startIndex...nl)
+            guard line.hasPrefix("DEXSTATUS "),
+                  let j = try? JSONSerialization.jsonObject(with: Data(line.dropFirst(10).utf8)) as? [String: Any],
+                  let event = j["event"] as? String else { continue }
+            switch event {
+            case "viewer-browsing": statusLine = "Looking for the tablet on this Wi-Fi…"
+            case "viewer-connected": statusLine = "Viewing \(j["name"] as? String ?? "tablet")"; lastError = ""
+            case "viewer-disconnected": statusLine = "Reconnecting…"
+            case "pairing-rejected": lastError = "Wrong pairing code. Check the code on the tablet."
+            case "error": lastError = j["message"] as? String ?? "Error"
+            case "viewer-stats":
+                let fps = j["fps"] as? Int ?? 0
+                let mbps = j["mbps"] as? Double ?? 0
+                let rtt = j["rttMs"] as? Double ?? -1
+                stats = String(format: "%ld fps · %.1f Mbps", fps, mbps) + (rtt >= 0 ? String(format: " · RTT %.0f ms", rtt) : "")
+            default: break
+            }
+        }
+    }
+}
+
+struct TabletViewerPanel: View {
+    @ObservedObject var viewer: TabletViewerController
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            HStack(spacing: 16) {
+                Image(systemName: "rectangle.on.rectangle")
+                    .font(.system(size: 40))
+                    .foregroundColor(.cyan)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("View Tablet")
+                        .font(.system(size: 22, weight: .black))
+                    Text("Show the Galaxy Tab's screen in a window on this Mac. Click to tap, drag to swipe, scroll, and type.")
+                        .font(.system(size: 12))
+                        .foregroundColor(.secondary)
+                }
+            }
+            HStack(spacing: 12) {
+                StatusCard(title: "Status", value: viewer.statusLine, icon: "dot.radiowaves.left.and.right",
+                           status: viewer.running ? (viewer.statusLine.hasPrefix("Viewing") ? "ok" : "warn") : "idle")
+                StatusCard(title: "Stream", value: viewer.stats.isEmpty ? "—" : viewer.stats, icon: "speedometer",
+                           status: viewer.stats.isEmpty ? "idle" : "ok")
+            }
+            HStack(spacing: 10) {
+                TextField("Pairing code from the tablet", text: $viewer.code)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 220)
+                    .disabled(viewer.running)
+                TextField("Tablet IP (blank = find automatically)", text: $viewer.host)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 280)
+                    .disabled(viewer.running)
+            }
+            Button(action: { viewer.toggle() }) {
+                Label(viewer.running ? "Stop Viewing" : "View Tablet",
+                      systemImage: viewer.running ? "stop.fill" : "play.fill")
+                    .font(.system(size: 14, weight: .bold))
+                    .padding(.vertical, 10).padding(.horizontal, 16)
+                    .background(RoundedRectangle(cornerRadius: 10).fill(viewer.running ? Color.red.opacity(0.7) : Color.cyan.opacity(0.7)))
+            }
+            .buttonStyle(.plain)
+            if !viewer.lastError.isEmpty {
+                Text(viewer.lastError)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(.orange)
+            }
+            Text("On the tablet: open DexCast Tablet → Share this tablet to the Mac, turn on the DexCast input service in Accessibility settings, tap Start sharing and choose \"Entire screen\". Then type the code shown there. In the viewer window: Esc or right-click = Back, ⌘⇧H = Home, ⌘⇧R = Recent apps. Untested on real devices.")
                 .font(.system(size: 11))
                 .foregroundColor(.secondary)
         }
