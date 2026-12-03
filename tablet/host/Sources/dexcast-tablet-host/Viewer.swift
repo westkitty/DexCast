@@ -512,7 +512,6 @@ final class TabletScreenView: NSView {
         switch e.keyCode {
         case 51: onInput?(.key("backspace"))
         case 36, 76: onInput?(.key("enter"))
-        case 48: onInput?(.key("tab"))
         case 53: onInput?(.key("back"))
         case 117, 123, 124, 125, 126: break   // forward delete and arrows: not mapped in v1
         default:

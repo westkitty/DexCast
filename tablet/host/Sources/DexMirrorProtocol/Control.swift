@@ -20,7 +20,7 @@ public enum ControlMessage: Equatable {
     /// Touch phases. Coordinates are 0...1 of the shared screen, origin top-left.
     public enum PointerAction: String, Codable, Equatable { case down, move, up, cancel }
     /// Keys the tablet understands in `key` messages.
-    public static let knownKeys: Set<String> = ["backspace", "enter", "tab", "back", "home", "recents"]
+    public static let knownKeys: Set<String> = ["backspace", "enter", "back", "home", "recents"]
 
     public enum ViewMode: String, Codable, Equatable { case single, both }
     public enum Transport: String, Codable, Equatable { case udp, tcp }

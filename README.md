@@ -1,6 +1,7 @@
 # DexCast 🐾
 
 > **Primary flow:** “Cast to Tablet”: mirror the MacBook screen *or* the external monitor to the Galaxy Tab S9 Ultra, switch between them instantly, or show both side by side.
+> **New (v0.2): Tablet → Mac.** Show the tablet's screen in a window on the Mac and control it with the mouse and keyboard.
 > **Purpose:** Less fiddling, more time sitting with Dexter, your aging tricolor Phalène dog.
 
 DexCast is a native macOS SwiftUI app. Its main job is now the **Tablet Mirror**: a custom low-latency engine (ScreenCaptureKit + VideoToolbox HEVC on the Mac, MediaCodec low-latency decoding on Android) that sends either of the Mac's two screens to the **DexCast Tablet** Android app over Wi-Fi or USB. It does not use Sunshine, Moonlight or the Fire Stick.
@@ -46,21 +47,21 @@ You need: the MacBook Air and the tablet on the **same Wi-Fi** (5 GHz if you can
 
 ### On the tablet (sideload the APK)
 
-The APK is built by GitHub Actions: open the PR's **Checks → Tablet mirror** run and download the **DexCastTablet-apk** artifact (a zip containing `app-release.apk`).
+The APK is built by GitHub Actions: open the PR's **Checks → Tablet mirror** run and download the **DexCastTablet-debug-apk** artifact (a zip containing `app-debug.apk`).
 
 Easiest install, from the Mac with the tablet plugged in by USB:
 1. On the tablet: **Settings → About tablet → Software information**, tap **Build number** 7 times, then **Settings → Developer options → USB debugging** on.
 2. On the Mac, unzip the download:
    ```
-   cd ~/Downloads && unzip -o DexCastTablet-apk.zip
+   cd ~/Downloads && unzip -o DexCastTablet-debug-apk.zip
    ```
 3. Install it:
    ```
-   adb install -r ~/Downloads/app-release.apk
+   adb install -r ~/Downloads/app-debug.apk
    ```
 4. On the tablet, tap **Allow** if it asks to trust this computer, then open **DexCast Tablet**.
 
-Without a cable: copy `app-release.apk` to the tablet (Quick Share, Google Drive…), open it in **My Files**, and allow **Install unknown apps** for My Files when Android asks.
+Without a cable: copy `app-debug.apk` to the tablet (Quick Share, Google Drive…), open it in **My Files**, and allow **Install unknown apps** for My Files when Android asks.
 
 ### Connect
 1. In DexCast Tablet, tap your Mac under **Macs found on this Wi-Fi** (or type the Mac's IP), enter the pairing code, tap **Connect**.
@@ -74,6 +75,52 @@ Without a cable: copy `app-release.apk` to the tablet (Quick Share, Google Drive
 ### Run the engine without the app (for testing)
 ```
 ~/DexCast/DexCast.app/Contents/MacOS/dexcast-tablet-host --help
+```
+
+## Tablet → Mac: view and control the tablet from the Mac
+
+> ⚠️ **Untested on real hardware** (v0.2). Builds and unit/loopback tests pass in CI.
+
+In DexCast's **Tablet** tab, switch the toggle at the top to **Tablet → Mac**.
+
+### Get the Mac app without Xcode (CI build)
+1. Download **DexCast-macOS-adhoc-signed** from the PR's **Checks → Tablet mirror** run, then unzip it:
+   ```
+   cd ~/Downloads && unzip -o DexCast-macOS-adhoc-signed.zip && unzip -o DexCast-macOS-adhoc.zip
+   ```
+2. Clear the download quarantine so macOS will open the ad-hoc-signed app:
+   ```
+   xattr -dr com.apple.quarantine ~/Downloads/DexCast.app
+   ```
+3. Quit any running DexCast, then move the new app in place of the old one:
+   ```
+   rm -rf ~/DexCast/DexCast.app && mv ~/Downloads/DexCast.app ~/DexCast/DexCast.app
+   ```
+4. Because the signature changed, reset the old Screen Recording grant (only needed for Mac → Tablet):
+   ```
+   tccutil reset ScreenCapture local.andrew.dexcast
+   ```
+5. Open it:
+   ```
+   open ~/DexCast/DexCast.app
+   ```
+
+### On the tablet (one-time)
+1. Install the new APK (same steps as above; v0.2 installs over v0.1).
+2. Open **DexCast Tablet** → **Tablet → Mac: share this tablet's screen to the Mac**.
+3. Turn on input control: **Open Accessibility settings** → **Installed apps → DexCast input → On → Allow**.
+   If the switch is greyed out ("Restricted setting", Android blocks sideloaded apps by default): tap **Open App info** → **⋮** (top right) → **Allow restricted settings**, confirm, then turn the switch on.
+
+### Each time
+1. On the tablet, tap **Start sharing**. When Android asks what to share, choose **Entire screen** (not "A single app"), then **Start**.
+2. The tablet shows a **6-digit code** and its IP address.
+3. On the Mac: DexCast → **Tablet** → **Tablet → Mac** → type the code (and the tablet's IP if it isn't found automatically) → **View Tablet**. Click **Allow** if macOS asks about the local network.
+4. In the window: **click = tap**, **drag = swipe** (shows on the tablet when you release), **scroll/two-finger trackpad = scroll**, **typing** goes into the focused text field, **Backspace/Enter** work, **Esc or right-click = Back**, **⌘⇧H = Home**, **⌘⇧R = Recent apps**. The title bar shows fps, Mbps and round-trip time.
+5. Stop from the tablet (**Stop sharing**, or the notification's **Stop**) or by closing the Mac window.
+
+From Terminal instead of the app:
+```
+~/DexCast/DexCast.app/Contents/MacOS/dexcast-tablet-host view --pair-code 123456 --host 192.168.1.50
 ```
 
 ---

@@ -1,3 +1,5 @@
 <resources>
     <string name="app_name">DexCast Tablet</string>
+    <string name="input_service_label">DexCast input</string>
+    <string name="input_service_description">Lets DexCast on your Mac tap, swipe, scroll and type on this tablet while you share the screen with it (Tablet → Mac). It only acts on input sent by a Mac you paired with the code on this tablet, over your local network. It does not read or store screen content.</string>
 </resources>

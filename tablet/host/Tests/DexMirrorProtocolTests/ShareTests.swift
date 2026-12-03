@@ -71,8 +71,12 @@ final class ShareTests: XCTestCase {
     func testSplitNALsWithMixedStartCodesAndBackToAVCC() {
         let vps: [UInt8] = [0x40, 0x01, 0x0C], sps: [UInt8] = [0x42, 0x01, 0x01], pps: [UInt8] = [0x44, 0x01]
         let idr: [UInt8] = [0x26, 0x01, 0xAF, 0x00, 0x05]
+        let four: [UInt8] = [0, 0, 0, 1], three: [UInt8] = [0, 0, 1]
         var annexB: [UInt8] = []
-        annexB += [0, 0, 0, 1] + vps + [0, 0, 1] + sps + [0, 0, 0, 1] + pps + [0, 0, 1] + idr
+        annexB.append(contentsOf: four); annexB.append(contentsOf: vps)
+        annexB.append(contentsOf: three); annexB.append(contentsOf: sps)
+        annexB.append(contentsOf: four); annexB.append(contentsOf: pps)
+        annexB.append(contentsOf: three); annexB.append(contentsOf: idr)
         let nals = AnnexB.splitNALs(Data(annexB))
         XCTAssertEqual(nals, [Data(vps), Data(sps), Data(pps), Data(idr)])
         XCTAssertEqual(nals.map { AnnexB.nalType($0, codec: .hevc) }, [32, 33, 34, 19])
@@ -80,7 +84,8 @@ final class ShareTests: XCTestCase {
         XCTAssertTrue(AnnexB.isParameterSet(Data([0x67, 0x42]), codec: .h264))
         XCTAssertFalse(AnnexB.isParameterSet(Data([0x65, 0x88]), codec: .h264))
         let avcc = AnnexB.lengthPrefixed([Data(idr)])
-        XCTAssertEqual([UInt8](avcc), [0, 0, 0, 5] + idr)
+        let expected: [UInt8] = [0, 0, 0, 5] + idr
+        XCTAssertEqual([UInt8](avcc), expected)
         // Round trip through the existing AVCC -> Annex B converter.
         XCTAssertEqual(AnnexB.splitNALs(try! AnnexB.convert(avcc: AnnexB.lengthPrefixed(nals))), nals)
         XCTAssertEqual(AnnexB.splitNALs(Data()), [])

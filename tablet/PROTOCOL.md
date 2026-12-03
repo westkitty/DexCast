@@ -1,6 +1,6 @@
-# DexCast tablet-mirror protocol v1
+# DexCast tablet-mirror protocol v1.1
 
-**Protocol version: 1 (frozen 2026-12-02). Any wire change must bump this line and the `version` byte.**
+**Protocol version: 1.1 (2026-12-02). 1.1 adds the reverse direction (Tablet → Mac) and four input messages. The video packet layout is unchanged, so the packet `version` byte stays `1`; 1.0 peers ignore the new message types. Any change to the packet layout must bump the `version` byte.**
 
 Implemented twice and tested against the same golden vectors:
 Swift `tablet/host/Sources/DexMirrorProtocol` and Kotlin `android/app/src/main/java/.../Protocol.kt`.
@@ -65,3 +65,28 @@ loss, withhold P-frames and send `keyframe` (rate-limited) until an IDR arrives.
 Tablet pings every 500 ms; offset = host − (send + receive)/2 from the lowest-RTT sample of the
 last 16. One-way network time = arrival + offset − (captureUs + encodeUs). Accuracy is about
 ±RTT/2 if Wi-Fi delay is asymmetric.
+
+## 1.1: Tablet → Mac (reverse direction)
+
+Same control framing, video packets, FEC, `DMC1` video hello and receiver policy as above, with
+the roles swapped: **the tablet is the server and sends video; the Mac is the viewer.**
+
+| Port | Transport | Use |
+|---|---|---|
+| 47110 | TCP | Control on the tablet. Bonjour `_dexshare._tcp` |
+| 47112 | UDP | Tablet's video socket. The Mac sends `DMC1`+token here every second; the tablet sends video back to the address that sent it |
+
+Flow: the Mac connects to 47110 and sends `hello` (same fields as v1; `pairCode` is the code shown
+on the tablet). The tablet answers `welcome` (`displays` holds one entry, stream 0, the tablet
+screen's encoded size; `tcpVideoPort` is 0) or `reject` then close. The Mac pings every 500 ms;
+the tablet drops a viewer after 6 s of silence. `keyframe` asks for an IDR. A new accepted `hello`
+replaces the previous viewer. Peers outside loopback/RFC 1918/link-local/ULA are refused.
+
+Mac → Tablet input (only accepted after a successful `hello`; coordinates are 0…1 of the tablet
+screen, origin top-left, clamped):
+- `{"type":"pointer","action":"down"|"move"|"up"|"cancel","x":0.5,"y":0.25}`: one finger. v1 of the
+  tablet app plays the whole stroke when `up` arrives, keeping the real press duration.
+- `{"type":"scroll","x":0.5,"y":0.5,"dx":0,"dy":0.1}`: finger movement in screen fractions (−1…1),
+  played as a 120 ms swipe from (x, y). The Mac sums wheel events and sends at most one per 50 ms.
+- `{"type":"text","text":"hello"}`: inserted at the cursor of the focused text field (max 2000 chars).
+- `{"type":"key","key":"backspace"|"enter"|"back"|"home"|"recents"}`: anything else is ignored.

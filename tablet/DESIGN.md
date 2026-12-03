@@ -104,3 +104,40 @@ each frame at most ~8 ms after it decodes.
 - HEVC low-latency rate control may not be available on every macOS version; the host falls back
   to the regular real-time encoder and logs which one it got. `--codec h264` is the alternative.
 - The DexCast app's existing Fire Stick features are unchanged but no longer the default.
+
+
+## Tablet → Mac (v0.2, protocol 1.1)
+
+The same engine, run backwards, so the Mac can show and control the Galaxy Tab.
+
+```
+Tablet: MediaProjection ─► VirtualDisplay ─► MediaCodec HEVC (surface input, KEY_LATENCY=1,
+        CBR, no B-frames, parameter sets on every IDR) ─► Fragmenter + XOR FEC ─► UDP 47112
+Mac:    UDP ─► Reassembler ─► Annex B → HVCC ─► CMSampleBuffer (DisplayImmediately)
+        ─► AVSampleBufferDisplayLayer (VideoToolbox hardware decode) in an AppKit window
+Mac input: NSEvent ─► aspect-fit mapping to 0…1 ─► JSON on TCP 47110
+Tablet input: AccessibilityService ─► dispatchGesture (tap/drag/scroll), ACTION_SET_TEXT (typing),
+              performGlobalAction (Back/Home/Recents). No root, no adb.
+```
+
+Choices:
+- **Tablet is the server.** The pairing code is shown where the screen is being shared, so whoever
+  is at the tablet approves the Mac, the same rule as the forward direction.
+- **The viewer is a plain AppKit window inside `dexcast-tablet-host` (`view` subcommand).** It needs
+  no SwiftUI macros, so it builds with the Command Line Tools and in CI. The DexCast app launches it
+  from the new "Tablet → Mac" side of the direction toggle.
+- **AVSampleBufferDisplayLayer** decodes in hardware and shows each frame the moment it's enqueued.
+  That saves writing a VTDecompressionSession and a Metal renderer.
+- **Strokes play on mouse-up.** Android can't stream a touch from an accessibility service
+  without `continueStroke` chaining, which is timing-sensitive. v1 plays the recorded path
+  with its real duration, so taps, long-presses and drags work but a drag shows on the tablet only
+  after you let go. Live strokes are the first planned follow-up.
+- The encoder runs while sharing even with no viewer, so a Mac connecting gets a picture straight away
+  (the first frame is an IDR because the tablet asks its encoder for one).
+
+Known limits (v0.2): UNTESTED on real devices; latency unmeasured (estimated 30–60 ms glass to
+glass, as the tablet encoder is slower than the M1's); not encrypted; video size fixed at the
+orientation sharing started in (rotate, then stop and start sharing again); no audio; no
+keyboard shortcuts beyond Backspace/Enter/Esc/⌘⇧H/⌘⇧R; text typing needs a focused editable
+field that supports ACTION_SET_TEXT (most do; some games and terminals won't); Samsung may stop
+the capture when the screen locks; the USB path isn't offered in this direction.
