@@ -79,6 +79,34 @@ object TextEdit {
         return Result(current.substring(0, a) + typed + current.substring(b), a + typed.length)
     }
 
+    /** Deletes the selection, or the one character (a whole surrogate pair) after the cursor. */
+    fun forwardDelete(current: String, selStart: Int, selEnd: Int): Result {
+        val (a, b) = range(current.length, selStart, selEnd)
+        if (a != b) return Result(current.substring(0, a) + current.substring(b), a)
+        if (a >= current.length) return Result(current, a)
+        val end = current.offsetByCodePoints(a, 1)
+        return Result(current.substring(0, a) + current.substring(end), a)
+    }
+
+    /**
+     * Cursor keys on a text field: returns the new (selectionStart, selectionEnd).
+     * shiftLeft/shiftRight extend the selection from its anchor (selectionStart).
+     */
+    fun moveCursor(len: Int, selStart: Int, selEnd: Int, key: String): Pair<Int, Int> {
+        val s = if (selStart < 0) len else selStart.coerceIn(0, len)
+        val e = if (selEnd < 0) len else selEnd.coerceIn(0, len)
+        val lo = minOf(s, e); val hi = maxOf(s, e)
+        return when (key) {
+            "left" -> if (lo != hi) lo to lo else maxOf(0, lo - 1).let { it to it }
+            "right" -> if (lo != hi) hi to hi else minOf(len, hi + 1).let { it to it }
+            "shiftLeft" -> s to maxOf(0, e - 1)
+            "shiftRight" -> s to minOf(len, e + 1)
+            "lineStart" -> 0 to 0
+            "lineEnd" -> len to len
+            else -> s to e
+        }
+    }
+
     /** Deletes the selection, or the one character (a whole surrogate pair) before the cursor. */
     fun backspace(current: String, selStart: Int, selEnd: Int): Result {
         val (a, b) = range(current.length, selStart, selEnd)

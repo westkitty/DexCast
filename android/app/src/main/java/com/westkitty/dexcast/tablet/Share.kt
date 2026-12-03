@@ -61,16 +61,21 @@ sealed class InputEvent {
 
 object ShareControl {
     val POINTER_ACTIONS = setOf("down", "move", "up", "cancel")
-    val KEYS = setOf("backspace", "enter", "back", "home", "recents")
+    val KEYS = setOf("backspace", "enter", "back", "home", "recents",
+        // 1.3
+        "delete", "tab", "left", "right", "up", "down", "lineStart", "lineEnd",
+        "shiftLeft", "shiftRight", "selectAll", "copy", "cut", "paste", "notifications", "quickSettings", "lock", "screenshot")
     const val MAX_TEXT = 2000
 
-    fun welcome(session: Long, udpPort: Int, codec: String, fps: Int, name: String, width: Int, height: Int, trust: String? = null): JSONObject {
+    fun welcome(session: Long, udpPort: Int, codec: String, fps: Int, name: String, width: Int, height: Int, trust: String? = null,
+                features: List<String>? = null): JSONObject {
         val inner = JSONObject()
             .put("session", java.lang.Long.toUnsignedString(session)).put("udpPort", udpPort)
             .put("tcpVideoPort", 0).put("codec", codec).put("fps", fps)
             .put("displays", JSONArray().put(JSONObject().put("stream", 0).put("name", name)
                 .put("width", width).put("height", height).put("builtin", true)))
         if (!trust.isNullOrEmpty()) inner.put("trust", trust)
+        if (features != null) inner.put("features", JSONArray(features))
         return JSONObject().put("type", "welcome").put("welcome", inner)
     }
 
