@@ -30,6 +30,8 @@ class ShareActivity : Activity() {
     private lateinit var inputText: TextView
     private lateinit var addrText: TextView
     private lateinit var startButton: Button
+    private lateinit var extraText: TextView
+    private var lastSentClip: String? = null
     private lateinit var forgetButton: Button
 
     private val tick = object : Runnable {
@@ -73,6 +75,14 @@ class ShareActivity : Activity() {
         }.also { it.id = android.view.View.generateViewId(); forgetButton = it })
         statusText = label("", 18f)
         form.addView(statusText)
+        extraText = label("", 16f, Color.rgb(180, 180, 180))
+        form.addView(extraText)
+        val live = android.widget.CheckBox(this).apply {
+            text = "Live dragging (turn off if an app misbehaves while dragging)"; textSize = 16f; setTextColor(Color.WHITE)
+            isChecked = InputService.liveEnabled
+            setOnCheckedChangeListener { _, c -> InputService.liveEnabled = c }
+        }
+        form.addView(live)
 
         form.addView(label("3. On the Mac", 24f).apply { setPadding(0, dp(24), 0, dp(4)) })
         form.addView(label("First time: DexCast → Tablet → Tablet → Mac → type this code → View Tablet. After that, just press View Tablet.", 16f, Color.rgb(180, 180, 180)))
@@ -94,9 +104,13 @@ class ShareActivity : Activity() {
             startService(Intent(this, ShareService::class.java).setAction(ShareService.ACTION_STOP))
             return
         }
-        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIFY)
-        }
+        val wanted = mutableListOf<String>()
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
+            wanted += Manifest.permission.POST_NOTIFICATIONS
+        // v4 audio: AudioPlaybackCapture needs RECORD_AUDIO (it captures what the tablet plays, not the microphone).
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
+            wanted += Manifest.permission.RECORD_AUDIO
+        if (wanted.isNotEmpty()) requestPermissions(wanted.toTypedArray(), REQ_NOTIFY)
         val mpm = getSystemService(MediaProjectionManager::class.java)
         @Suppress("DEPRECATION")
         startActivityForResult(mpm.createScreenCaptureIntent(), REQ_CAPTURE)
@@ -113,6 +127,18 @@ class ShareActivity : Activity() {
             .putExtra(ShareService.EXTRA_DATA, data))
         ShareService.status = "Starting…"
         refresh()
+    }
+
+    /** v4: Android 10+ only lets the focused app read the clipboard, so send it to the Mac when this screen is in front. */
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (!hasFocus) return
+        val clip = try { getSystemService(android.content.ClipboardManager::class.java)?.primaryClip } catch (_: Exception) { null }
+        val t = clip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString() ?: return
+        if (t.isNotEmpty() && t != lastSentClip) {
+            lastSentClip = t
+            Thread { ShareService.activeServer?.sendControl(Control13.clipboard(t.take(Control13.MAX_CLIPBOARD))) }.start()
+        }
     }
 
     private fun refresh() {
@@ -132,6 +158,8 @@ class ShareActivity : Activity() {
             else -> ShareService.pairCode
         }
         if (paired && !ShareService.running) codeText.textSize = 22f else if (ShareService.running && !paired) codeText.textSize = 64f
+        extraText.text = listOf(ShareService.viewerStats, ShareService.audioNote, ShareService.lastFile)
+            .filter { it.isNotEmpty() && ShareService.running }.joinToString("\n")
         addrText.text = "This tablet's address: " + (localAddresses().joinToString(", ").ifEmpty { "not on Wi-Fi?" })
     }
 
