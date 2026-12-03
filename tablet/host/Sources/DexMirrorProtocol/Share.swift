@@ -99,3 +99,36 @@ extension AnnexB {
         return codec == .hevc ? (32...34).contains(t) : (t == 7 || t == 8)
     }
 }
+
+
+/// Pure decisions for the Tablet → Mac viewer. Kept here so they can be tested on Linux.
+public enum ViewerPolicy {
+    public enum AfterDisconnect: Equatable {
+        case reconnect
+        case stop
+        case fallback(ip: String)
+    }
+
+    /// After the control connection drops: never retry a pairing reject (that would burn
+    /// through the tablet's 5-try lockout); otherwise reconnect, unless a remembered IP
+    /// can replace a Bonjour name that failed to resolve.
+    public static func afterDisconnect(pairingRejected: Bool, bonjourEndpoint: Bool, lastKnownIP: String?) -> AfterDisconnect {
+        if pairingRejected { return .stop }
+        if bonjourEndpoint, let ip = lastKnownIP, !ip.isEmpty { return .fallback(ip: ip) }
+        return .reconnect
+    }
+
+    /// When Bonjour yields no result after the browse timeout, use the last IP if we have one.
+    public static func afterBrowseTimeout(lastKnownIP: String?) -> AfterDisconnect {
+        if let ip = lastKnownIP, !ip.isEmpty { return .fallback(ip: ip) }
+        return .stop
+    }
+
+    /// Prefer a typed address, then the last IP that actually connected.
+    public static func hostArgument(typed: String, lastKnownIP: String?) -> String? {
+        let t = typed.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !t.isEmpty { return t }
+        let last = (lastKnownIP ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return last.isEmpty ? nil : last
+    }
+}

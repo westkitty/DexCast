@@ -87,8 +87,11 @@ final class ViewerSession {
     private var lastControlRx = Date()
     private var lastKeyframeAsk = Date.distantPast
     private var tabletName = "tablet"
+    private var lastKnownIP: String?
     private var generation = 0
     private var stopped = false
+    /// Set when we must not reconnect (wrong pairing code). A new click of View Tablet starts a fresh process.
+    private var noRetry = false
     // Stats for the window title.
     private var framesThisSecond = 0
     private var bytesThisSecond = 0
@@ -120,10 +123,18 @@ final class ViewerSession {
                 self.connect(to: r.endpoint)
             }
             b.start(queue: queue)
-            queue.asyncAfter(deadline: .now() + 10) { [weak self] in
+            queue.asyncAfter(deadline: .now() + 8) { [weak self] in
                 guard let self = self, gen == self.generation, self.control == nil else { return }
-                self.title("no tablet found — type its IP address in DexCast")
-                Status.emit(["event": "error", "message": "No sharing tablet found on this Wi-Fi. Type the tablet's IP address."])
+                self.browser?.cancel(); self.browser = nil
+                switch ViewerPolicy.afterBrowseTimeout(lastKnownIP: self.lastKnownIP) {
+                case .fallback(let ip):
+                    Status.emit(["event": "viewer-fallback", "host": ip, "reason": "bonjour-timeout"])
+                    self.title("Bonjour timed out — trying last address \(ip)")
+                    self.connect(to: .hostPort(host: NWEndpoint.Host(ip), port: NWEndpoint.Port(rawValue: self.opts.port)!))
+                default:
+                    self.title("no tablet found — type its IP address in DexCast")
+                    Status.emit(["event": "error", "message": "No sharing tablet found on this Wi-Fi. Type the tablet's IP address (shown on the tablet)."])
+                }
             }
         }
     }
@@ -141,8 +152,11 @@ final class ViewerSession {
             guard let self = self, gen == self.generation else { return }
             switch state {
             case .ready: self.controlReady(c)
-            case .failed(let e): self.lost("connection failed: \(e)")
-            case .waiting(let e): self.title("waiting for the tablet (\(e))")
+            case .failed(let e): self.failedToConnect(e)
+            case .waiting(let e):
+                self.title("waiting for the tablet (\(e))")
+                Status.emit(["event": "viewer-waiting", "message": "\(e)"])
+            case .cancelled: break
             default: break
             }
         }
@@ -162,6 +176,8 @@ final class ViewerSession {
             onFatal?("\(hs) isn't on your local network. DexCast only connects on the LAN.")
             stop(); return
         }
+        // Remember a usable IPv4 so a later Bonjour miss can fall back to it.
+        if case .ipv4 = host { lastKnownIP = hs; Status.emit(["event": "viewer-resolved", "host": hs]) }
         lastControlRx = Date()
         let screen = NSScreen.main?.frame.size ?? CGSize(width: 2560, height: 1600)
         let scale = NSScreen.main?.backingScaleFactor ?? 2
@@ -205,6 +221,7 @@ final class ViewerSession {
             startTimers()
             title("connected")
         case .reject(let reason):
+            noRetry = true
             Status.emit(["event": "pairing-rejected", "reason": reason])
             onFatal?("The tablet refused the connection: \(reason). Check the pairing code shown on the tablet.")
             stop()
@@ -302,13 +319,32 @@ final class ViewerSession {
         decoder.reset()
     }
 
+    private func failedToConnect(_ e: NWError) {
+        let bonjour: Bool
+        if case .service = control?.endpoint { bonjour = true } else { bonjour = false }
+        switch ViewerPolicy.afterDisconnect(pairingRejected: noRetry, bonjourEndpoint: bonjour, lastKnownIP: lastKnownIP) {
+        case .fallback(let ip):
+            Status.emit(["event": "viewer-fallback", "host": ip, "reason": "\(e)"])
+            control?.cancel(); control = nil
+            title("couldn't resolve the name — trying \(ip)")
+            connect(to: .hostPort(host: NWEndpoint.Host(ip), port: NWEndpoint.Port(rawValue: opts.port)!))
+        default:
+            lost("connection failed: \(e)")
+        }
+    }
+
     private func lost(_ why: String) {
         guard !stopped else { return }
-        Status.log("viewer: \(why); reconnecting")
         Status.emit(["event": "viewer-disconnected", "reason": why])
         teardown()
-        title("\(why) — reconnecting…")
-        queue.asyncAfter(deadline: .now() + 1) { [weak self] in self?.begin() }
+        switch ViewerPolicy.afterDisconnect(pairingRejected: noRetry, bonjourEndpoint: false, lastKnownIP: lastKnownIP) {
+        case .stop:
+            title(why)
+        default:
+            Status.log("viewer: \(why); reconnecting")
+            title("\(why) — reconnecting…")
+            queue.asyncAfter(deadline: .now() + 1) { [weak self] in self?.begin() }
+        }
     }
 
     func stop() {

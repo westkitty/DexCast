@@ -96,4 +96,26 @@ final class ShareTests: XCTestCase {
         XCTAssertFalse([47100, 47101, 47102].contains(Int(ShareDefaults.udpPort)))
         XCTAssertNotEqual(ShareDefaults.serviceType, "_dexmirror._tcp")
     }
+
+    func testViewerDoesNotRetryAfterPairingReject() {
+        XCTAssertEqual(ViewerPolicy.afterDisconnect(pairingRejected: true, bonjourEndpoint: true, lastKnownIP: "10.0.0.195"), .stop)
+        XCTAssertEqual(ViewerPolicy.afterDisconnect(pairingRejected: true, bonjourEndpoint: false, lastKnownIP: nil), .stop)
+    }
+
+    func testViewerFallsBackToLastIPWhenBonjourFails() {
+        XCTAssertEqual(ViewerPolicy.afterDisconnect(pairingRejected: false, bonjourEndpoint: true, lastKnownIP: "10.0.0.195"),
+                       .fallback(ip: "10.0.0.195"))
+        XCTAssertEqual(ViewerPolicy.afterBrowseTimeout(lastKnownIP: "10.0.0.195"), .fallback(ip: "10.0.0.195"))
+        XCTAssertEqual(ViewerPolicy.afterBrowseTimeout(lastKnownIP: nil), .stop)
+        // A direct IP connection that drops should reconnect, not invent a fallback.
+        XCTAssertEqual(ViewerPolicy.afterDisconnect(pairingRejected: false, bonjourEndpoint: false, lastKnownIP: "10.0.0.195"),
+                       .reconnect)
+    }
+
+    func testHostArgumentPrefersTypedThenRemembered() {
+        XCTAssertEqual(ViewerPolicy.hostArgument(typed: " 10.0.0.195 ", lastKnownIP: "10.0.0.8"), "10.0.0.195")
+        XCTAssertEqual(ViewerPolicy.hostArgument(typed: "", lastKnownIP: "10.0.0.195"), "10.0.0.195")
+        XCTAssertNil(ViewerPolicy.hostArgument(typed: "  ", lastKnownIP: nil))
+        XCTAssertNil(ViewerPolicy.hostArgument(typed: "", lastKnownIP: ""))
+    }
 }

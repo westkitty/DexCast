@@ -65,6 +65,9 @@ jobs:
         run: |
           test -x DexCast.app/Contents/MacOS/DexCast
           test -x DexCast.app/Contents/MacOS/dexcast-tablet-host
+          test -x DexCast.app/Contents/Helpers/DexCastViewer.app/Contents/MacOS/DexCastViewer
+          plutil -lint DexCast.app/Contents/Helpers/DexCastViewer.app/Contents/Info.plist
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' DexCast.app/Contents/Helpers/DexCastViewer.app/Contents/Info.plist | grep -qx local.andrew.dexcast.viewer
           codesign --verify --deep DexCast.app
           plutil -lint DexCast.app/Contents/Info.plist
       - name: Run scripts/test.zsh

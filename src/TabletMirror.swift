@@ -19,13 +19,41 @@ final class TabletMirrorController: ObservableObject {
     private var buffer = Data()
 
     /// Looks for the helper next to the app binary first, then in the source checkout.
+    /// `Bundle.main.bundleURL` is already the .app, so "Contents/MacOS/…" is appended to that,
+    /// not to the parent of the .app (a previous typo that silently failed to find the helper
+    /// when DexCast was launched as an application).
     var helperPath: String? {
+        let bundle = Bundle.main.bundleURL
         let candidates = [
-            Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/dexcast-tablet-host").path,
+            bundle.appendingPathComponent("Contents/MacOS/dexcast-tablet-host").path,
+            // Some layouts put the executable in Contents/MacOS and Bundle.main.bundleURL
+            // already includes that; also try relative to the running executable.
+            Bundle.main.executableURL?.deletingLastPathComponent()
+                .appendingPathComponent("dexcast-tablet-host").path,
             FileManager.default.homeDirectoryForCurrentUser
                 .appendingPathComponent("DexCast/tablet/host/.build/release/dexcast-tablet-host").path,
-        ]
+            FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent("DexCast/DexCast.app/Contents/MacOS/dexcast-tablet-host").path,
+            "/Applications/DexCast.app/Contents/MacOS/dexcast-tablet-host",
+        ].compactMap { $0 }
         return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
+    }
+
+    /// The viewer as its own .app (own bundle id). Required when launching from the DexCast UI:
+    /// a second AppKit binary that shares DexCast's bundle never gets its own window.
+    var viewerAppPath: String? {
+        let bundle = Bundle.main.bundleURL
+        let candidates = [
+            bundle.appendingPathComponent("Contents/Helpers/DexCastViewer.app").path,
+            Bundle.main.executableURL?.deletingLastPathComponent().deletingLastPathComponent()
+                .appendingPathComponent("Helpers/DexCastViewer.app").path,
+            FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent("DexCast/DexCast.app/Contents/Helpers/DexCastViewer.app").path,
+            "/Applications/DexCast.app/Contents/Helpers/DexCastViewer.app",
+        ].compactMap { $0 }
+        return candidates.first {
+            FileManager.default.isExecutableFile(atPath: $0 + "/Contents/MacOS/DexCastViewer")
+        }
     }
 
     func toggle() { running ? stop() : start() }
@@ -240,78 +268,174 @@ final class TabletViewerController: ObservableObject {
     @Published var running = false
     @Published var statusLine = "Not viewing"
     @Published var lastError = ""
+    @Published var logLines: [String] = []
     @Published var stats = ""
     @Published var host = UserDefaults.standard.string(forKey: "tabletViewerHost") ?? ""
-    @Published var code = ""
+    @Published var code = UserDefaults.standard.string(forKey: "tabletViewerCode") ?? ""
 
     private var process: Process?
+    private var outPipe: Pipe?
+    private var errPipe: Pipe?
     private var buffer = Data()
+    private var errBuffer = Data()
+    /// Prevents a stale terminationHandler from clearing a newer launch.
+    private var generation = 0
+    private var stopping = false
 
     func toggle() { running ? stop() : start() }
 
     func start() {
         guard process == nil else { return }
-        guard let path = TabletMirrorController.shared.helperPath else {
-            lastError = "Tablet helper isn't built. Use the CI-built DexCast.app or run scripts/build.zsh."
-            return
-        }
-        let c = code.trimmingCharacters(in: .whitespaces)
+        let c = code.trimmingCharacters(in: .whitespacesAndNewlines)
         guard c.count == 6, c.allSatisfy(\.isNumber) else {
             lastError = "Type the 6-digit code shown on the tablet."
             return
         }
-        let h = host.trimmingCharacters(in: .whitespaces)
-        UserDefaults.standard.set(h, forKey: "tabletViewerHost")
-        var args = ["view", "--pair-code", c]
-        if !h.isEmpty { args += ["--host", h] }
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: path)
-        p.arguments = args
-        let out = Pipe()
-        p.standardOutput = out
-        p.standardError = FileHandle.nullDevice
-        out.fileHandleForReading.readabilityHandler = { [weak self] fh in
-            let d = fh.availableData
-            guard !d.isEmpty else { return }
-            DispatchQueue.main.async { self?.consume(d) }
+        let typed = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        let remembered = UserDefaults.standard.string(forKey: "tabletViewerLastIP") ?? ""
+        // Prefer what the user typed; otherwise the last IP that actually connected.
+        let h = typed.isEmpty ? remembered : typed
+        UserDefaults.standard.set(typed, forKey: "tabletViewerHost")
+        UserDefaults.standard.set(c, forKey: "tabletViewerCode")
+
+        // Prefer the nested DexCastViewer.app so the viewer has its own bundle id
+        // (local.andrew.dexcast.viewer). Falling back to the bare binary only works
+        // from Terminal, when DexCast itself is not already running.
+        var exec: URL?
+        var args: [String]
+        if let app = TabletMirrorController.shared.viewerAppPath {
+            exec = URL(fileURLWithPath: app + "/Contents/MacOS/DexCastViewer")
+            args = ["view", "--pair-code", c]
+        } else if let path = TabletMirrorController.shared.helperPath {
+            exec = URL(fileURLWithPath: path)
+            args = ["view", "--pair-code", c]
+            lastError = "Viewer helper app missing; launching the bare binary. If no window appears, reinstall the CI-built DexCast.app."
+        } else {
+            lastError = "Tablet viewer isn't in this app. Use the CI-built DexCast.app (it includes Contents/Helpers/DexCastViewer.app)."
+            return
         }
-        p.terminationHandler = { [weak self] _ in
+        if !h.isEmpty { args += ["--host", h] }
+
+        let p = Process()
+        p.executableURL = exec
+        p.arguments = args
+        // A clean environment avoids inheriting DexCast's unexpected vars; keep PATH.
+        var env = ProcessInfo.processInfo.environment
+        env["DEXCAST_VIEWER"] = "1"
+        p.environment = env
+        let out = Pipe()
+        let err = Pipe()
+        p.standardOutput = out
+        p.standardError = err
+        // Read on a dedicated queue and hop to main, so a full pipe can't stall the helper.
+        let q = DispatchQueue(label: "dexcast.viewer.stdio")
+        func pump(_ fh: FileHandle, errStream: Bool) {
+            fh.readabilityHandler = { [weak self] h in
+                let d = h.availableData
+                if d.isEmpty { h.readabilityHandler = nil; return }
+                q.async { DispatchQueue.main.async { self?.consume(d, stderr: errStream) } }
+            }
+        }
+        pump(out.fileHandleForReading, errStream: false)
+        pump(err.fileHandleForReading, errStream: true)
+        generation += 1
+        let gen = generation
+        p.terminationHandler = { [weak self] proc in
             DispatchQueue.main.async {
-                guard let self = self else { return }
+                guard let self = self, self.generation == gen else { return }
                 out.fileHandleForReading.readabilityHandler = nil
+                err.fileHandleForReading.readabilityHandler = nil
                 self.process = nil
+                self.outPipe = nil
+                self.errPipe = nil
                 self.running = false
                 self.stats = ""
-                self.statusLine = "Not viewing"
+                if !self.stopping && self.lastError.isEmpty && proc.terminationStatus != 0 {
+                    self.lastError = "Viewer exited (code \(proc.terminationStatus))."
+                }
+                if !self.statusLine.hasPrefix("Wrong pairing") {
+                    self.statusLine = self.stopping ? "Not viewing" : (self.lastError.isEmpty ? "Viewer closed" : self.lastError)
+                }
+                self.stopping = false
+                self.appendLog("viewer exited (code \(proc.terminationStatus))")
             }
         }
         do {
-            lastError = ""
+            if lastError.hasPrefix("Viewer helper app missing") == false { lastError = "" }
+            stopping = false
             try p.run()
             process = p
+            outPipe = out
+            errPipe = err
             running = true
             statusLine = h.isEmpty ? "Looking for the tablet…" : "Connecting to \(h)…"
+            appendLog("started \(exec!.path) \(args.joined(separator: " "))")
         } catch {
             lastError = "Couldn't start the viewer: \(error.localizedDescription)"
+            appendLog(lastError)
         }
     }
 
-    func stop() { process?.terminate() }
+    func stop() {
+        stopping = true
+        process?.terminate()
+    }
 
-    private func consume(_ d: Data) {
+    private func appendLog(_ line: String) {
+        let stamp = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium)
+        logLines.append("\(stamp)  \(line)")
+        if logLines.count > 40 { logLines.removeFirst(logLines.count - 40) }
+    }
+
+    private func consume(_ d: Data, stderr: Bool) {
+        if stderr {
+            errBuffer.append(d)
+            while let nl = errBuffer.firstIndex(of: 0x0A) {
+                let line = String(decoding: errBuffer[errBuffer.startIndex..<nl], as: UTF8.self)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                errBuffer.removeSubrange(errBuffer.startIndex...nl)
+                if !line.isEmpty { appendLog(line) }
+            }
+            return
+        }
         buffer.append(d)
         while let nl = buffer.firstIndex(of: 0x0A) {
             let line = String(decoding: buffer[buffer.startIndex..<nl], as: UTF8.self)
             buffer.removeSubrange(buffer.startIndex...nl)
+            appendLog(line)
             guard line.hasPrefix("DEXSTATUS "),
                   let j = try? JSONSerialization.jsonObject(with: Data(line.dropFirst(10).utf8)) as? [String: Any],
                   let event = j["event"] as? String else { continue }
             switch event {
+            case "viewer-starting":
+                let dest = j["host"] as? String ?? ""
+                statusLine = dest == "bonjour" || dest.isEmpty ? "Looking for the tablet…" : "Connecting to \(dest)…"
             case "viewer-browsing": statusLine = "Looking for the tablet on this Wi-Fi…"
-            case "viewer-connected": statusLine = "Viewing \(j["name"] as? String ?? "tablet")"; lastError = ""
-            case "viewer-disconnected": statusLine = "Reconnecting…"
-            case "pairing-rejected": lastError = "Wrong pairing code. Check the code on the tablet."
-            case "error": lastError = j["message"] as? String ?? "Error"
+            case "viewer-connected":
+                statusLine = "Viewing \(j["name"] as? String ?? "tablet")"
+                lastError = ""
+            case "viewer-resolved":
+                if let ip = j["host"] as? String, !ip.isEmpty {
+                    UserDefaults.standard.set(ip, forKey: "tabletViewerLastIP")
+                    // Don't overwrite a host the user typed, but fill a blank field.
+                    if host.trimmingCharacters(in: .whitespaces).isEmpty { host = ip }
+                }
+            case "viewer-fallback":
+                if let ip = j["host"] as? String {
+                    statusLine = "Couldn't use Bonjour; trying \(ip)…"
+                    appendLog("fallback to \(ip) (\(j["reason"] as? String ?? ""))")
+                }
+            case "viewer-waiting":
+                statusLine = j["message"] as? String ?? "Waiting for the tablet"
+            case "viewer-disconnected":
+                statusLine = "Reconnecting… (\(j["reason"] as? String ?? "lost connection"))"
+            case "pairing-rejected":
+                lastError = "Wrong pairing code. The viewer stopped so it doesn't lock the tablet out. Check the code and try again."
+                statusLine = "Wrong pairing code — stopped"
+                stopping = true   // the helper exits itself; don't treat that as a crash
+            case "error":
+                lastError = j["message"] as? String ?? "Error"
+                statusLine = lastError
             case "viewer-stats":
                 let fps = j["fps"] as? Int ?? 0
                 let mbps = j["mbps"] as? Double ?? 0
@@ -368,8 +492,20 @@ struct TabletViewerPanel: View {
                 Text(viewer.lastError)
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundColor(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            Text("On the tablet: open DexCast Tablet → Share this tablet to the Mac, turn on the DexCast input service in Accessibility settings, tap Start sharing and choose \"Entire screen\". Then type the code shown there. In the viewer window: Esc or right-click = Back, ⌘⇧H = Home, ⌘⇧R = Recent apps. Untested on real devices.")
+            if !viewer.logLines.isEmpty {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("VIEWER LOG").font(.system(size: 9, weight: .bold)).foregroundColor(.secondary)
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 1) {
+                            ForEach(viewer.logLines, id: \.self) { Text($0).font(.system(size: 10, design: .monospaced)) }
+                        }
+                    }
+                    .frame(maxHeight: 120)
+                }
+            }
+            Text("On the tablet: open DexCast Tablet → Share this tablet to the Mac, turn on the DexCast input service in Accessibility settings, tap Start sharing and choose \"Entire screen\". Then type the code shown there. If the window doesn't appear, look at the log below the button. In the viewer window: Esc or right-click = Back, ⌘⇧H = Home, ⌘⇧R = Recent apps.")
                 .font(.system(size: 11))
                 .foregroundColor(.secondary)
         }

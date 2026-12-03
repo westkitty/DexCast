@@ -114,7 +114,7 @@ In DexCast's **Tablet** tab, switch the toggle at the top to **Tablet → Mac**.
 ### Each time
 1. On the tablet, tap **Start sharing**. When Android asks what to share, choose **Entire screen** (not "A single app"), then **Start**.
 2. The tablet shows a **6-digit code** and its IP address.
-3. On the Mac: DexCast → **Tablet** → **Tablet → Mac** → type the code (and the tablet's IP if it isn't found automatically) → **View Tablet**. Click **Allow** if macOS asks about the local network.
+3. On the Mac: DexCast → **Tablet** → **Tablet → Mac** → type the code (and the tablet's IP if it isn't found automatically) → **View Tablet**. A **DexCast Viewer** window should open. Click **Allow** if macOS asks about the local network (the viewer is a helper app, `local.andrew.dexcast.viewer`, so it may ask once even if DexCast already has permission). If no window appears, the log under the button shows why. After a successful connection the tablet's IP is remembered and used if Bonjour can't resolve the name next time.
 4. In the window: **click = tap**, **drag = swipe** (shows on the tablet when you release), **scroll/two-finger trackpad = scroll**, **typing** goes into the focused text field, **Backspace/Enter** work, **Esc or right-click = Back**, **⌘⇧H = Home**, **⌘⇧R = Recent apps**. The title bar shows fps, Mbps and round-trip time.
 5. Stop from the tablet (**Stop sharing**, or the notification's **Stop**) or by closing the Mac window.
 
