@@ -15,6 +15,13 @@ final class TabletMirrorController: ObservableObject {
     @Published var streamLines: [String] = []
     @Published var lastError = ""
     @Published var codec = "hevc"
+    /// v4: "Extend" makes the tablet a second Mac display (virtual display; experimental). Off = mirror.
+    @Published var extend = UserDefaults.standard.bool(forKey: "tabletExtend") {
+        didSet { UserDefaults.standard.set(extend, forKey: "tabletExtend") }
+    }
+    @Published var sendAudio = UserDefaults.standard.object(forKey: "tabletSendAudio") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(sendAudio, forKey: "tabletSendAudio") }
+    }
 
     private var process: Process?
     private var buffer = Data()
@@ -69,7 +76,10 @@ final class TabletMirrorController: ObservableObject {
         }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: path)
-        p.arguments = ["--codec", codec]
+        var args = ["--codec", codec]
+        if extend { args.append("--extend") }
+        if !sendAudio { args.append("--no-audio") }
+        p.arguments = args
         let out = Pipe()
         p.standardOutput = out
         p.standardError = FileHandle.nullDevice
@@ -238,6 +248,16 @@ struct TabletView: View {
                     Text("H.264").tag("h264")
                 }
                 .frame(width: 160)
+                Picker("Mode", selection: $tablet.extend) {
+                    Text("Mirror").tag(false)
+                    Text("Extend").tag(true)
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 170)
+                .disabled(tablet.running)
+                .help("Extend makes the tablet a second display for this Mac (experimental). Restart the mirror to switch.")
+                Toggle("Mac audio", isOn: $tablet.sendAudio)
+                    .disabled(tablet.running)
                 .disabled(tablet.running)
             }
 

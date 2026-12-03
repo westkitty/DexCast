@@ -222,11 +222,16 @@ data class Welcome(
 
 /** Control messages: 4-byte big-endian length + JSON object with a "type" key. */
 object Control {
+    /** v4: set from the app's "Play Mac audio" switch. */
+    @Volatile var macAudio = true
+
     fun hello(pairCode: String, name: String, maxWidth: Int, maxHeight: Int, maxFps: Int, usb: Boolean): JSONObject =
         JSONObject().put("type", "hello").put("hello", JSONObject()
             .put("proto", 1).put("pairCode", pairCode).put("name", name)
             .put("maxWidth", maxWidth).put("maxHeight", maxHeight).put("maxFps", maxFps)
-            .put("transport", if (usb) "tcp" else "udp"))
+            .put("transport", if (usb) "tcp" else "udp")
+            // v4: ask the Mac for its audio (UDP only; old hosts ignore this key).
+            .put("audio", !usb && macAudio))
 
     fun select(both: Boolean, stream: Int): JSONObject =
         JSONObject().put("type", "select").put("mode", if (both) "both" else "single").put("stream", stream)

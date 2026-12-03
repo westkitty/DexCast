@@ -1,6 +1,7 @@
 #if os(macOS)
 import Foundation
 import Network
+import ScreenCaptureKit
 import DexMirrorProtocol
 
 /// Where encoded video goes: UDP datagrams on Wi-Fi, or a length-prefixed TCP
@@ -193,7 +194,7 @@ final class MirrorServer {
             case .lockedOut:
                 send(.reject(reason: "Too many wrong codes, wait 30 seconds"), on: c, thenClose: true); return
             }
-            guard h.proto == 1 || h.proto == 2 else { send(.reject(reason: "Unsupported protocol \(h.proto)"), on: c, thenClose: true); return }
+            guard (1...Proto13.helloProto).contains(h.proto) else { send(.reject(reason: "Unsupported protocol \(h.proto)"), on: c, thenClose: true); return }
             session?.stop()
             let s = ClientSession(control: c, hello: h, options: options)
             session = s
@@ -224,6 +225,13 @@ final class MirrorServer {
             s.requestKeyframe(stream)
         case .ping(let t):
             send(.pong(clientUs: t, hostUs: HostClock.nowUs()), on: c)
+        case .quality(let p):
+            guard let s = session, s.control === c else { return }
+            s.setQuality(p)
+            Status.emit(["event": "quality", "preset": p.rawValue])
+        case .audio(let on):
+            guard let s = session, s.control === c else { return }
+            s.setAudio(on)
         default:
             break
         }
@@ -323,8 +331,43 @@ final class ClientSession {
             // With --no-warm only the shown screen is captured; others start on demand.
             if options.warmStandby || d.stream == 0 { try await p.start() }
         }
+        if hello.audio == true && options.audio, let d = displays.first { audioDisplay = d.scDisplay; setAudio(true) }
         return .init(session: String(token), udpPort: Int(options.udpPort), tcpVideoPort: Int(options.tcpVideoPort),
-                     codec: options.codec.rawValue, fps: fps, displays: displays.map(\.wire))
+                     codec: options.codec.rawValue, fps: fps, displays: displays.map(\.wire),
+                     features: Proto13.features)
+    }
+
+    // MARK: v4
+
+    private var audioCapture: HostAudioCapture?
+    private var audioDisplay: SCDisplay?
+
+    func setAudio(_ on: Bool) {
+        lock.lock()
+        let existing = audioCapture
+        if !on { audioCapture = nil }
+        lock.unlock()
+        if !on { existing?.stop(); return }
+        guard existing == nil, options.audio, let d = audioDisplay else { return }
+        let cap = HostAudioCapture { [weak self] pkt in self?.sendAudio(pkt) }
+        lock.lock(); audioCapture = cap; lock.unlock()
+        Task {
+            do { try await cap.start(display: d) }
+            catch { Status.log("audio capture failed: \(error.localizedDescription)") }
+        }
+    }
+
+    /// Audio rides the UDP video path only (the USB/TCP path stays video-only).
+    private func sendAudio(_ pkt: Data) {
+        lock.lock(); let s = sink as? UDPSink; lock.unlock()
+        s?.send([pkt], keyframe: false)
+    }
+
+    /// The tablet's Sharper/Faster slider: bitrate only (resolution stays, so no encoder restart).
+    func setQuality(_ p: QualityPreset) {
+        lock.lock(); let ps = pipelines; let both = mode == .both; lock.unlock()
+        let rate = both ? p.bitrate / 2 : p.bitrate
+        for (_, pl) in ps { pl.setBitrate(rate) }
     }
 
     func stop() {
@@ -333,7 +376,10 @@ final class ClientSession {
         pipelines.removeAll()
         let s = sink
         sink = nil
+        let a = audioCapture
+        audioCapture = nil
         lock.unlock()
+        a?.stop()
         ps.forEach { $0.stop() }
         s?.close()
     }
