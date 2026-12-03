@@ -23,34 +23,35 @@ final class TabletMirrorController: ObservableObject {
     /// not to the parent of the .app (a previous typo that silently failed to find the helper
     /// when DexCast was launched as an application).
     var helperPath: String? {
-        let bundle = Bundle.main.bundleURL
-        let candidates = [
-            bundle.appendingPathComponent("Contents/MacOS/dexcast-tablet-host").path,
-            // Some layouts put the executable in Contents/MacOS and Bundle.main.bundleURL
-            // already includes that; also try relative to the running executable.
-            Bundle.main.executableURL?.deletingLastPathComponent()
-                .appendingPathComponent("dexcast-tablet-host").path,
+        var candidates = [
+            Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/dexcast-tablet-host").path,
             FileManager.default.homeDirectoryForCurrentUser
                 .appendingPathComponent("DexCast/tablet/host/.build/release/dexcast-tablet-host").path,
             FileManager.default.homeDirectoryForCurrentUser
                 .appendingPathComponent("DexCast/DexCast.app/Contents/MacOS/dexcast-tablet-host").path,
             "/Applications/DexCast.app/Contents/MacOS/dexcast-tablet-host",
-        ].compactMap { $0 }
+        ]
+        if let nextToBinary = Bundle.main.executableURL?.deletingLastPathComponent()
+            .appendingPathComponent("dexcast-tablet-host").path {
+            candidates.insert(nextToBinary, at: 1)
+        }
         return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
     }
 
     /// The viewer as its own .app (own bundle id). Required when launching from the DexCast UI:
     /// a second AppKit binary that shares DexCast's bundle never gets its own window.
     var viewerAppPath: String? {
-        let bundle = Bundle.main.bundleURL
-        let candidates = [
-            bundle.appendingPathComponent("Contents/Helpers/DexCastViewer.app").path,
-            Bundle.main.executableURL?.deletingLastPathComponent().deletingLastPathComponent()
-                .appendingPathComponent("Helpers/DexCastViewer.app").path,
+        var candidates = [
+            Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/DexCastViewer.app").path,
             FileManager.default.homeDirectoryForCurrentUser
                 .appendingPathComponent("DexCast/DexCast.app/Contents/Helpers/DexCastViewer.app").path,
             "/Applications/DexCast.app/Contents/Helpers/DexCastViewer.app",
-        ].compactMap { $0 }
+        ]
+        if let nested = Bundle.main.executableURL?
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Helpers/DexCastViewer.app").path {
+            candidates.insert(nested, at: 1)
+        }
         return candidates.first {
             FileManager.default.isExecutableFile(atPath: $0 + "/Contents/MacOS/DexCastViewer")
         }
