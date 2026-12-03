@@ -30,6 +30,7 @@ class ShareActivity : Activity() {
     private lateinit var inputText: TextView
     private lateinit var addrText: TextView
     private lateinit var startButton: Button
+    private lateinit var forgetButton: Button
 
     private val tick = object : Runnable {
         override fun run() { refresh(); main.postDelayed(this, 1000) }
@@ -45,8 +46,8 @@ class ShareActivity : Activity() {
         super.onCreate(savedInstanceState)
         val form = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(48), dp(40), dp(48), dp(40)) }
         form.addView(label("Share this tablet to the Mac", 36f).apply { typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL) })
-        form.addView(label("Shows this screen in DexCast on your Mac (Tablet → Mac) and lets the Mac tap, swipe, scroll and type here. " +
-            "Same Wi-Fi only. Untested on real devices.", 18f, Color.rgb(210, 210, 210)))
+        form.addView(label("Shows this screen in DexCast on your Mac and lets the Mac tap, swipe, scroll and type here. " +
+            "After you pair once with the code, each side is just one button: Start sharing here, View Tablet on the Mac. Same Wi-Fi only.", 18f, Color.rgb(210, 210, 210)))
 
         form.addView(label("1. Let the Mac control this tablet", 24f).apply { setPadding(0, dp(24), 0, dp(4)) })
         inputText = label("", 18f)
@@ -61,14 +62,20 @@ class ShareActivity : Activity() {
         form.addView(row)
 
         form.addView(label("2. Start sharing", 24f).apply { setPadding(0, dp(24), 0, dp(4)) })
-        form.addView(label("When Android asks, choose \"Entire screen\" (not a single app), then Start.", 16f, Color.rgb(180, 180, 180)))
+        form.addView(label("When Android asks, choose \"Entire screen\" (not a single app), then Start. " +
+            "Android 14 and later will ask again if this app is killed or capture ends — that's an Android rule, not something DexCast can skip. " +
+            "While sharing stays on, the Mac can disconnect and come back without a new prompt.", 16f, Color.rgb(180, 180, 180)))
         startButton = button("Start sharing") { toggle() }
         form.addView(startButton)
+        form.addView(button("Forget this Mac") {
+            ShareService.forget(this)
+            refresh()
+        }.also { it.id = android.view.View.generateViewId(); forgetButton = it })
         statusText = label("", 18f)
         form.addView(statusText)
 
         form.addView(label("3. On the Mac", 24f).apply { setPadding(0, dp(24), 0, dp(4)) })
-        form.addView(label("DexCast → Tablet → Tablet → Mac → type this code → View Tablet", 16f, Color.rgb(180, 180, 180)))
+        form.addView(label("First time: DexCast → Tablet → Tablet → Mac → type this code → View Tablet. After that, just press View Tablet.", 16f, Color.rgb(180, 180, 180)))
         codeText = label("—", 64f, Color.rgb(0, 220, 255)).apply { typeface = Typeface.MONOSPACE }
         form.addView(codeText)
         addrText = label("", 18f)
@@ -112,10 +119,19 @@ class ShareActivity : Activity() {
         val on = InputService.enabled
         inputText.text = if (on) "Input control: ON" else "Input control: OFF (the Mac can watch but not control)"
         inputText.setTextColor(if (on) Color.rgb(120, 230, 140) else Color.rgb(255, 170, 60))
+        val paired = ShareService.isPaired(this)
         startButton.text = if (ShareService.running) "Stop sharing" else "Start sharing"
+        forgetButton.visibility = if (paired) android.view.View.VISIBLE else android.view.View.GONE
         statusText.text = listOf(ShareService.status, ShareService.detail.takeIf { ShareService.running } ?: "")
             .filter { it.isNotEmpty() }.joinToString("  ·  ")
-        codeText.text = if (ShareService.running) ShareService.pairCode else "—"
+        // After a lasting pairing the code is only needed to pair a different Mac (Forget first).
+        codeText.text = when {
+            !ShareService.running -> if (paired) "Paired — just press Start sharing" else "—"
+            paired && ShareService.viewerName != null -> "Paired with ${ShareService.viewerName}"
+            paired -> ShareService.pairCode + "  (already paired; code only if you need to pair again)"
+            else -> ShareService.pairCode
+        }
+        if (paired && !ShareService.running) codeText.textSize = 22f else if (ShareService.running && !paired) codeText.textSize = 64f
         addrText.text = "This tablet's address: " + (localAddresses().joinToString(", ").ifEmpty { "not on Wi-Fi?" })
     }
 

@@ -217,6 +217,7 @@ data class DisplayInfo(val stream: Int, val name: String, val width: Int, val he
 data class Welcome(
     val session: Long, val udpPort: Int, val tcpVideoPort: Int, val codec: String, val fps: Int,
     val displays: List<DisplayInfo>,
+    val trust: String? = null,
 )
 
 /** Control messages: 4-byte big-endian length + JSON object with a "type" key. */
@@ -250,7 +251,8 @@ object Control {
         }
         // The token is an unsigned 64-bit decimal string.
         val token = java.lang.Long.parseUnsignedLong(w.getString("session"))
-        return Welcome(token, w.getInt("udpPort"), w.getInt("tcpVideoPort"), w.getString("codec"), w.getInt("fps"), displays)
+        val trust = w.optString("trust", "").takeIf { it.isNotEmpty() }
+        return Welcome(token, w.getInt("udpPort"), w.getInt("tcpVideoPort"), w.getString("codec"), w.getInt("fps"), displays, trust)
     }
 }
 

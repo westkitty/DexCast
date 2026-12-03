@@ -14,13 +14,17 @@ struct ViewerOptions {
     var host: String?
     var port: UInt16 = ShareDefaults.controlPort
     var pairCode = ""
+    var trust = ""
+    var bonjourName = ""
 
     static let usage = """
     dexcast-tablet-host view — show the Galaxy Tab's screen on this Mac and control it.
 
-    Usage: dexcast-tablet-host view --pair-code NNNNNN [--host TABLET_IP] [--port N]
-      --pair-code NNNNNN   the code shown in DexCast Tablet → "Share this tablet to the Mac"
+    Usage: dexcast-tablet-host view (--pair-code NNNNNN | --trust TOKEN) [--host TABLET_IP] [--bonjour NAME] [--port N]
+      --pair-code NNNNNN   first-time pairing: the 6-digit code shown on the tablet
+      --trust TOKEN        64-hex device token stored after the first pairing (no code needed)
       --host IP            the tablet's IP address (default: find it on the LAN with Bonjour)
+      --bonjour NAME       prefer this advertised name (e.g. "DexCast SM-X910") when browsing
       --port N             tablet control port (default 47110; video arrives on N+2 over UDP)
     In the window: click = tap, drag = swipe, scroll = swipe, typing = text into the focused field,
     Esc or right-click = Back, ⌘⇧H = Home, ⌘⇧R = Recent apps.
@@ -41,6 +45,12 @@ struct ViewerOptions {
                 let c = next()
                 guard c.count == 6, c.allSatisfy(\.isNumber) else { fail("pair code must be 6 digits") }
                 o.pairCode = c
+            case "--trust":
+                let t = next().trimmingCharacters(in: .whitespaces).lowercased()
+                guard DeviceToken.isWellFormed(t) else { fail("--trust must be a 64-character hex device token") }
+                o.trust = t
+            case "--bonjour":
+                o.bonjourName = next().trimmingCharacters(in: .whitespaces)
             case "--host":
                 let h = next().trimmingCharacters(in: .whitespaces)
                 o.host = h.isEmpty ? nil : h
@@ -54,7 +64,14 @@ struct ViewerOptions {
             }
             i += 1
         }
-        guard !o.pairCode.isEmpty else { fail("--pair-code is required (it is shown on the tablet)") }
+        if o.trust.isEmpty, let saved = ViewerTrustFile.load(), DeviceToken.isWellFormed(saved.token) {
+            o.trust = saved.token
+            if o.host == nil, let h = saved.host, !h.isEmpty { o.host = h }
+            if o.bonjourName.isEmpty { o.bonjourName = saved.bonjour ?? "" }
+        }
+        guard !o.pairCode.isEmpty || !o.trust.isEmpty else {
+            fail("first time, pass --pair-code (shown on the tablet). After that, DexCast remembers the tablet and View Tablet is enough.")
+        }
         return o
     }
 }
@@ -100,6 +117,7 @@ final class ViewerSession {
     init(opts: ViewerOptions, decoder: ViewerDecoder) {
         self.opts = opts
         self.decoder = decoder
+        self.lastKnownIP = opts.host
         decoder.onNeedKeyframe = { [weak self] in self?.queue.async { self?.askKeyframe() } }
     }
 
@@ -117,9 +135,24 @@ final class ViewerSession {
             browser = b
             let gen = generation
             b.browseResultsChangedHandler = { [weak self] results, _ in
-                guard let self = self, gen == self.generation, self.control == nil, let r = results.first else { return }
+                guard let self = self, gen == self.generation, self.control == nil else { return }
+                let want = self.opts.bonjourName
+                let chosen: NWBrowser.Result? = {
+                    if !want.isEmpty {
+                        if let m = results.first(where: {
+                            if case .service(let name, _, _, _) = $0.endpoint { return name == want || name.contains(want) }
+                            return false
+                        }) { return m }
+                    }
+                    return results.first
+                }()
+                guard let r = chosen else { return }
                 self.browser?.cancel(); self.browser = nil
-                if case .service(let name, _, _, _) = r.endpoint { self.tabletName = name }
+                if case .service(let name, _, _, _) = r.endpoint {
+                    self.tabletName = name
+                    ViewerTrustFile.remember(bonjour: name)
+                    Status.emit(["event": "viewer-resolved", "bonjour": name])
+                }
                 self.connect(to: r.endpoint)
             }
             b.start(queue: queue)
@@ -177,11 +210,18 @@ final class ViewerSession {
             stop(); return
         }
         // Remember a usable IPv4 so a later Bonjour miss can fall back to it.
-        if case .ipv4 = host { lastKnownIP = hs; Status.emit(["event": "viewer-resolved", "host": hs]) }
+        if case .ipv4 = host {
+            lastKnownIP = hs
+            ViewerTrustFile.remember(host: hs)
+            Status.emit(["event": "viewer-resolved", "host": hs])
+        }
         lastControlRx = Date()
         let screen = NSScreen.main?.frame.size ?? CGSize(width: 2560, height: 1600)
         let scale = NSScreen.main?.backingScaleFactor ?? 2
-        send(.hello(.init(pairCode: opts.pairCode, name: Host.current().localizedName ?? "Mac",
+        send(.hello(.init(proto: 2,
+                          pairCode: opts.pairCode.isEmpty ? nil : opts.pairCode,
+                          deviceToken: opts.trust.isEmpty ? nil : opts.trust,
+                          name: Host.current().localizedName ?? "Mac",
                           maxWidth: Int(screen.width * scale), maxHeight: Int(screen.height * scale),
                           maxFps: 120, transport: .udp)))
         receiveControl(c)
@@ -215,6 +255,10 @@ final class ViewerSession {
                 tabletName = d.name
                 let size = CGSize(width: d.width, height: d.height)
                 DispatchQueue.main.async { self.onVideoSize?(size) }
+            }
+            if let t = w.trust, DeviceToken.isWellFormed(t) {
+                ViewerTrustFile.remember(token: t, host: lastKnownIP, bonjour: opts.bonjourName.isEmpty ? tabletName : opts.bonjourName, name: tabletName)
+                Status.emit(["event": "viewer-trusted", "name": tabletName, "host": lastKnownIP ?? ""])
             }
             Status.emit(["event": "viewer-connected", "name": tabletName, "codec": w.codec])
             startVideo(host: host, port: UInt16(w.udpPort))

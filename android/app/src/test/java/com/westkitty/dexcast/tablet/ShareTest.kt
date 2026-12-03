@@ -4,6 +4,7 @@ import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -233,3 +234,93 @@ class ShareServerLoopbackTest {
     }
 }
 
+
+class DeviceTrustTest {
+    @Test fun firstPairIssuesTokenAndResumeWorks() {
+        val gate = PairingGate("123456")
+        val trust = DeviceTrust()
+        assertEquals(DeviceTrust.Result.Rejected, trust.accept(null, "000000", gate, 0))
+        val first = trust.accept(null, "123456", gate, 1) as DeviceTrust.Result.Accepted
+        assertTrue(first.issuedNew)
+        assertTrue(DeviceToken.isWellFormed(first.token))
+        assertEquals(DeviceTrust.Result.Accepted(first.token, false), trust.accept(first.token, null, gate, 2))
+        assertEquals(DeviceTrust.Result.UnknownDevice, trust.accept(DeviceToken.generate(), null, gate, 3))
+        assertEquals(DeviceTrust.Result.UnknownDevice, trust.accept(DeviceToken.generate(), null, gate, 4))
+        trust.forget()
+        val again = trust.accept(null, "123456", gate, 5) as DeviceTrust.Result.Accepted
+        assertNotEquals(first.token, again.token)
+        assertEquals(DeviceTrust.Result.UnknownDevice, trust.accept(first.token, null, gate, 6))
+    }
+
+    @Test fun unknownTokenWithValidCodeRotates() {
+        val gate = PairingGate("654321")
+        val trust = DeviceTrust()
+        val first = trust.accept(null, "654321", gate, 0) as DeviceTrust.Result.Accepted
+        val second = trust.accept(DeviceToken.generate(), "654321", gate, 1) as DeviceTrust.Result.Accepted
+        assertTrue(second.issuedNew)
+        assertNotEquals(first.token, second.token)
+        assertEquals(DeviceTrust.Result.UnknownDevice, trust.accept(first.token, null, gate, 2))
+        assertEquals(DeviceTrust.Result.Accepted(second.token, false), trust.accept(second.token, null, gate, 3))
+    }
+
+    @Test fun malformedTokensRejected() {
+        assertFalse(DeviceToken.isWellFormed("123456"))
+        assertFalse(DeviceToken.isWellFormed("G".repeat(64)))
+        assertTrue(DeviceToken.isWellFormed(DeviceToken.generate()))
+        assertEquals(
+            """{"type":"revoke"}""",
+            ShareControl.revoke().toString()
+        )
+    }
+}
+
+class ShareServerTrustLoopbackTest {
+    private class Events : ShareServer.Listener {
+        override fun onInput(e: InputEvent) {}
+        override fun onKeyframeRequested() {}
+        override fun onViewerChanged(name: String?) {}
+    }
+
+    private fun connect(port: Int): Socket = Socket(InetAddress.getLoopbackAddress(), port).also { it.soTimeout = 3000 }
+    private fun send(s: Socket, o: JSONObject) { s.getOutputStream().write(Control.frame(o)); s.getOutputStream().flush() }
+    private fun read(s: Socket): JSONObject {
+        val d = DataInputStream(s.getInputStream())
+        val n = d.readInt(); val b = ByteArray(n); d.readFully(b)
+        return JSONObject(String(b))
+    }
+
+    @Test fun resumeWithTrustThenRevoke() {
+        val trust = DeviceTrust()
+        val server = ShareServer(PairingGate("424242"), Events(), trust, controlPort = 0, udpPort = 0,
+            bindAddress = InetAddress.getLoopbackAddress(), silenceTimeoutMs = 3000).apply { start() }
+        try {
+            val token = connect(server.boundControlPort).use { c ->
+                send(c, ShareControl.hello(pairCode = "424242", name = "MacBook"))
+                val w = Control.parseWelcome(read(c))
+                assertNotNull(w.trust)
+                assertTrue(DeviceToken.isWellFormed(w.trust!!))
+                w.trust!!
+            }
+            connect(server.boundControlPort).use { c ->
+                send(c, ShareControl.hello(deviceToken = token, name = "MacBook"))
+                assertEquals(token, Control.parseWelcome(read(c)).trust)
+            }
+            connect(server.boundControlPort).use { c ->
+                send(c, ShareControl.hello(deviceToken = DeviceToken.generate(), name = "Mac"))
+                val r = read(c)
+                assertEquals("reject", r.getString("type"))
+                assertEquals("unknown device", r.getString("reason"))
+            }
+            connect(server.boundControlPort).use { c ->
+                send(c, ShareControl.hello(deviceToken = token, name = "Mac"))
+                Control.parseWelcome(read(c))
+                send(c, ShareControl.revoke())
+                assertEquals(-1, c.getInputStream().read())
+            }
+            connect(server.boundControlPort).use { c ->
+                send(c, ShareControl.hello(deviceToken = token, name = "Mac"))
+                assertEquals("unknown device", read(c).getString("reason"))
+            }
+        } finally { server.stop() }
+    }
+}

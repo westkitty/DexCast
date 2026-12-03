@@ -64,12 +64,24 @@ object ShareControl {
     val KEYS = setOf("backspace", "enter", "back", "home", "recents")
     const val MAX_TEXT = 2000
 
-    fun welcome(session: Long, udpPort: Int, codec: String, fps: Int, name: String, width: Int, height: Int): JSONObject =
-        JSONObject().put("type", "welcome").put("welcome", JSONObject()
+    fun welcome(session: Long, udpPort: Int, codec: String, fps: Int, name: String, width: Int, height: Int, trust: String? = null): JSONObject {
+        val inner = JSONObject()
             .put("session", java.lang.Long.toUnsignedString(session)).put("udpPort", udpPort)
             .put("tcpVideoPort", 0).put("codec", codec).put("fps", fps)
             .put("displays", JSONArray().put(JSONObject().put("stream", 0).put("name", name)
-                .put("width", width).put("height", height).put("builtin", true))))
+                .put("width", width).put("height", height).put("builtin", true)))
+        if (!trust.isNullOrEmpty()) inner.put("trust", trust)
+        return JSONObject().put("type", "welcome").put("welcome", inner)
+    }
+
+    fun revoke(): JSONObject = JSONObject().put("type", "revoke")
+    fun hello(pairCode: String? = null, deviceToken: String? = null, name: String, maxWidth: Int = 2560, maxHeight: Int = 1600, maxFps: Int = 120): JSONObject {
+        val h = JSONObject().put("proto", 2).put("name", name)
+            .put("maxWidth", maxWidth).put("maxHeight", maxHeight).put("maxFps", maxFps).put("transport", "udp")
+        if (!pairCode.isNullOrEmpty()) h.put("pairCode", pairCode)
+        if (!deviceToken.isNullOrEmpty()) h.put("deviceToken", deviceToken)
+        return JSONObject().put("type", "hello").put("hello", h)
+    }
 
     fun reject(reason: String): JSONObject = JSONObject().put("type", "reject").put("reason", reason)
     fun pong(t: Long, hostUs: Long): JSONObject = JSONObject().put("type", "pong").put("t", t).put("host", hostUs)
@@ -157,4 +169,50 @@ fun startsWithParameterSets(data: ByteArray, hevc: Boolean): Boolean {
         i++
     }
     return false
+}
+
+
+/** Protocol 1.2 long-lived device token: 32 random bytes as lowercase hex. */
+object DeviceToken {
+    const val HEX_COUNT = 64
+    private val rng = SecureRandom()
+    fun generate(): String {
+        val b = ByteArray(32); rng.nextBytes(b)
+        return b.joinToString("") { String.format("%02x", it) }
+    }
+    fun isWellFormed(t: String?): Boolean =
+        t != null && t.length == HEX_COUNT && t.all { it in '0'..'9' || it in 'a'..'f' }
+    fun equals(a: String?, b: String?): Boolean =
+        isWellFormed(a) && isWellFormed(b) && MessageDigest.isEqual(a!!.toByteArray(), b!!.toByteArray())
+}
+
+/** In-memory trusted-device state. Persistence is handled by TrustStore. */
+class DeviceTrust(initial: String? = null) {
+    sealed class Result {
+        data class Accepted(val token: String, val issuedNew: Boolean) : Result()
+        object Rejected : Result()
+        object LockedOut : Result()
+        object UnknownDevice : Result()
+    }
+
+    @Volatile var token: String? = initial?.takeIf { DeviceToken.isWellFormed(it) }
+        private set
+
+    @Synchronized fun accept(deviceToken: String?, pairCode: String?, gate: PairingGate, nowMs: Long): Result {
+        if (!deviceToken.isNullOrEmpty()) {
+            if (DeviceToken.equals(deviceToken, token)) return Result.Accepted(token!!, issuedNew = false)
+            if (pairCode.isNullOrEmpty()) return Result.UnknownDevice
+        }
+        return when (gate.check(pairCode ?: "", nowMs)) {
+            PairingGate.Result.ACCEPTED -> {
+                val t = DeviceToken.generate()
+                token = t
+                Result.Accepted(t, issuedNew = true)
+            }
+            PairingGate.Result.REJECTED -> Result.Rejected
+            PairingGate.Result.LOCKED_OUT -> Result.LockedOut
+        }
+    }
+
+    @Synchronized fun forget() { token = null }
 }

@@ -132,3 +132,111 @@ public enum ViewerPolicy {
         return last.isEmpty ? nil : last
     }
 }
+
+/// Protocol 1.2 long-lived device token (32 random bytes, lowercase hex).
+public enum DeviceToken {
+    public static let hexCount = 64
+
+    public static func generate() -> String {
+        var bytes = [UInt8](repeating: 0, count: 32)
+        #if canImport(Security)
+        // Use SystemRandom on every platform; Security is macOS-only in this package's Linux CI.
+        #endif
+        var g = SystemRandomNumberGenerator()
+        for i in 0..<bytes.count { bytes[i] = UInt8.random(in: 0...255, using: &g) }
+        return bytes.map { String(format: "%02x", $0) }.joined()
+    }
+
+    public static func isWellFormed(_ t: String) -> Bool {
+        t.count == hexCount && t.unicodeScalars.allSatisfy { ("0"..."9").contains($0) || ("a"..."f").contains($0) }
+    }
+
+    public static func equals(_ a: String?, _ b: String?) -> Bool {
+        PairingGate.constantTimeEquals(a ?? "", b ?? "") && isWellFormed(a ?? "") && isWellFormed(b ?? "")
+    }
+}
+
+/// One trusted Mac (or tablet, depending on who stores it). In-memory; persistence is separate.
+public final class DeviceTrust {
+    public private(set) var token: String?
+    public init(token: String? = nil) { self.token = token.flatMap { DeviceToken.isWellFormed($0) ? $0 : nil } }
+
+    public enum HelloResult: Equatable {
+        case accepted(token: String, issuedNew: Bool)
+        case rejected
+        case lockedOut
+        case unknownDevice
+    }
+
+    /// `gate` is only consulted when no valid device token is presented (first pairing or re-pair).
+    public func accept(deviceToken: String?, pairCode: String?, gate: PairingGate, now: Double) -> HelloResult {
+        if let t = deviceToken, !t.isEmpty {
+            if DeviceToken.equals(t, token) { return .accepted(token: token!, issuedNew: false) }
+            // Unknown token: fall through to the pairing code if one was also sent (re-pair).
+            if pairCode == nil || pairCode?.isEmpty == true { return .unknownDevice }
+        }
+        switch gate.check(pairCode ?? "", now: now) {
+        case .accepted:
+            let t = DeviceToken.generate()
+            token = t
+            return .accepted(token: t, issuedNew: true)
+        case .rejected: return .rejected
+        case .lockedOut: return .lockedOut
+        }
+    }
+
+    public func forget() { token = nil }
+}
+
+/// Saved on the Mac so View Tablet works after a relaunch with no code and no IP typed.
+public struct TrustedTablet: Equatable, Codable {
+    public var token: String
+    public var host: String?
+    public var bonjour: String?
+    public var name: String?
+    public init(token: String, host: String? = nil, bonjour: String? = nil, name: String? = nil) {
+        self.token = token; self.host = host; self.bonjour = bonjour; self.name = name
+    }
+}
+
+public enum ViewerTrustFile {
+    /// Override in tests. Default: ~/Library/Application Support/DexCast/viewer-trust.json
+    public static var url: URL = defaultURL()
+
+    public static func defaultURL() -> URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".dexcast")
+        return base.appendingPathComponent("DexCast/viewer-trust.json", isDirectory: false)
+    }
+
+    public static func load() -> TrustedTablet? {
+        guard let d = try? Data(contentsOf: url),
+              let t = try? JSONDecoder().decode(TrustedTablet.self, from: d),
+              DeviceToken.isWellFormed(t.token) else { return nil }
+        return t
+    }
+
+    public static func save(_ t: TrustedTablet) throws {
+        guard DeviceToken.isWellFormed(t.token) else { return }
+        let dir = url.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let data = try JSONEncoder().encode(t)
+        try data.write(to: url, options: .atomic)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    }
+
+    public static func forget() {
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    /// Merge a newly learned token / address into what's already saved.
+    public static func remember(token: String? = nil, host: String? = nil, bonjour: String? = nil, name: String? = nil) {
+        var current = load()
+        let tok = token ?? current?.token
+        guard let tok, DeviceToken.isWellFormed(tok) else { return }
+        let ip = (host?.isEmpty == false) ? host : current?.host
+        let b = (bonjour?.isEmpty == false) ? bonjour : current?.bonjour
+        let n = (name?.isEmpty == false) ? name : current?.name
+        try? save(TrustedTablet(token: tok, host: ip, bonjour: b, name: n))
+    }
+}

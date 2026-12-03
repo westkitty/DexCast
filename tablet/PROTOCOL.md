@@ -1,6 +1,6 @@
-# DexCast tablet-mirror protocol v1.1
+# DexCast tablet-mirror protocol v1.2
 
-**Protocol version: 1.1 (2026-12-02). 1.1 adds the reverse direction (Tablet → Mac) and four input messages. The video packet layout is unchanged, so the packet `version` byte stays `1`; 1.0 peers ignore the new message types. Any change to the packet layout must bump the `version` byte.**
+**Protocol version: 1.2 (2026-12-02). 1.2 adds a long-lived device token so Tablet → Mac can reconnect with one button after a single pairing. 1.1 added the reverse direction and input messages. The video packet layout is unchanged, so the packet `version` byte stays `1`; older peers ignore new fields and message types. Any change to the packet layout must bump the `version` byte.**
 
 Implemented twice and tested against the same golden vectors:
 Swift `tablet/host/Sources/DexMirrorProtocol` and Kotlin `android/app/src/main/java/.../Protocol.kt`.
@@ -90,3 +90,24 @@ screen, origin top-left, clamped):
   played as a 120 ms swipe from (x, y). The Mac sums wheel events and sends at most one per 50 ms.
 - `{"type":"text","text":"hello"}`: inserted at the cursor of the focused text field (max 2000 chars).
 - `{"type":"key","key":"backspace"|"enter"|"back"|"home"|"recents"}`: anything else is ignored.
+
+
+## 1.2: lasting pairing (one-button reconnect)
+
+After a successful first `hello` that used `pairCode`, the tablet issues a 32-byte random token
+(64 lowercase hex characters) and returns it as `welcome.trust`. Both sides store it and use it
+from then on: the Mac's `hello` carries `deviceToken` instead of (or as well as) `pairCode`.
+A matching token is accepted without consulting the pairing-code lockout. A well-formed but
+unknown token with no code is rejected as `{"type":"reject","reason":"unknown device"}` and
+does not count as a failed code attempt.
+
+- First `hello`: `{"type":"hello","hello":{"proto":2,"pairCode":"123456","name":"MacBook",...}}`
+- Later `hello`: `{"type":"hello","hello":{"proto":2,"deviceToken":"<64 hex>","name":"MacBook",...}}`
+- `welcome` (always includes the current token once one exists): `"trust":"<64 hex>"` inside `welcome`
+- `{"type":"revoke"}` — the Mac asks the tablet to forget this token; the tablet then closes.
+  Either side can also forget locally (Forget this tablet / Forget this Mac). A new pairing
+  code issues a new token and replaces the old one.
+
+The Mac remembers the tablet's last IPv4 address and Bonjour name (`_dexshare._tcp`) next to
+the token and falls back to the IP if the name does not resolve. v1.1 peers ignore the new
+fields and can still pair with a code.

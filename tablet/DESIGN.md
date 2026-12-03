@@ -141,3 +141,19 @@ orientation sharing started in (rotate, then stop and start sharing again); no a
 keyboard shortcuts beyond Backspace/Enter/Esc/⌘⇧H/⌘⇧R; text typing needs a focused editable
 field that supports ACTION_SET_TEXT (most do; some games and terminals won't); Samsung may stop
 the capture when the screen locks; the USB path isn't offered in this direction.
+
+
+## Lasting pairing (v0.3, protocol 1.2)
+
+After one pairing-code exchange, both sides store a 256-bit device token and reconnect with a
+single button (View Tablet / Start sharing). The Mac writes
+`~/Library/Application Support/DexCast/viewer-trust.json` (mode 0600) so the DexCast app and
+the DexCastViewer helper (different bundle ids, ad-hoc signed) can both see it. A Keychain
+access group is not used, because ad-hoc signing cannot share one. The tablet wraps the token
+with an AES-GCM key in the Android Keystore and stores the ciphertext in private prefs.
+
+The tablet's share service stays in the foreground after the Mac disconnects, so a later
+View Tablet does not need a new screen-capture prompt. Honest limit: Android 14+ requires a
+new MediaProjection consent whenever capture is torn down (app kill, "Stop sharing", or the
+system ending the projection, which Samsung may do after a long sleep). DexCast cannot skip
+that dialog.

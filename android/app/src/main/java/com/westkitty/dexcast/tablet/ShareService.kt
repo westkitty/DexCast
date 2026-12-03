@@ -54,12 +54,20 @@ class ShareService : Service() {
         val p = mpm.getMediaProjection(resultCode, data) ?: error("screen capture was not allowed")
         projection = p
         p.registerCallback(object : MediaProjection.Callback() {
-            override fun onStop() { main.post { stopSelf() } }
+            override fun onStop() {
+                main.post {
+                    status = "Screen capture ended. Android requires a new permission each time this happens — tap Start sharing again."
+                    stopSelf()
+                }
+            }
         }, main)
 
         val bounds = getSystemService(WindowManager::class.java).currentWindowMetrics.bounds
         val gate = PairingGate()
         pairCode = gate.code
+        val store = TrustStore()
+        val trust = DeviceTrust(store.load(this))
+        paired = trust.token != null
         lateinit var srv: ShareServer
         val enc = ScreenEncoder(bounds.width(), bounds.height(), resources.displayMetrics.densityDpi) { d, k, ps, cap, encUs ->
             srv.sendFrame(d, k, ps, cap, encUs)
@@ -70,11 +78,21 @@ class ShareService : Service() {
             override fun onKeyframeRequested() { enc.requestKeyframe() }
             override fun onViewerChanged(name: String?) {
                 viewerName = name
-                status = if (name == null) "Waiting for the Mac" else "Sharing to $name"
+                // Stay sharing after a drop so the Mac can press View Tablet again without a new capture prompt.
+                status = if (name == null) "Waiting for the Mac (still sharing)" else "Sharing to $name"
                 enc.requestKeyframe()
             }
             override fun onPairingRejected() { status = "Someone tried a wrong pairing code" }
-        })
+            override fun onTrusted(token: String, issuedNew: Boolean) {
+                store.save(this@ShareService, token)
+                paired = true
+            }
+            override fun onForgotten() {
+                store.forget(this@ShareService)
+                paired = false
+                status = "This Mac was forgotten. Pair again with the code."
+            }
+        }, trust)
         srv.codec = enc.codecName; srv.fps = enc.fps
         srv.width = enc.width; srv.height = enc.height
         srv.screenName = Build.MODEL ?: "Galaxy Tab"
@@ -152,5 +170,17 @@ class ShareService : Service() {
         @Volatile var status = "Stopped"
         @Volatile var detail = ""
         @Volatile var viewerName: String? = null
+        @Volatile var paired = false
+        fun forget(context: android.content.Context) {
+            TrustStore().forget(context)
+            TrustStore.installed = null
+            paired = false
+        }
+        fun isPaired(context: android.content.Context): Boolean {
+            if (paired) return true
+            val t = TrustStore().load(context)
+            paired = t != null
+            return paired
+        }
     }
 }

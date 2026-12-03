@@ -20,6 +20,7 @@ import java.security.SecureRandom
 class ShareServer(
     private val gate: PairingGate,
     private val listener: Listener,
+    private val trust: DeviceTrust = DeviceTrust(),
     private val controlPort: Int = ShareDefaults.CONTROL_PORT,
     private val udpPort: Int = ShareDefaults.UDP_PORT,
     private val isAllowed: (InetAddress) -> Boolean = ::isLanAddress,
@@ -31,6 +32,8 @@ class ShareServer(
         fun onKeyframeRequested()
         fun onViewerChanged(name: String?)
         fun onPairingRejected() {}
+        fun onTrusted(token: String, issuedNew: Boolean) {}
+        fun onForgotten() {}
     }
 
     /** What the encoder produces; set before start(). */
@@ -125,24 +128,35 @@ class ShareServer(
                     when (o.optString("type")) {
                         "hello" -> {
                             val h = o.optJSONObject("hello") ?: continue
-                            when (gate.check(h.optString("pairCode"), System.currentTimeMillis())) {
-                                PairingGate.Result.ACCEPTED -> {
+                            when (val r = trust.accept(h.optString("deviceToken").ifEmpty { null },
+                                                       h.optString("pairCode").ifEmpty { null },
+                                                       gate, System.currentTimeMillis())) {
+                                is DeviceTrust.Result.Accepted -> {
                                     val v = Viewer(s, out, rng.nextLong(), h.optString("name", "Mac"))
                                     val old = viewer
                                     viewer = v; me = v
                                     if (old != null && old.socket !== s) try { old.socket.close() } catch (_: Exception) {}
-                                    send(out, ShareControl.welcome(v.token, boundUdpPort, codec, fps, screenName, width, height))
+                                    send(out, ShareControl.welcome(v.token, boundUdpPort, codec, fps, screenName, width, height, r.token))
+                                    listener.onTrusted(r.token, r.issuedNew)
                                     listener.onViewerChanged(v.name)
                                 }
-                                PairingGate.Result.REJECTED -> {
+                                DeviceTrust.Result.Rejected -> {
                                     listener.onPairingRejected()
                                     send(out, ShareControl.reject("wrong pairing code")); return
                                 }
-                                PairingGate.Result.LOCKED_OUT -> {
+                                DeviceTrust.Result.LockedOut -> {
                                     listener.onPairingRejected()
                                     send(out, ShareControl.reject("too many wrong codes; wait 30 seconds")); return
                                 }
+                                DeviceTrust.Result.UnknownDevice -> {
+                                    send(out, ShareControl.reject("unknown device")); return
+                                }
                             }
+                        }
+                        "revoke" -> if (me != null && viewer === me) {
+                            trust.forget()
+                            listener.onForgotten()
+                            return
                         }
                         "ping" -> send(out, ShareControl.pong(o.optLong("t"), System.nanoTime() / 1000))
                         "keyframe" -> if (me != null) listener.onKeyframeRequested()

@@ -111,12 +111,17 @@ In DexCast's **Tablet** tab, switch the toggle at the top to **Tablet → Mac**.
 3. Turn on input control: **Open Accessibility settings** → **Installed apps → DexCast input → On → Allow**.
    If the switch is greyed out ("Restricted setting", Android blocks sideloaded apps by default): tap **Open App info** → **⋮** (top right) → **Allow restricted settings**, confirm, then turn the switch on.
 
-### Each time
+### First time (pair once)
 1. On the tablet, tap **Start sharing**. When Android asks what to share, choose **Entire screen** (not "A single app"), then **Start**.
-2. The tablet shows a **6-digit code** and its IP address.
-3. On the Mac: DexCast → **Tablet** → **Tablet → Mac** → type the code (and the tablet's IP if it isn't found automatically) → **View Tablet**. A **DexCast Viewer** window should open. Click **Allow** if macOS asks about the local network (the viewer is a helper app, `local.andrew.dexcast.viewer`, so it may ask once even if DexCast already has permission). If no window appears, the log under the button shows why. After a successful connection the tablet's IP is remembered and used if Bonjour can't resolve the name next time.
-4. In the window: **click = tap**, **drag = swipe** (shows on the tablet when you release), **scroll/two-finger trackpad = scroll**, **typing** goes into the focused text field, **Backspace/Enter** work, **Esc or right-click = Back**, **⌘⇧H = Home**, **⌘⇧R = Recent apps**. The title bar shows fps, Mbps and round-trip time.
-5. Stop from the tablet (**Stop sharing**, or the notification's **Stop**) or by closing the Mac window.
+2. The tablet shows a **6-digit code**.
+3. On the Mac: DexCast → **Tablet** → **Tablet → Mac** → type the code → **View Tablet**. A **DexCast Viewer** window should open. Click **Allow** if macOS asks about the local network (the viewer is a helper app, `local.andrew.dexcast.viewer`, so it may ask once even if DexCast already has permission). If no window appears, the log under the button shows why.
+4. That's the only time you type a code or an IP. Both sides remember the tablet (last IP and Bonjour name included).
+
+### Each time after that
+1. On the tablet, tap **Start sharing**. If sharing was already left running, skip this. Android 14+ will ask for screen capture again only if capture ended (the app was killed, you tapped Stop, or the system tore it down). DexCast cannot skip that dialog.
+2. On the Mac, press **View Tablet**. Nothing else.
+3. In the window: **click = tap**, **drag = swipe** (shows on the tablet when you release), **scroll/two-finger trackpad = scroll**, **typing** goes into the focused text field, **Backspace/Enter** work, **Esc or right-click = Back**, **⌘⇧H = Home**, **⌘⇧R = Recent apps**. The title bar shows fps, Mbps and round-trip time.
+4. Stop from the tablet (**Stop sharing**, or the notification's **Stop**) or by closing the Mac window. **Forget this tablet** / **Forget this Mac** clears the stored pairing on that side.
 
 From Terminal instead of the app:
 ```

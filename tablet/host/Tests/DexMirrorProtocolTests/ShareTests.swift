@@ -118,4 +118,85 @@ final class ShareTests: XCTestCase {
         XCTAssertNil(ViewerPolicy.hostArgument(typed: "  ", lastKnownIP: nil))
         XCTAssertNil(ViewerPolicy.hostArgument(typed: "", lastKnownIP: ""))
     }
+
+    func testHelloDeviceTokenAndWelcomeTrustRoundTrip() throws {
+        let token = String(repeating: "ab", count: 32) // 64 hex chars
+        XCTAssertTrue(DeviceToken.isWellFormed(token))
+        let hello = ControlMessage.hello(.init(proto: 2, pairCode: nil, deviceToken: token, name: "Mac",
+                                               maxWidth: 2560, maxHeight: 1600, maxFps: 120, transport: .udp))
+        XCTAssertEqual(try roundTrip(hello), hello)
+        let json = String(decoding: try hello.json(), as: UTF8.self)
+        XCTAssertFalse(json.contains("pairCode"))
+        XCTAssertTrue(json.contains(#""deviceToken":"\#(token)""#))
+        let welcome = ControlMessage.welcome(.init(session: "1", udpPort: 47112, tcpVideoPort: 0, codec: "hevc",
+                                                   fps: 60, displays: [.init(stream: 0, name: "Tab", width: 100, height: 100, builtin: true)],
+                                                   trust: token))
+        XCTAssertEqual(try roundTrip(welcome), welcome)
+        XCTAssertEqual(try roundTrip(.revoke), .revoke)
+        XCTAssertEqual(String(decoding: try ControlMessage.revoke.json(), as: UTF8.self), #"{"type":"revoke"}"#)
+    }
+
+    func testV11WelcomeJSONUnchangedWhenTrustIsAbsent() throws {
+        let w = ControlMessage.welcome(.init(session: "1", udpPort: 47112, tcpVideoPort: 0, codec: "hevc", fps: 60,
+                                             displays: [.init(stream: 0, name: "Tab", width: 10, height: 10, builtin: true)]))
+        let s = String(decoding: try w.json(), as: UTF8.self)
+        XCTAssertFalse(s.contains("trust"))
+        XCTAssertEqual(try ControlMessage.parse(Data(s.utf8)), w)
+    }
+
+    func testDeviceTrustAcceptsTokenThenForgetsAndRejects() {
+        let gate = PairingGate(code: "123456")
+        let trust = DeviceTrust()
+        XCTAssertEqual(trust.accept(deviceToken: nil, pairCode: "000000", gate: gate, now: 0), .rejected)
+        guard case .accepted(let t, let issued) = trust.accept(deviceToken: nil, pairCode: "123456", gate: gate, now: 1) else {
+            return XCTFail("expected a new token")
+        }
+        XCTAssertTrue(issued); XCTAssertTrue(DeviceToken.isWellFormed(t))
+        // Reconnect with the token, even if a stale pairing code is also present.
+        XCTAssertEqual(trust.accept(deviceToken: t, pairCode: "000000", gate: gate, now: 2), .accepted(token: t, issuedNew: false))
+        // Wrong token without a code does not count toward the pairing lockout.
+        XCTAssertEqual(trust.accept(deviceToken: String(repeating: "00", count: 32), pairCode: nil, gate: gate, now: 3), .unknownDevice)
+        XCTAssertEqual(trust.accept(deviceToken: String(repeating: "00", count: 32), pairCode: nil, gate: gate, now: 4), .unknownDevice)
+        trust.forget()
+        guard case .accepted(let t2, true) = trust.accept(deviceToken: nil, pairCode: "123456", gate: gate, now: 5) else {
+            return XCTFail("re-pair after forget")
+        }
+        XCTAssertNotEqual(t2, t)
+        XCTAssertEqual(trust.accept(deviceToken: t, pairCode: nil, gate: gate, now: 6), .unknownDevice)
+    }
+
+    func testDeviceTrustRePairWithCodeRotatesWhenTokenUnknown() {
+        let gate = PairingGate(code: "654321")
+        let trust = DeviceTrust()
+        guard case .accepted(let t, true) = trust.accept(deviceToken: nil, pairCode: "654321", gate: gate, now: 0) else {
+            return XCTFail("first")
+        }
+        let other = String(repeating: "cd", count: 32)
+        guard case .accepted(let t2, true) = trust.accept(deviceToken: other, pairCode: "654321", gate: gate, now: 1) else {
+            return XCTFail("rotate")
+        }
+        XCTAssertNotEqual(t, t2)
+        XCTAssertEqual(trust.accept(deviceToken: t, pairCode: nil, gate: gate, now: 2), .unknownDevice)
+        XCTAssertEqual(trust.accept(deviceToken: t2, pairCode: nil, gate: gate, now: 3), .accepted(token: t2, issuedNew: false))
+    }
+
+    func testViewerTrustFileRoundTripAndForget() throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("dexcast-trust-\(UUID().uuidString).json")
+        let previous = ViewerTrustFile.url
+        ViewerTrustFile.url = tmp
+        defer { ViewerTrustFile.url = previous; try? FileManager.default.removeItem(at: tmp) }
+        ViewerTrustFile.forget()
+        XCTAssertNil(ViewerTrustFile.load())
+        let token = DeviceToken.generate()
+        ViewerTrustFile.remember(token: token, host: "10.0.0.195", bonjour: "DexCast SM-X910", name: "SM-X910")
+        XCTAssertEqual(ViewerTrustFile.load(), TrustedTablet(token: token, host: "10.0.0.195", bonjour: "DexCast SM-X910", name: "SM-X910"))
+        ViewerTrustFile.remember(host: "10.0.0.200")  // keep token, update IP
+        XCTAssertEqual(ViewerTrustFile.load()?.host, "10.0.0.200")
+        XCTAssertEqual(ViewerTrustFile.load()?.token, token)
+        ViewerTrustFile.forget()
+        XCTAssertNil(ViewerTrustFile.load())
+        XCTAssertFalse(DeviceToken.isWellFormed("123456"))
+        XCTAssertFalse(DeviceToken.isWellFormed(String(repeating: "GG", count: 32)))
+    }
+
 }

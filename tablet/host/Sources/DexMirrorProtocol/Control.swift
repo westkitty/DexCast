@@ -16,6 +16,8 @@ public enum ControlMessage: Equatable {
     case scroll(x: Double, y: Double, dx: Double, dy: Double)
     case text(String)
     case key(String)
+    // Protocol 1.2: lasting trust after the first pairing code.
+    case revoke
 
     /// Touch phases. Coordinates are 0...1 of the shared screen, origin top-left.
     public enum PointerAction: String, Codable, Equatable { case down, move, up, cancel }
@@ -27,15 +29,17 @@ public enum ControlMessage: Equatable {
 
     public struct Hello: Codable, Equatable {
         public var proto: Int
-        public var pairCode: String
+        public var pairCode: String?
+        /// 64-char hex device token (protocol 1.2). Sent instead of the pairing code after the first pairing.
+        public var deviceToken: String?
         public var name: String
         public var maxWidth: Int
         public var maxHeight: Int
         public var maxFps: Int
         public var transport: Transport
-        public init(proto: Int = 1, pairCode: String, name: String, maxWidth: Int, maxHeight: Int,
+        public init(proto: Int = 1, pairCode: String? = nil, deviceToken: String? = nil, name: String, maxWidth: Int, maxHeight: Int,
                     maxFps: Int, transport: Transport) {
-            self.proto = proto; self.pairCode = pairCode; self.name = name
+            self.proto = proto; self.pairCode = pairCode; self.deviceToken = deviceToken; self.name = name
             self.maxWidth = maxWidth; self.maxHeight = maxHeight; self.maxFps = maxFps; self.transport = transport
         }
     }
@@ -59,9 +63,11 @@ public enum ControlMessage: Equatable {
         public var codec: String
         public var fps: Int
         public var displays: [Display]
-        public init(session: String, udpPort: Int, tcpVideoPort: Int, codec: String, fps: Int, displays: [Display]) {
+        /// Long-lived device token (protocol 1.2). The Mac stores this and sends it as hello.deviceToken next time.
+        public var trust: String?
+        public init(session: String, udpPort: Int, tcpVideoPort: Int, codec: String, fps: Int, displays: [Display], trust: String? = nil) {
             self.session = session; self.udpPort = udpPort; self.tcpVideoPort = tcpVideoPort
-            self.codec = codec; self.fps = fps; self.displays = displays
+            self.codec = codec; self.fps = fps; self.displays = displays; self.trust = trust
         }
     }
 
@@ -100,6 +106,7 @@ public enum ControlMessage: Equatable {
         case .scroll(let x, let y, let dx, let dy): e.type = "scroll"; e.x = x; e.y = y; e.dx = dx; e.dy = dy
         case .text(let t): e.type = "text"; e.text = t
         case .key(let k): e.type = "key"; e.key = k
+        case .revoke: e.type = "revoke"
         }
         let enc = JSONEncoder()
         enc.outputFormatting = [.sortedKeys]
@@ -125,6 +132,7 @@ public enum ControlMessage: Equatable {
         case "scroll": return .scroll(x: try need(e.x, "x"), y: try need(e.y, "y"), dx: e.dx ?? 0, dy: e.dy ?? 0)
         case "text": return .text(try need(e.text, "text"))
         case "key": return .key(try need(e.key, "key"))
+        case "revoke": return .revoke
         default: throw CodecError.unknownType(e.type)
         }
     }

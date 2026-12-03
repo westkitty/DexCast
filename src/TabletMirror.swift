@@ -261,6 +261,29 @@ struct TabletView: View {
     }
 }
 
+/// Same on-disk record the viewer helper writes (protocol 1.2). The DexCast app target
+/// doesn't link DexMirrorProtocol, so this is a tight local copy of that JSON shape.
+/// Stored at ~/Library/Application Support/DexCast/viewer-trust.json (mode 0600).
+fileprivate struct TrustedTabletRecord: Codable {
+    var token: String
+    var host: String?
+    var bonjour: String?
+    var name: String?
+    static var url: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
+        return base.appendingPathComponent("DexCast/viewer-trust.json")
+    }
+    static func load() -> TrustedTabletRecord? {
+        guard let d = try? Data(contentsOf: url),
+              let t = try? JSONDecoder().decode(TrustedTabletRecord.self, from: d),
+              t.token.count == 64,
+              t.token.unicodeScalars.allSatisfy({ ("0"..."9").contains($0) || ("a"..."f").contains($0) }) else { return nil }
+        return t
+    }
+    static func forget() { try? FileManager.default.removeItem(at: url) }
+}
+
 /// "Tablet → Mac": runs `dexcast-tablet-host view`, which opens a window showing the tablet's
 /// screen and sends clicks, drags, scrolls and typing back to it.
 final class TabletViewerController: ObservableObject {
@@ -273,6 +296,10 @@ final class TabletViewerController: ObservableObject {
     @Published var stats = ""
     @Published var host = UserDefaults.standard.string(forKey: "tabletViewerHost") ?? ""
     @Published var code = UserDefaults.standard.string(forKey: "tabletViewerCode") ?? ""
+    @Published var pairedName = ""
+    @Published var paired = false
+    /// After the first pairing, the code and IP fields stay hidden unless the user wants to re-pair.
+    @Published var showSetupFields = false
 
     private var process: Process?
     private var outPipe: Pipe?
@@ -283,21 +310,53 @@ final class TabletViewerController: ObservableObject {
     private var generation = 0
     private var stopping = false
 
+    init() { refreshPairing() }
+
+    func refreshPairing() {
+        if let t = TrustedTabletRecord.load() {
+            paired = true
+            pairedName = t.name ?? t.bonjour ?? "tablet"
+            if host.trimmingCharacters(in: .whitespaces).isEmpty, let h = t.host { host = h }
+            showSetupFields = false
+        } else {
+            paired = false
+            pairedName = ""
+            showSetupFields = true
+        }
+    }
+
+    func forgetDevice() {
+        stop()
+        TrustedTabletRecord.forget()
+        UserDefaults.standard.removeObject(forKey: "tabletViewerLastIP")
+        UserDefaults.standard.removeObject(forKey: "tabletViewerHost")
+        UserDefaults.standard.removeObject(forKey: "tabletViewerCode")
+        host = ""; code = ""
+        paired = false; pairedName = ""
+        showSetupFields = true
+        statusLine = "Forgot this tablet. Pair once more with the code on the tablet."
+        lastError = ""
+        appendLog("forgot trusted tablet")
+    }
+
     func toggle() { running ? stop() : start() }
 
     func start() {
         guard process == nil else { return }
+        refreshPairing()
         let c = code.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard c.count == 6, c.allSatisfy(\.isNumber) else {
-            lastError = "Type the 6-digit code shown on the tablet."
+        let saved = TrustedTabletRecord.load()
+        let hasCode = c.count == 6 && c.allSatisfy(\.isNumber)
+        if saved == nil && !hasCode {
+            lastError = "First time: type the 6-digit code shown on the tablet. After that, View Tablet is enough."
+            showSetupFields = true
             return
         }
         let typed = host.trimmingCharacters(in: .whitespacesAndNewlines)
-        let remembered = UserDefaults.standard.string(forKey: "tabletViewerLastIP") ?? ""
-        // Prefer what the user typed; otherwise the last IP that actually connected.
+        let remembered = saved?.host ?? UserDefaults.standard.string(forKey: "tabletViewerLastIP") ?? ""
         let h = typed.isEmpty ? remembered : typed
         UserDefaults.standard.set(typed, forKey: "tabletViewerHost")
-        UserDefaults.standard.set(c, forKey: "tabletViewerCode")
+        if hasCode { UserDefaults.standard.set(c, forKey: "tabletViewerCode") }
 
         // Prefer the nested DexCastViewer.app so the viewer has its own bundle id
         // (local.andrew.dexcast.viewer). Falling back to the bare binary only works
@@ -306,16 +365,19 @@ final class TabletViewerController: ObservableObject {
         var args: [String]
         if let app = TabletMirrorController.shared.viewerAppPath {
             exec = URL(fileURLWithPath: app + "/Contents/MacOS/DexCastViewer")
-            args = ["view", "--pair-code", c]
+            args = ["view"]
         } else if let path = TabletMirrorController.shared.helperPath {
             exec = URL(fileURLWithPath: path)
-            args = ["view", "--pair-code", c]
+            args = ["view"]
             lastError = "Viewer helper app missing; launching the bare binary. If no window appears, reinstall the CI-built DexCast.app."
         } else {
             lastError = "Tablet viewer isn't in this app. Use the CI-built DexCast.app (it includes Contents/Helpers/DexCastViewer.app)."
             return
         }
+        if hasCode { args += ["--pair-code", c] }
+        // The helper loads the device token from Application Support itself so it isn't on the command line.
         if !h.isEmpty { args += ["--host", h] }
+        if let b = saved?.bonjour, !b.isEmpty { args += ["--bonjour", b] }
 
         let p = Process()
         p.executableURL = exec
@@ -370,7 +432,7 @@ final class TabletViewerController: ObservableObject {
             errPipe = err
             running = true
             statusLine = h.isEmpty ? "Looking for the tablet…" : "Connecting to \(h)…"
-            appendLog("started \(exec!.path) \(args.joined(separator: " "))")
+            appendLog("started \(exec!.lastPathComponent) \(args.map { $0 == c ? "******" : $0 }.joined(separator: " "))")
         } catch {
             lastError = "Couldn't start the viewer: \(error.localizedDescription)"
             appendLog(lastError)
@@ -415,12 +477,17 @@ final class TabletViewerController: ObservableObject {
             case "viewer-connected":
                 statusLine = "Viewing \(j["name"] as? String ?? "tablet")"
                 lastError = ""
+                refreshPairing()
+            case "viewer-trusted":
+                refreshPairing()
+                appendLog("this Mac and tablet are paired; next time just press View Tablet")
             case "viewer-resolved":
                 if let ip = j["host"] as? String, !ip.isEmpty {
                     UserDefaults.standard.set(ip, forKey: "tabletViewerLastIP")
-                    // Don't overwrite a host the user typed, but fill a blank field.
                     if host.trimmingCharacters(in: .whitespaces).isEmpty { host = ip }
                 }
+                if let b = j["bonjour"] as? String, !b.isEmpty { /* helper also saved it */ _ = b }
+                refreshPairing()
             case "viewer-fallback":
                 if let ip = j["host"] as? String {
                     statusLine = "Couldn't use Bonjour; trying \(ip)…"
@@ -431,9 +498,15 @@ final class TabletViewerController: ObservableObject {
             case "viewer-disconnected":
                 statusLine = "Reconnecting… (\(j["reason"] as? String ?? "lost connection"))"
             case "pairing-rejected":
-                lastError = "Wrong pairing code. The viewer stopped so it doesn't lock the tablet out. Check the code and try again."
-                statusLine = "Wrong pairing code — stopped"
-                stopping = true   // the helper exits itself; don't treat that as a crash
+                let reason = (j["reason"] as? String ?? "")
+                if reason.contains("unknown") {
+                    lastError = "This Mac is no longer trusted (the tablet may have forgotten it). Tap Forget this tablet, then pair once with the code."
+                } else {
+                    lastError = "Wrong pairing code. The viewer stopped so it doesn't lock the tablet out. Check the code and try again."
+                }
+                statusLine = "Pairing failed — stopped"
+                showSetupFields = true
+                stopping = true
             case "error":
                 lastError = j["message"] as? String ?? "Error"
                 statusLine = lastError
@@ -460,7 +533,9 @@ struct TabletViewerPanel: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("View Tablet")
                         .font(.system(size: 22, weight: .black))
-                    Text("Show the Galaxy Tab's screen in a window on this Mac. Click to tap, drag to swipe, scroll, and type.")
+                    Text(viewer.paired
+                         ? "Paired with \(viewer.pairedName). Press View Tablet — no code or IP needed, even after quitting DexCast."
+                         : "First time: share the tablet, type the code once, then View Tablet. After that it's just the button.")
                         .font(.system(size: 12))
                         .foregroundColor(.secondary)
                 }
@@ -471,24 +546,38 @@ struct TabletViewerPanel: View {
                 StatusCard(title: "Stream", value: viewer.stats.isEmpty ? "—" : viewer.stats, icon: "speedometer",
                            status: viewer.stats.isEmpty ? "idle" : "ok")
             }
+            if viewer.showSetupFields || !viewer.paired {
+                HStack(spacing: 10) {
+                    TextField("Pairing code from the tablet (first time only)", text: $viewer.code)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 260)
+                        .disabled(viewer.running)
+                    TextField("Tablet IP (optional)", text: $viewer.host)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 220)
+                        .disabled(viewer.running)
+                }
+            }
             HStack(spacing: 10) {
-                TextField("Pairing code from the tablet", text: $viewer.code)
-                    .textFieldStyle(.roundedBorder)
-                    .frame(width: 220)
-                    .disabled(viewer.running)
-                TextField("Tablet IP (blank = find automatically)", text: $viewer.host)
-                    .textFieldStyle(.roundedBorder)
-                    .frame(width: 280)
-                    .disabled(viewer.running)
+                Button(action: { viewer.toggle() }) {
+                    Label(viewer.running ? "Stop Viewing" : "View Tablet",
+                          systemImage: viewer.running ? "stop.fill" : "play.fill")
+                        .font(.system(size: 14, weight: .bold))
+                        .padding(.vertical, 10).padding(.horizontal, 16)
+                        .background(RoundedRectangle(cornerRadius: 10).fill(viewer.running ? Color.red.opacity(0.7) : Color.cyan.opacity(0.7)))
+                }
+                .buttonStyle(.plain)
+                if viewer.paired {
+                    Button("Forget this tablet") { viewer.forgetDevice() }
+                        .buttonStyle(.plain)
+                        .foregroundColor(.secondary)
+                        .disabled(viewer.running)
+                } else if !viewer.showSetupFields {
+                    Button("Enter a pairing code") { viewer.showSetupFields = true }
+                        .buttonStyle(.plain)
+                        .foregroundColor(.secondary)
+                }
             }
-            Button(action: { viewer.toggle() }) {
-                Label(viewer.running ? "Stop Viewing" : "View Tablet",
-                      systemImage: viewer.running ? "stop.fill" : "play.fill")
-                    .font(.system(size: 14, weight: .bold))
-                    .padding(.vertical, 10).padding(.horizontal, 16)
-                    .background(RoundedRectangle(cornerRadius: 10).fill(viewer.running ? Color.red.opacity(0.7) : Color.cyan.opacity(0.7)))
-            }
-            .buttonStyle(.plain)
             if !viewer.lastError.isEmpty {
                 Text(viewer.lastError)
                     .font(.system(size: 12, weight: .semibold))
@@ -506,7 +595,7 @@ struct TabletViewerPanel: View {
                     .frame(maxHeight: 120)
                 }
             }
-            Text("On the tablet: open DexCast Tablet → Share this tablet to the Mac, turn on the DexCast input service in Accessibility settings, tap Start sharing and choose \"Entire screen\". Then type the code shown there. If the window doesn't appear, look at the log below the button. In the viewer window: Esc or right-click = Back, ⌘⇧H = Home, ⌘⇧R = Recent apps.")
+            Text("On the tablet, tap Start sharing (first time, turn on DexCast input and approve Entire screen). After one pairing, each side is just one button. Android may still ask for screen capture after the tablet app is killed — that's an Android 14+ rule we can't skip. If the window doesn't appear, look at the log. Esc or right-click = Back, ⌘⇧H = Home, ⌘⇧R = Recents.")
                 .font(.system(size: 11))
                 .foregroundColor(.secondary)
         }
