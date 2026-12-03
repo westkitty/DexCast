@@ -4,6 +4,7 @@ import AppKit
 import AVFoundation
 import CoreMedia
 import Network
+import CryptoKit
 import DexMirrorProtocol
 
 // "Tablet -> Mac" (protocol 1.1): `dexcast-tablet-host view` opens a window that shows the
@@ -93,6 +94,17 @@ final class ViewerSession {
     var onTitle: ((String) -> Void)?
     var onVideoSize: ((CGSize) -> Void)?
     var onFatal: ((String) -> Void)?
+    // v4
+    var onStats: ((StatusLight, String) -> Void)?
+    var onNotice: ((String) -> Void)?
+    var onClipboard: ((String) -> Void)?
+    private(set) var connected = false
+    private var lossMeter = LossMeter()
+    let audio = ViewerAudio()
+    var audioOn = UserDefaults.standard.object(forKey: "playTabletAudio") as? Bool ?? true
+    var preset = QualityPreset(rawValue: UserDefaults.standard.string(forKey: "quality") ?? "") ?? .balanced
+    private var incoming: [String: (rx: FileReceiver, fh: FileHandle, part: URL, final: URL)] = [:]
+    private let fileQueue = DispatchQueue(label: "dexcast.viewer.files", qos: .utility)
 
     private var browser: NWBrowser?
     private var control: NWConnection?
@@ -218,12 +230,13 @@ final class ViewerSession {
         lastControlRx = Date()
         let screen = NSScreen.main?.frame.size ?? CGSize(width: 2560, height: 1600)
         let scale = NSScreen.main?.backingScaleFactor ?? 2
-        send(.hello(.init(proto: 2,
+        send(.hello(.init(proto: Proto13.helloProto,
                           pairCode: opts.pairCode.isEmpty ? nil : opts.pairCode,
                           deviceToken: opts.trust.isEmpty ? nil : opts.trust,
                           name: Host.current().localizedName ?? "Mac",
                           maxWidth: Int(screen.width * scale), maxHeight: Int(screen.height * scale),
-                          maxFps: 120, transport: .udp)))
+                          maxFps: 120, transport: .udp,
+                          audio: audioOn, quality: preset.rawValue, features: Proto13.features)))
         receiveControl(c)
         title("pairing…")
     }
@@ -263,6 +276,7 @@ final class ViewerSession {
             Status.emit(["event": "viewer-connected", "name": tabletName, "codec": w.codec])
             startVideo(host: host, port: UInt16(w.udpPort))
             startTimers()
+            connected = true
             title("connected")
         case .reject(let reason):
             noRetry = true
@@ -271,9 +285,135 @@ final class ViewerSession {
             stop()
         case .pong(let t, _):
             rttMs = Double(HostClock.nowUs() - t) / 1000
+        case .clipboard(let text):
+            DispatchQueue.main.async { self.onClipboard?(text) }
+        case .size(let w, let h):
+            // Rotation: the tablet rebuilt its encoder. The decoder also notices from the new SPS.
+            let size = CGSize(width: w, height: h)
+            DispatchQueue.main.async { self.onVideoSize?(size) }
+            decoder.reset()
+            askKeyframe()
+        case .fileBegin(let id, let name, let size, let sha):
+            beginIncoming(id: id, name: name, size: size, sha: sha)
+        case .fileChunk(let id, let offset, let data):
+            guard let e = incoming[id] else { return }
+            do { let b = try e.rx.chunk(offset: offset, data: data); e.fh.write(b) }
+            catch { failIncoming(id, "\(error)") }
+        case .fileEnd(let id):
+            guard let e = incoming.removeValue(forKey: id) else { return }
+            do {
+                try e.rx.finish()
+                try e.fh.close()
+                try FileManager.default.moveItem(at: e.part, to: e.final)
+                send(.fileResult(id: id, ok: true, reason: nil))
+                notice("Saved \(e.final.lastPathComponent) to Downloads/DexCast")
+                Status.emit(["event": "file-received", "name": e.final.lastPathComponent])
+            } catch {
+                try? e.fh.close(); try? FileManager.default.removeItem(at: e.part)
+                send(.fileResult(id: id, ok: false, reason: "\(error)"))
+                notice("Couldn't receive \(e.final.lastPathComponent): \(error)")
+            }
+        case .fileResult(_, let ok, let reason):
+            notice(ok ? "The tablet saved the file in Downloads/DexCast" : "The tablet refused the file: \(reason ?? "error")")
         default:
             break
         }
+    }
+
+    // MARK: v4 files
+
+    static var downloadsFolder: URL {
+        let d = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Downloads")
+        return d.appendingPathComponent(FileTransfer.folderName, isDirectory: true)
+    }
+
+    private func beginIncoming(id: String, name: String, size: Int64, sha: String) {
+        do {
+            let rx = try FileReceiver(id: id, name: name, size: size, sha256: sha)
+            let dir = Self.downloadsFolder
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let unique = FileTransfer.uniqueName(rx.name) { FileManager.default.fileExists(atPath: dir.appendingPathComponent($0).path) }
+            let final = dir.appendingPathComponent(unique)
+            let part = dir.appendingPathComponent("." + unique + ".dexcast-part")
+            FileManager.default.createFile(atPath: part.path, contents: nil)
+            let fh = try FileHandle(forWritingTo: part)
+            incoming[id]?.fh.closeFile()
+            incoming[id] = (rx, fh, part, final)
+            notice("Receiving \(unique)…")
+        } catch {
+            send(.fileResult(id: id, ok: false, reason: "\(error)"))
+            notice("Refused a file from the tablet: \(error)")
+        }
+    }
+
+    private func failIncoming(_ id: String, _ why: String) {
+        guard let e = incoming.removeValue(forKey: id) else { return }
+        try? e.fh.close(); try? FileManager.default.removeItem(at: e.part)
+        send(.fileResult(id: id, ok: false, reason: why))
+        notice("Couldn't receive \(e.final.lastPathComponent): \(why)")
+    }
+
+    /// Mac -> tablet: chunked over the control connection, SHA-256 checked by the tablet.
+    func sendFiles(_ urls: [URL]) {
+        fileQueue.async {
+            for url in urls { self.sendFile(url) }
+        }
+    }
+
+    private func sendFile(_ url: URL) {
+        let name = url.lastPathComponent
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              (attrs[.type] as? FileAttributeType) == .typeRegular,
+              let size = (attrs[.size] as? NSNumber)?.int64Value else { notice("\(name) isn't a regular file"); return }
+        guard size <= FileTransfer.maxBytes else { notice("\(name) is over 2 GB"); return }
+        guard let c = queue.sync(execute: { connected ? control : nil }) else { notice("Not connected to the tablet"); return }
+        guard let reader = try? FileHandle(forReadingFrom: url) else { notice("Can't read \(name)"); return }
+        defer { try? reader.close() }
+        var hasher = CryptoKit.SHA256()
+        while true {
+            let d = reader.readData(ofLength: 1 << 20)
+            if d.isEmpty { break }
+            hasher.update(data: d)
+        }
+        let sha = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        let id = UUID().uuidString.lowercased()
+        let inflight = DispatchSemaphore(value: 8)
+        func push(_ m: ControlMessage) -> Bool {
+            guard let d = try? m.framed() else { return false }
+            inflight.wait()
+            c.send(content: d, completion: .contentProcessed { _ in inflight.signal() })
+            return true
+        }
+        notice("Sending \(name)…")
+        _ = push(.fileBegin(id: id, name: FileTransfer.sanitizeName(name), size: size, sha256: sha))
+        reader.seek(toFileOffset: 0)
+        var off: Int64 = 0
+        while true {
+            let d = reader.readData(ofLength: FileTransfer.chunkBytes)
+            if d.isEmpty { break }
+            if queue.sync(execute: { control }) !== c { notice("Lost the tablet while sending \(name)"); return }
+            _ = push(.fileChunk(id: id, offset: off, data: d))
+            off += Int64(d.count)
+        }
+        _ = push(.fileEnd(id: id))
+    }
+
+    private func notice(_ s: String) {
+        Status.emit(["event": "notice", "message": s])
+        DispatchQueue.main.async { self.onNotice?(s) }
+    }
+
+    // MARK: v4 settings
+
+    func setQuality(_ p: QualityPreset) {
+        UserDefaults.standard.set(p.rawValue, forKey: "quality")
+        queue.async { self.preset = p; self.send(.quality(p)) }
+    }
+
+    func setAudio(_ on: Bool) {
+        UserDefaults.standard.set(on, forKey: "playTabletAudio")
+        queue.async { self.audioOn = on; self.send(.audio(on)); if !on { self.audio.stop() } }
     }
 
     private func startVideo(host: NWEndpoint.Host, port: UInt16) {
@@ -297,12 +437,15 @@ final class ViewerSession {
         let gen = generation
         v.receiveMessage { [weak self] data, _, _, err in
             guard let self = self, gen == self.generation else { return }
-            if let d = data, !d.isEmpty {
+            if let d = data, !d.isEmpty, AudioPacket.isAudio(d) {
+                if self.audioOn, let p = AudioPacket.decode(d) { self.audio.play(p) }
+            } else if let d = data, !d.isEmpty {
                 self.bytesThisSecond += d.count
                 for ev in self.reassembler.push(d) {
                     switch ev {
                     case .frame(let f):
                         self.framesThisSecond += 1
+                        self.lossMeter.delivered()
                         self.decoder.decode(f.data)
                     case .needKeyframe:
                         self.askKeyframe()
@@ -339,6 +482,14 @@ final class ViewerSession {
             let mbps = Double(self.bytesThisSecond) * 8 / 1_000_000
             let rtt = self.rttMs.map { String(format: " · RTT %.0f ms", $0) } ?? ""
             self.title("\(self.framesThisSecond) fps · " + String(format: "%.1f", mbps) + " Mbps" + rtt)
+            // v4 status light: latency is half the control round trip (the two clocks aren't synced).
+            let loss = self.lossMeter.take(totalLost: self.reassembler.framesLost)
+            let lat = self.rttMs.map { $0 / 2 }
+            let fps = Double(self.framesThisSecond)
+            let light = StatusLight.grade(fps: fps, latencyMs: lat, lossPct: loss)
+            let summary = StatusLight.summary(fps: fps, latencyMs: lat, lossPct: loss)
+            self.send(.stats(fps: fps, latencyMs: lat, lossPct: loss))
+            DispatchQueue.main.async { self.onStats?(light, summary) }
             Status.emit(["event": "viewer-stats", "fps": self.framesThisSecond, "mbps": mbps, "rttMs": self.rttMs ?? -1])
             self.framesThisSecond = 0; self.bytesThisSecond = 0
         }
@@ -360,7 +511,13 @@ final class ViewerSession {
         video?.cancel(); video = nil
         deframer = StreamDeframer(width: .u32)
         reassembler = Reassembler(stream: 0)
+        lossMeter = LossMeter()
         decoder.reset()
+        audio.stop()
+        connected = false
+        for (_, e) in incoming { try? e.fh.close(); try? FileManager.default.removeItem(at: e.part) }
+        incoming = [:]
+        DispatchQueue.main.async { self.onStats?(.off, "not connected") }
     }
 
     private func failedToConnect(_ e: NWError) {
@@ -398,6 +555,77 @@ final class ViewerSession {
     private func title(_ s: String) {
         let t = "DexCast — \(tabletName) — \(s)"
         DispatchQueue.main.async { self.onTitle?(t) }
+    }
+}
+
+/// v4: plays the tablet's PCM16 audio (5 ms packets) through AVAudioEngine with a ~40 ms cushion.
+final class ViewerAudio {
+    private let engine = AVAudioEngine()
+    private let node = AVAudioPlayerNode()
+    private var format: AVAudioFormat?
+    private var policy = AudioJitterPolicy()
+    private var attached = false
+    /// Guards play/setup/stop. Never taken by AVAudio callbacks.
+    private let lock = NSLock()
+    /// Guards only queuedMs (taken by buffer-completion callbacks, never while calling AVAudio).
+    private let qLock = NSLock()
+    private var queuedMsValue = 0.0
+    private var queuedMs: Double {
+        get { qLock.lock(); defer { qLock.unlock() }; return queuedMsValue }
+    }
+    private func addQueued(_ d: Double) { qLock.lock(); queuedMsValue = max(0, queuedMsValue + d); qLock.unlock() }
+    private func clearQueued() { qLock.lock(); queuedMsValue = 0; qLock.unlock() }
+
+    func play(_ p: AudioPacket) {
+        guard p.format == AudioPacket.formatPCM16, p.channels >= 1, p.channels <= 8, p.sampleRate >= 8000 else { return }
+        lock.lock(); defer { lock.unlock() }
+        let ch = Int(p.channels)
+        if format == nil || format!.channelCount != AVAudioChannelCount(ch) || format!.sampleRate != Double(p.sampleRate) {
+            guard setup(rate: Double(p.sampleRate), channels: ch) else { return }
+        }
+        guard let fmt = format else { return }
+        let frames = p.payload.count / (2 * ch)
+        guard frames > 0 else { return }
+        let ms = Double(frames) * 1000 / Double(p.sampleRate)
+        if policy.decide(seq: p.seq, queuedMs: queuedMs) == .drop { return }
+        guard let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(frames)),
+              let dst = buf.floatChannelData else { return }
+        buf.frameLength = AVAudioFrameCount(frames)
+        p.payload.withUnsafeBytes { raw in
+            for i in 0..<frames {
+                for c in 0..<ch {
+                    let v = Int16(littleEndian: raw.loadUnaligned(fromByteOffset: (i * ch + c) * 2, as: Int16.self))
+                    dst[c][i] = Float(v) / 32768
+                }
+            }
+        }
+        addQueued(ms)
+        node.scheduleBuffer(buf) { [weak self] in self?.addQueued(-ms) }
+        if !node.isPlaying && policy.isPrimed { node.play() }
+    }
+
+    private func setup(rate: Double, channels: Int) -> Bool {
+        node.stop()
+        engine.stop()
+        clearQueued()
+        guard let fmt = AVAudioFormat(standardFormatWithSampleRate: rate, channels: AVAudioChannelCount(channels)) else { return false }
+        if !attached { engine.attach(node); attached = true }
+        engine.disconnectNodeOutput(node)
+        engine.connect(node, to: engine.mainMixerNode, format: fmt)
+        do { try engine.start() } catch { Status.log("viewer: audio output failed: \(error)"); format = nil; return false }
+        format = fmt
+        policy = AudioJitterPolicy()
+        return true
+    }
+
+    func stop() {
+        lock.lock(); defer { lock.unlock() }
+        guard format != nil else { return }
+        node.stop()
+        engine.stop()
+        format = nil
+        clearQueued()
+        policy = AudioJitterPolicy()
     }
 }
 
@@ -515,6 +743,9 @@ final class TabletScreenView: NSView {
     let displayLayer = AVSampleBufferDisplayLayer()
     var videoSize = CGSize(width: 2960, height: 1848)
     var onInput: ((ControlMessage) -> Void)?
+    /// v4: a mapped key or shortcut (see KeyMap); the delegate handles ⌘V specially.
+    var onKey: ((String) -> Void)?
+    var onFiles: (([URL]) -> Void)?
     private var dragging = false
     private var lastMove = Date.distantPast
     private var scroll = ScrollAccumulator()
@@ -528,6 +759,20 @@ final class TabletScreenView: NSView {
         displayLayer.backgroundColor = NSColor.black.cgColor
         layer?.addSublayer(displayLayer)
         scrollTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in self?.flushScroll() }
+        registerForDraggedTypes([.fileURL])
+    }
+
+    // v4 drag-and-drop: files dropped here go to the tablet's Downloads/DexCast.
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        sender.draggingPasteboard.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) ? .copy : []
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        guard let urls = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self],
+                                                               options: [.urlReadingFileURLsOnly: true]) as? [URL],
+              !urls.isEmpty else { return false }
+        onFiles?(urls)
+        return true
     }
 
     required init?(coder: NSCoder) { fatalError("not used") }
@@ -587,17 +832,30 @@ final class TabletScreenView: NSView {
         if let m = scroll.flush() { onInput?(m) }
     }
 
-    override func keyDown(with e: NSEvent) {
-        if e.modifierFlags.contains(.command) { super.keyDown(with: e); return }
-        switch e.keyCode {
-        case 51: onInput?(.key("backspace"))
-        case 36, 76: onInput?(.key("enter"))
-        case 53: onInput?(.key("back"))
-        case 117, 123, 124, 125, 126: break   // forward delete and arrows: not mapped in v1
-        default:
-            let text = (e.characters ?? "").filter { !$0.isASCII || ($0.asciiValue ?? 0) >= 0x20 && $0.asciiValue != 0x7F }
-            if !text.isEmpty { onInput?(.text(String(text))) }
+    private func mapped(_ e: NSEvent) -> String? {
+        let f = e.modifierFlags
+        return KeyMap.key(keyCode: e.keyCode, command: f.contains(.command), shift: f.contains(.shift),
+                          option: f.contains(.option), control: f.contains(.control), characters: e.charactersIgnoringModifiers)
+    }
+
+    /// ⌘ shortcuts reach the view before the menu. Leave the app's own (⌘Q, ⌘W, ⌘M, ⌘H, ⌘O, ⌘,) alone.
+    override func performKeyEquivalent(with e: NSEvent) -> Bool {
+        guard e.type == .keyDown, e.modifierFlags.contains(.command), window?.firstResponder === self else {
+            return super.performKeyEquivalent(with: e)
         }
+        let ch = e.charactersIgnoringModifiers?.lowercased() ?? ""
+        if !e.modifierFlags.contains(.shift), ["q", "w", "m", "h", "o", ","].contains(ch) { return super.performKeyEquivalent(with: e) }
+        if let k = mapped(e) { onKey?(k); return true }
+        return super.performKeyEquivalent(with: e)
+    }
+
+    override func keyDown(with e: NSEvent) {
+        if let k = mapped(e) { onKey?(k); return }
+        if e.modifierFlags.contains(.command) || e.modifierFlags.contains(.control) { super.keyDown(with: e); return }
+        let text = (e.characters ?? "").filter { !$0.isASCII || ($0.asciiValue ?? 0) >= 0x20 && $0.asciiValue != 0x7F }
+        // Arrow/function keys arrive as private-use characters; never type those.
+        let typed = text.unicodeScalars.filter { !(0xF700...0xF8FF).contains($0.value) }
+        if !typed.isEmpty { onInput?(.text(String(String.UnicodeScalarView(typed)))) }
     }
 }
 
@@ -606,6 +864,16 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     var window: NSWindow!
     var view: TabletScreenView!
     var session: ViewerSession!
+    // v4 UI: status light + quality slider in the title bar, clipboard sync.
+    private let light = NSView(frame: NSRect(x: 0, y: 0, width: 12, height: 12))
+    private let statsLabel = NSTextField(labelWithString: "connecting…")
+    private let slider = NSSlider(value: 0.5, minValue: 0, maxValue: 1, target: nil, action: nil)
+    private var clipboardTimer: Timer?
+    private var lastPasteboardCount = -1
+    private var syncClipboard = UserDefaults.standard.object(forKey: "syncClipboard") as? Bool ?? true
+    private var audioItem: NSMenuItem?
+    private var clipItem: NSMenuItem?
+    private var qualityItems: [NSMenuItem] = []
 
     init(opts: ViewerOptions) { self.opts = opts }
 
@@ -638,14 +906,152 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             }
         }
         view.onInput = { [weak self] m in self?.session.sendInput(m) }
+        view.onKey = { [weak self] k in self?.sendKey(k) }
+        view.onFiles = { [weak self] urls in self?.session.sendFiles(urls) }
+        session.onStats = { [weak self] l, text in self?.showStats(l, text) }
+        session.onNotice = { [weak self] text in self?.statsLabel.stringValue = text }
+        session.onClipboard = { [weak self] text in self?.receiveClipboard(text) }
+        buildAccessory()
+        syncMenuState()
+        clipboardTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.pollClipboard() }
         session.start()
         NSApp.activate(ignoringOtherApps: true)
     }
 
     private func setVideoSize(_ s: CGSize) {
         guard s.width > 0, s.height > 0 else { return }
+        let rotated = (s.width >= s.height) != (view.videoSize.width >= view.videoSize.height)
         view.videoSize = s
         window.contentAspectRatio = s
+        if rotated {
+            // The tablet turned: reshape the window to the new orientation, keeping it on screen.
+            let vis = window.screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+            let k = min(vis.width * 0.9 / s.width, vis.height * 0.9 / s.height)
+            let size = NSSize(width: (s.width * k).rounded(), height: (s.height * k).rounded())
+            window.setContentSize(size)
+            if !vis.contains(window.frame) { window.center() }
+        }
+        view.needsLayout = true
+    }
+
+    // MARK: v4
+
+    private func buildAccessory() {
+        light.wantsLayer = true
+        light.layer?.cornerRadius = 6
+        light.layer?.backgroundColor = NSColor.systemGray.cgColor
+        light.translatesAutoresizingMaskIntoConstraints = false
+        light.widthAnchor.constraint(equalToConstant: 12).isActive = true
+        light.heightAnchor.constraint(equalToConstant: 12).isActive = true
+        statsLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        statsLabel.textColor = .secondaryLabelColor
+        statsLabel.lineBreakMode = .byTruncatingTail
+        statsLabel.widthAnchor.constraint(equalToConstant: 230).isActive = true
+        slider.numberOfTickMarks = 3
+        slider.allowsTickMarkValuesOnly = true
+        slider.doubleValue = session.preset.sliderValue
+        slider.target = self
+        slider.action = #selector(sliderMoved(_:))
+        slider.controlSize = .small
+        slider.widthAnchor.constraint(equalToConstant: 90).isActive = true
+        slider.toolTip = "Left: sharper picture. Right: faster, lower delay."
+        func small(_ t: String) -> NSTextField {
+            let f = NSTextField(labelWithString: t); f.font = .systemFont(ofSize: 10); f.textColor = .secondaryLabelColor; return f
+        }
+        let stack = NSStackView(views: [light, statsLabel, small("Sharper"), slider, small("Faster")])
+        stack.orientation = .horizontal
+        stack.spacing = 6
+        stack.edgeInsets = NSEdgeInsets(top: 0, left: 8, bottom: 0, right: 10)
+        stack.frame = NSRect(x: 0, y: 0, width: 470, height: 28)
+        let acc = NSTitlebarAccessoryViewController()
+        acc.view = stack
+        acc.layoutAttribute = .trailing
+        window.addTitlebarAccessoryViewController(acc)
+    }
+
+    private func showStats(_ l: StatusLight, _ text: String) {
+        let c: NSColor
+        switch l {
+        case .green: c = .systemGreen
+        case .yellow: c = .systemYellow
+        case .red: c = .systemRed
+        case .off: c = .systemGray
+        }
+        light.layer?.backgroundColor = c.cgColor
+        light.toolTip = "Connection: \(l.rawValue)"
+        statsLabel.stringValue = text
+    }
+
+    @objc private func sliderMoved(_ s: NSSlider) {
+        let p = QualityPreset.fromSlider(s.doubleValue)
+        s.doubleValue = p.sliderValue
+        applyQuality(p)
+    }
+
+    private func applyQuality(_ p: QualityPreset) {
+        session.setQuality(p)
+        slider.doubleValue = p.sliderValue
+        syncMenuState()
+    }
+
+    @objc private func pickQuality(_ item: NSMenuItem) {
+        if let p = QualityPreset(rawValue: item.representedObject as? String ?? "") { applyQuality(p) }
+    }
+
+    @objc private func toggleAudio() { session.setAudio(!session.audioOn); DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { self.syncMenuState() } }
+
+    @objc private func toggleClipboard() {
+        syncClipboard.toggle()
+        UserDefaults.standard.set(syncClipboard, forKey: "syncClipboard")
+        lastPasteboardCount = -1
+        syncMenuState()
+    }
+
+    @objc private func chooseFiles() {
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = false
+        panel.prompt = "Send to Tablet"
+        panel.beginSheetModal(for: window) { [weak self] r in
+            if r == .OK { self?.session.sendFiles(panel.urls) }
+        }
+    }
+
+    @objc private func revealDownloads() {
+        let dir = ViewerSession.downloadsFolder
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(dir)
+    }
+
+    private func syncMenuState() {
+        audioItem?.state = session.audioOn ? .on : .off
+        clipItem?.state = syncClipboard ? .on : .off
+        for i in qualityItems { i.state = (i.representedObject as? String) == session.preset.rawValue ? .on : .off }
+    }
+
+    /// ⌘V: send the Mac clipboard first so the tablet pastes what you expect.
+    private func sendKey(_ k: String) {
+        if k == "paste", let t = NSPasteboard.general.string(forType: .string), !t.isEmpty {
+            session.sendInput(.clipboard(String(t.prefix(16_000))))
+        }
+        session.sendInput(.key(k))
+    }
+
+    private func pollClipboard() {
+        guard syncClipboard, session.connected else { return }
+        let pb = NSPasteboard.general
+        guard pb.changeCount != lastPasteboardCount else { return }
+        lastPasteboardCount = pb.changeCount
+        if let t = pb.string(forType: .string), !t.isEmpty, t.count <= 16_000 { session.sendInput(.clipboard(t)) }
+    }
+
+    private func receiveClipboard(_ text: String) {
+        guard syncClipboard else { return }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(text, forType: .string)
+        lastPasteboardCount = pb.changeCount   // don't echo it back
+        statsLabel.stringValue = "Copied from the tablet"
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ app: NSApplication) -> Bool { true }
@@ -669,6 +1075,22 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             item.target = self
             t.addItem(item)
         }
+        t.addItem(.separator())
+        let send = NSMenuItem(title: "Send File to Tablet…", action: #selector(chooseFiles), keyEquivalent: "o")
+        send.target = self; t.addItem(send)
+        let reveal = NSMenuItem(title: "Show Received Files", action: #selector(revealDownloads), keyEquivalent: "")
+        reveal.target = self; t.addItem(reveal)
+        t.addItem(.separator())
+        for p in QualityPreset.allCases {
+            let i = NSMenuItem(title: "Quality: \(p.label)", action: #selector(pickQuality(_:)), keyEquivalent: "")
+            i.target = self; i.representedObject = p.rawValue
+            qualityItems.append(i); t.addItem(i)
+        }
+        t.addItem(.separator())
+        let a = NSMenuItem(title: "Play Tablet Audio", action: #selector(toggleAudio), keyEquivalent: "")
+        a.target = self; audioItem = a; t.addItem(a)
+        let c = NSMenuItem(title: "Sync Clipboard", action: #selector(toggleClipboard), keyEquivalent: "")
+        c.target = self; clipItem = c; t.addItem(c)
         tabletItem.submenu = t
         NSApp.mainMenu = main
     }
