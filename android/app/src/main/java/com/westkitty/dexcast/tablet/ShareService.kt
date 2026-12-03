@@ -1,0 +1,186 @@
+package com.westkitty.dexcast.tablet
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
+import android.net.nsd.NsdManager
+import android.net.nsd.NsdServiceInfo
+import android.net.wifi.WifiManager
+import android.os.Build
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.util.Log
+import android.view.WindowManager
+
+/** Foreground service that owns the screen capture, encoder and share server. */
+class ShareService : Service() {
+    private var projection: MediaProjection? = null
+    private var encoder: ScreenEncoder? = null
+    private var server: ShareServer? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+    private var nsd: NsdManager? = null
+    private var nsdListener: NsdManager.RegistrationListener? = null
+    private val main = Handler(Looper.getMainLooper())
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) { stopSelf(); return START_NOT_STICKY }
+        if (projection != null) return START_NOT_STICKY
+        val resultCode = intent?.getIntExtra(EXTRA_RESULT_CODE, 0) ?: 0
+        @Suppress("DEPRECATION")
+        val data: Intent? = intent?.getParcelableExtra(EXTRA_DATA)
+        startForeground(NOTIFICATION_ID, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+        if (data == null) { fail("No screen-capture permission"); return START_NOT_STICKY }
+        try {
+            begin(resultCode, data)
+        } catch (e: Exception) {
+            Log.e(TAG, "share failed", e)
+            fail("Couldn't start sharing: ${e.message}")
+        }
+        return START_NOT_STICKY
+    }
+
+    private fun begin(resultCode: Int, data: Intent) {
+        val mpm = getSystemService(MediaProjectionManager::class.java)
+        val p = mpm.getMediaProjection(resultCode, data) ?: error("screen capture was not allowed")
+        projection = p
+        p.registerCallback(object : MediaProjection.Callback() {
+            override fun onStop() {
+                main.post {
+                    status = "Screen capture ended. Android requires a new permission each time this happens — tap Start sharing again."
+                    stopSelf()
+                }
+            }
+        }, main)
+
+        val bounds = getSystemService(WindowManager::class.java).currentWindowMetrics.bounds
+        val gate = PairingGate()
+        pairCode = gate.code
+        val store = TrustStore()
+        val trust = DeviceTrust(store.load(this))
+        paired = trust.token != null
+        lateinit var srv: ShareServer
+        val enc = ScreenEncoder(bounds.width(), bounds.height(), resources.displayMetrics.densityDpi) { d, k, ps, cap, encUs ->
+            srv.sendFrame(d, k, ps, cap, encUs)
+        }
+        enc.prepare()
+        srv = ShareServer(gate, object : ShareServer.Listener {
+            override fun onInput(e: InputEvent) { InputService.instance?.handle(e) }
+            override fun onKeyframeRequested() { enc.requestKeyframe() }
+            override fun onViewerChanged(name: String?) {
+                viewerName = name
+                // Stay sharing after a drop so the Mac can press View Tablet again without a new capture prompt.
+                status = if (name == null) "Waiting for the Mac (still sharing)" else "Sharing to $name"
+                enc.requestKeyframe()
+            }
+            override fun onPairingRejected() { status = "Someone tried a wrong pairing code" }
+            override fun onTrusted(token: String, issuedNew: Boolean) {
+                store.save(this@ShareService, token)
+                paired = true
+            }
+            override fun onForgotten() {
+                store.forget(this@ShareService)
+                paired = false
+                status = "This Mac was forgotten. Pair again with the code."
+            }
+        }, trust)
+        srv.codec = enc.codecName; srv.fps = enc.fps
+        srv.width = enc.width; srv.height = enc.height
+        srv.screenName = Build.MODEL ?: "Galaxy Tab"
+        srv.start()
+        enc.start(p)
+        encoder = enc; server = srv
+        running = true
+        status = "Waiting for the Mac"
+        detail = "${enc.codecName.uppercase()} ${enc.width}×${enc.height} @ ${enc.fps} fps"
+
+        val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+        wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "dexcast-share").apply { acquire() }
+        advertise()
+    }
+
+    private fun advertise() {
+        val m = getSystemService(NsdManager::class.java) ?: return
+        val info = NsdServiceInfo().apply {
+            serviceName = "DexCast ${Build.MODEL ?: "Tablet"}"
+            serviceType = ShareDefaults.SERVICE_TYPE
+            port = ShareDefaults.CONTROL_PORT
+        }
+        val l = object : NsdManager.RegistrationListener {
+            override fun onServiceRegistered(i: NsdServiceInfo) {}
+            override fun onRegistrationFailed(i: NsdServiceInfo, e: Int) { Log.w(TAG, "mDNS registration failed $e") }
+            override fun onServiceUnregistered(i: NsdServiceInfo) {}
+            override fun onUnregistrationFailed(i: NsdServiceInfo, e: Int) {}
+        }
+        try { m.registerService(info, NsdManager.PROTOCOL_DNS_SD, l); nsd = m; nsdListener = l } catch (_: Exception) {}
+    }
+
+    private fun fail(msg: String) {
+        status = msg
+        stopSelf()
+    }
+
+    override fun onDestroy() {
+        running = false
+        viewerName = null
+        if (!status.startsWith("Couldn't") && !status.startsWith("No screen")) status = "Stopped"
+        try { nsdListener?.let { nsd?.unregisterService(it) } } catch (_: Exception) {}
+        server?.stop(); server = null
+        encoder?.stop(); encoder = null
+        try { projection?.stop() } catch (_: Exception) {}
+        projection = null
+        try { wifiLock?.release() } catch (_: Exception) {}
+        super.onDestroy()
+    }
+
+    private fun notification(): Notification {
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.createNotificationChannel(NotificationChannel(CHANNEL, "Screen sharing", NotificationManager.IMPORTANCE_LOW))
+        val stop = PendingIntent.getService(this, 1, Intent(this, ShareService::class.java).setAction(ACTION_STOP),
+            PendingIntent.FLAG_IMMUTABLE)
+        val open = PendingIntent.getActivity(this, 2, Intent(this, ShareActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+        return Notification.Builder(this, CHANNEL)
+            .setSmallIcon(android.R.drawable.ic_menu_share)
+            .setContentTitle("DexCast is sharing this screen")
+            .setContentText("Tap to see the pairing code")
+            .setContentIntent(open)
+            .addAction(Notification.Action.Builder(null, "Stop", stop).build())
+            .setOngoing(true)
+            .build()
+    }
+
+    companion object {
+        const val EXTRA_RESULT_CODE = "resultCode"
+        const val EXTRA_DATA = "data"
+        const val ACTION_STOP = "com.westkitty.dexcast.tablet.STOP_SHARE"
+        private const val CHANNEL = "share"
+        private const val NOTIFICATION_ID = 7
+        private const val TAG = "DexShare"
+        @Volatile var running = false
+        @Volatile var pairCode = ""
+        @Volatile var status = "Stopped"
+        @Volatile var detail = ""
+        @Volatile var viewerName: String? = null
+        @Volatile var paired = false
+        fun forget(context: android.content.Context) {
+            TrustStore().forget(context)
+            TrustStore.installed = null
+            paired = false
+        }
+        fun isPaired(context: android.content.Context): Boolean {
+            if (paired) return true
+            val t = TrustStore().load(context)
+            paired = t != null
+            return paired
+        }
+    }
+}

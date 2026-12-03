@@ -224,6 +224,9 @@ class MainActivity : Activity() {
         val form = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(48), dp(40), dp(48), dp(40)) }
         form.addView(label("DexCast Tablet", 40f).apply { typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL) })
         form.addView(label("Mirror your MacBook's screens here. On the Mac, start \"Cast to Tablet\" in DexCast, then pick your Mac below.", 20f, Color.rgb(215, 215, 215)).apply { setPadding(0, dp(8), 0, dp(24)) })
+        form.addView(button("Tablet → Mac: share this tablet's screen to the Mac") {
+            startActivity(android.content.Intent(this, ShareActivity::class.java))
+        }.also { it.setPadding(dp(16), dp(8), dp(16), dp(8)) }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(24) })
         form.addView(label("Macs found on this Wi-Fi", 22f))
         hostsBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(8), 0, dp(20)) }
         hostsBox.addView(label("Searching…", 20f, Color.rgb(170, 170, 170)))

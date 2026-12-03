@@ -58,11 +58,16 @@ jobs:
           DEXCAST_REQUIRE_TABLET: "1"
         run: zsh scripts/build.zsh
       - name: Host CLI smoke test (help text only, no screen capture)
-        run: DexCast.app/Contents/MacOS/dexcast-tablet-host --help
+        run: |
+          DexCast.app/Contents/MacOS/dexcast-tablet-host --help
+          DexCast.app/Contents/MacOS/dexcast-tablet-host view --help
       - name: Check bundle contents
         run: |
           test -x DexCast.app/Contents/MacOS/DexCast
           test -x DexCast.app/Contents/MacOS/dexcast-tablet-host
+          test -x DexCast.app/Contents/Helpers/DexCastViewer.app/Contents/MacOS/DexCastViewer
+          plutil -lint DexCast.app/Contents/Helpers/DexCastViewer.app/Contents/Info.plist
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' DexCast.app/Contents/Helpers/DexCastViewer.app/Contents/Info.plist | grep -qx local.andrew.dexcast.viewer
           codesign --verify --deep DexCast.app
           plutil -lint DexCast.app/Contents/Info.plist
       - name: Run scripts/test.zsh

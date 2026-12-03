@@ -1,0 +1,145 @@
+package com.westkitty.dexcast.tablet
+
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
+import android.media.MediaCodec
+import android.media.MediaCodecInfo
+import android.media.MediaFormat
+import android.media.projection.MediaProjection
+import android.os.Bundle
+import android.util.Log
+import android.view.Surface
+
+/**
+ * MediaProjection -> VirtualDisplay -> MediaCodec (surface input) low-latency encoder.
+ * Emits Annex B access units; every keyframe carries its parameter sets in-band.
+ */
+class ScreenEncoder(
+    private val screenWidth: Int,
+    private val screenHeight: Int,
+    private val dpi: Int,
+    val fps: Int = 60,
+    private val sink: (data: ByteArray, keyframe: Boolean, parameterSets: Boolean, captureUs: Long, encodeUs: Long) -> Unit,
+) {
+    var codecName = "hevc"; private set
+    var width = 0; private set
+    var height = 0; private set
+
+    private var codec: MediaCodec? = null
+    private var surface: Surface? = null
+    private var display: VirtualDisplay? = null
+    private var thread: Thread? = null
+    @Volatile private var running = false
+    @Volatile private var lastSyncRequest = 0L
+    private var csd: ByteArray? = null
+
+    /** Picks HEVC, falling back to H.264, and a size the encoder supports. Call before start(). */
+    fun prepare() {
+        val attempts = listOf(
+            Triple(MediaFormat.MIMETYPE_VIDEO_HEVC, true, 20_000_000),
+            Triple(MediaFormat.MIMETYPE_VIDEO_HEVC, false, 20_000_000),
+            Triple(MediaFormat.MIMETYPE_VIDEO_AVC, true, 30_000_000),
+            Triple(MediaFormat.MIMETYPE_VIDEO_AVC, false, 30_000_000),
+        )
+        var lastError: Exception? = null
+        for ((mime, extras, bitrate) in attempts) {
+            var c: MediaCodec? = null
+            try {
+                c = MediaCodec.createEncoderByType(mime)
+                val caps = c.codecInfo.getCapabilitiesForType(mime)
+                val video = caps.videoCapabilities
+                var (w, h) = fitEven(screenWidth, screenHeight, screenWidth, screenHeight)
+                var tries = 0
+                while (!video.isSizeSupported(w, h) && tries++ < 6) {
+                    val scaled = fitEven(w, h, (w * 0.8).toInt(), (h * 0.8).toInt())
+                    w = scaled.first; h = scaled.second
+                }
+                val f = MediaFormat.createVideoFormat(mime, w, h).apply {
+                    setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                    setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
+                    setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+                    setFloat(MediaFormat.KEY_I_FRAME_INTERVAL, 2f)
+                    // Keep sending (repeats) when the screen is still so a lost frame heals quickly.
+                    setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L)
+                    if (caps.encoderCapabilities.isBitrateModeSupported(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)) {
+                        setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
+                    }
+                    if (extras) {
+                        setInteger(MediaFormat.KEY_LATENCY, 1)
+                        setInteger(MediaFormat.KEY_PRIORITY, 0)
+                        setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+                        setInteger(MediaFormat.KEY_PREPEND_HEADER_TO_SYNC_FRAMES, 1)
+                        setInteger("vendor.qti-ext-enc-low-latency.enable", 1)
+                    }
+                }
+                c.configure(f, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                codec = c
+                codecName = if (mime == MediaFormat.MIMETYPE_VIDEO_HEVC) "hevc" else "h264"
+                width = w; height = h
+                Log.i(TAG, "encoder ${c.name} $codecName ${w}x$h extras=$extras")
+                return
+            } catch (e: Exception) {
+                lastError = e
+                try { c?.release() } catch (_: Exception) {}
+            }
+        }
+        throw IllegalStateException("no usable video encoder", lastError)
+    }
+
+    fun start(projection: MediaProjection) {
+        val c = codec ?: error("prepare() first")
+        surface = c.createInputSurface()
+        c.start()
+        running = true
+        display = projection.createVirtualDisplay("DexCastShare", width, height, dpi,
+            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, surface, null, null)
+        thread = Thread({ drain(c) }, "share-encoder").apply { priority = Thread.MAX_PRIORITY; start() }
+    }
+
+    fun requestKeyframe() {
+        val now = System.nanoTime()
+        if (now - lastSyncRequest < 100_000_000L) return
+        lastSyncRequest = now
+        try { codec?.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) }) } catch (_: Exception) {}
+    }
+
+    private fun drain(c: MediaCodec) {
+        val info = MediaCodec.BufferInfo()
+        val hevc = codecName == "hevc"
+        while (running) {
+            val idx = try { c.dequeueOutputBuffer(info, 10_000) } catch (_: Exception) { break }
+            if (idx < 0) continue
+            val buf = c.getOutputBuffer(idx)
+            if (buf != null && info.size > 0) {
+                buf.position(info.offset); buf.limit(info.offset + info.size)
+                val data = ByteArray(info.size).also { buf.get(it) }
+                if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
+                    csd = data
+                } else {
+                    val key = info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
+                    var out = data
+                    var ps = false
+                    if (key) {
+                        if (startsWithParameterSets(data, hevc)) ps = true
+                        else csd?.let { out = it + data; ps = true }
+                    }
+                    val nowUs = System.nanoTime() / 1000
+                    sink(out, key, ps, info.presentationTimeUs, (nowUs - info.presentationTimeUs).coerceIn(0, 10_000_000))
+                }
+            }
+            try { c.releaseOutputBuffer(idx, false) } catch (_: Exception) { break }
+        }
+    }
+
+    fun stop() {
+        running = false
+        try { thread?.join(500) } catch (_: Exception) {}
+        try { display?.release() } catch (_: Exception) {}
+        try { codec?.stop() } catch (_: Exception) {}
+        try { codec?.release() } catch (_: Exception) {}
+        try { surface?.release() } catch (_: Exception) {}
+        codec = null; display = null; surface = null
+    }
+
+    companion object { private const val TAG = "DexShareEncoder" }
+}

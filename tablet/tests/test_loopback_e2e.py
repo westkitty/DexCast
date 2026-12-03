@@ -44,7 +44,8 @@ class LoopbackE2E(unittest.TestCase):
         c.select("single", 1)
         got = c.wait_for(lambda: c.frames_for(1, n), 15)
         self.assertTrue(got and got[0].keyframe, "switch must start with an IDR")
-        self.assertTrue(any(m["type"] == "state" and m["stream"] == 1 for m in c.messages))
+        self.assertTrue(c.wait_for(lambda: any(m["type"] == "state" and m["stream"] == 1 for m in c.messages), 15),
+                        "host should ack the switch with a state message")
         n = len(c.frames)
         c.select("both", 0)
         self.assertTrue(c.wait_for(lambda: c.frames_for(0, n) and c.frames_for(1, n), 15))

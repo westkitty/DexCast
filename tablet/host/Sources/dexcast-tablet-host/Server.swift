@@ -185,7 +185,7 @@ final class MirrorServer {
     private func handle(_ m: ControlMessage, on c: NWConnection) {
         switch m {
         case .hello(let h):
-            switch gate.check(h.pairCode, now: ProcessInfo.processInfo.systemUptime) {
+            switch gate.check(h.pairCode ?? "", now: ProcessInfo.processInfo.systemUptime) {
             case .accepted: break
             case .rejected:
                 Status.emit(["event": "pairing-rejected", "name": h.name])
@@ -193,7 +193,7 @@ final class MirrorServer {
             case .lockedOut:
                 send(.reject(reason: "Too many wrong codes, wait 30 seconds"), on: c, thenClose: true); return
             }
-            guard h.proto == 1 else { send(.reject(reason: "Unsupported protocol \(h.proto)"), on: c, thenClose: true); return }
+            guard h.proto == 1 || h.proto == 2 else { send(.reject(reason: "Unsupported protocol \(h.proto)"), on: c, thenClose: true); return }
             session?.stop()
             let s = ClientSession(control: c, hello: h, options: options)
             session = s
