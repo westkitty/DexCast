@@ -15,8 +15,8 @@ import android.view.Surface
  * Emits Annex B access units; every keyframe carries its parameter sets in-band.
  */
 class ScreenEncoder(
-    private val screenWidth: Int,
-    private val screenHeight: Int,
+    private var screenWidth: Int,
+    private var screenHeight: Int,
     private val dpi: Int,
     val fps: Int = 60,
     private val sink: (data: ByteArray, keyframe: Boolean, parameterSets: Boolean, captureUs: Long, encodeUs: Long) -> Unit,
@@ -32,14 +32,18 @@ class ScreenEncoder(
     @Volatile private var running = false
     @Volatile private var lastSyncRequest = 0L
     private var csd: ByteArray? = null
+    /** v4 quality preset: output scale and bitrate. Change it with reconfigure(). */
+    @Volatile var preset: QualityPreset = QualityPreset.BALANCED; private set
 
     /** Picks HEVC, falling back to H.264, and a size the encoder supports. Call before start(). */
     fun prepare() {
+        val hevcRate = preset.tabletBitrate
+        val avcRate = (preset.tabletBitrate * 3L / 2).toInt()
         val attempts = listOf(
-            Triple(MediaFormat.MIMETYPE_VIDEO_HEVC, true, 20_000_000),
-            Triple(MediaFormat.MIMETYPE_VIDEO_HEVC, false, 20_000_000),
-            Triple(MediaFormat.MIMETYPE_VIDEO_AVC, true, 30_000_000),
-            Triple(MediaFormat.MIMETYPE_VIDEO_AVC, false, 30_000_000),
+            Triple(MediaFormat.MIMETYPE_VIDEO_HEVC, true, hevcRate),
+            Triple(MediaFormat.MIMETYPE_VIDEO_HEVC, false, hevcRate),
+            Triple(MediaFormat.MIMETYPE_VIDEO_AVC, true, avcRate),
+            Triple(MediaFormat.MIMETYPE_VIDEO_AVC, false, avcRate),
         )
         var lastError: Exception? = null
         for ((mime, extras, bitrate) in attempts) {
@@ -48,7 +52,8 @@ class ScreenEncoder(
                 c = MediaCodec.createEncoderByType(mime)
                 val caps = c.codecInfo.getCapabilitiesForType(mime)
                 val video = caps.videoCapabilities
-                var (w, h) = fitEven(screenWidth, screenHeight, screenWidth, screenHeight)
+                val tw = (screenWidth * preset.scale).toInt(); val th = (screenHeight * preset.scale).toInt()
+                var (w, h) = fitEven(screenWidth, screenHeight, tw, th)
                 var tries = 0
                 while (!video.isSizeSupported(w, h) && tries++ < 6) {
                     val scaled = fitEven(w, h, (w * 0.8).toInt(), (h * 0.8).toInt())
@@ -94,6 +99,33 @@ class ScreenEncoder(
         display = projection.createVirtualDisplay("DexCastShare", width, height, dpi,
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, surface, null, null)
         thread = Thread({ drain(c) }, "share-encoder").apply { priority = Thread.MAX_PRIORITY; start() }
+    }
+
+    /**
+     * v4: rebuilds the encoder for a new screen size (rotation) and/or quality preset while keeping the
+     * same VirtualDisplay (Android 14 allows only one per capture grant, so we resize it instead).
+     * Blocking; call off the main thread.
+     */
+    @Synchronized fun reconfigure(newScreenWidth: Int, newScreenHeight: Int, newPreset: QualityPreset = preset) {
+        if (newScreenWidth == screenWidth && newScreenHeight == screenHeight && newPreset == preset && codec != null) return
+        val d = display ?: run { screenWidth = newScreenWidth; screenHeight = newScreenHeight; preset = newPreset; return }
+        running = false
+        try { thread?.join(500) } catch (_: Exception) {}
+        try { d.surface = null } catch (_: Exception) {}
+        try { codec?.stop() } catch (_: Exception) {}
+        try { codec?.release() } catch (_: Exception) {}
+        try { surface?.release() } catch (_: Exception) {}
+        codec = null; surface = null; csd = null
+        screenWidth = newScreenWidth; screenHeight = newScreenHeight; preset = newPreset
+        prepare()
+        val c = codec ?: error("no encoder")
+        surface = c.createInputSurface()
+        c.start()
+        running = true
+        d.resize(width, height, dpi)
+        d.surface = surface
+        thread = Thread({ drain(c) }, "share-encoder").apply { priority = Thread.MAX_PRIORITY; start() }
+        Log.i(TAG, "reconfigured ${width}x$height preset=${preset.wire}")
     }
 
     fun requestKeyframe() {

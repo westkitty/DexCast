@@ -18,11 +18,21 @@ public enum ControlMessage: Equatable {
     case key(String)
     // Protocol 1.2: lasting trust after the first pairing code.
     case revoke
+    // Protocol 1.3 (v4). Unknown types are ignored by v4 peers; see PROTOCOL.md.
+    case quality(QualityPreset)
+    case clipboard(String)
+    case size(width: Int, height: Int)
+    case stats(fps: Double, latencyMs: Double?, lossPct: Double)
+    case fileBegin(id: String, name: String, size: Int64, sha256: String)
+    case fileChunk(id: String, offset: Int64, data: Data)
+    case fileEnd(id: String)
+    case fileResult(id: String, ok: Bool, reason: String?)
+    case audio(Bool)
 
     /// Touch phases. Coordinates are 0...1 of the shared screen, origin top-left.
     public enum PointerAction: String, Codable, Equatable { case down, move, up, cancel }
     /// Keys the tablet understands in `key` messages.
-    public static let knownKeys: Set<String> = ["backspace", "enter", "back", "home", "recents"]
+    public static let knownKeys: Set<String> = KeyMap.keys
 
     public enum ViewMode: String, Codable, Equatable { case single, both }
     public enum Transport: String, Codable, Equatable { case udp, tcp }
@@ -37,10 +47,17 @@ public enum ControlMessage: Equatable {
         public var maxHeight: Int
         public var maxFps: Int
         public var transport: Transport
+        /// 1.3: ask the other side to send audio too.
+        public var audio: Bool?
+        /// 1.3: starting quality preset ("sharp" | "balanced" | "fast").
+        public var quality: String?
+        /// 1.3: capabilities of the sender (see Proto13.features).
+        public var features: [String]?
         public init(proto: Int = 1, pairCode: String? = nil, deviceToken: String? = nil, name: String, maxWidth: Int, maxHeight: Int,
-                    maxFps: Int, transport: Transport) {
+                    maxFps: Int, transport: Transport, audio: Bool? = nil, quality: String? = nil, features: [String]? = nil) {
             self.proto = proto; self.pairCode = pairCode; self.deviceToken = deviceToken; self.name = name
             self.maxWidth = maxWidth; self.maxHeight = maxHeight; self.maxFps = maxFps; self.transport = transport
+            self.audio = audio; self.quality = quality; self.features = features
         }
     }
 
@@ -65,9 +82,12 @@ public enum ControlMessage: Equatable {
         public var displays: [Display]
         /// Long-lived device token (protocol 1.2). The Mac stores this and sends it as hello.deviceToken next time.
         public var trust: String?
-        public init(session: String, udpPort: Int, tcpVideoPort: Int, codec: String, fps: Int, displays: [Display], trust: String? = nil) {
+        /// 1.3: capabilities of the sender (see Proto13.features).
+        public var features: [String]?
+        public init(session: String, udpPort: Int, tcpVideoPort: Int, codec: String, fps: Int, displays: [Display], trust: String? = nil,
+                    features: [String]? = nil) {
             self.session = session; self.udpPort = udpPort; self.tcpVideoPort = tcpVideoPort
-            self.codec = codec; self.fps = fps; self.displays = displays; self.trust = trust
+            self.codec = codec; self.fps = fps; self.displays = displays; self.trust = trust; self.features = features
         }
     }
 
@@ -87,6 +107,21 @@ public enum ControlMessage: Equatable {
         var dy: Double?
         var text: String?
         var key: String?
+        // 1.3
+        var preset: String?
+        var width: Int?
+        var height: Int?
+        var fps: Double?
+        var latencyMs: Double?
+        var lossPct: Double?
+        var id: String?
+        var name: String?
+        var size: Int64?
+        var sha256: String?
+        var offset: Int64?
+        var data: String?
+        var ok: Bool?
+        var on: Bool?
     }
 
     public enum CodecError: Error { case unknownType(String), missingField(String) }
@@ -107,6 +142,15 @@ public enum ControlMessage: Equatable {
         case .text(let t): e.type = "text"; e.text = t
         case .key(let k): e.type = "key"; e.key = k
         case .revoke: e.type = "revoke"
+        case .quality(let p): e.type = "quality"; e.preset = p.rawValue
+        case .clipboard(let t): e.type = "clipboard"; e.text = t
+        case .size(let w, let h): e.type = "size"; e.width = w; e.height = h
+        case .stats(let f, let l, let loss): e.type = "stats"; e.fps = f; e.latencyMs = l; e.lossPct = loss
+        case .fileBegin(let id, let n, let sz, let sha): e.type = "file-begin"; e.id = id; e.name = n; e.size = sz; e.sha256 = sha
+        case .fileChunk(let id, let off, let d): e.type = "file-chunk"; e.id = id; e.offset = off; e.data = d.base64EncodedString()
+        case .fileEnd(let id): e.type = "file-end"; e.id = id
+        case .fileResult(let id, let ok, let r): e.type = "file-result"; e.id = id; e.ok = ok; e.reason = r
+        case .audio(let on): e.type = "audio"; e.on = on
         }
         let enc = JSONEncoder()
         enc.outputFormatting = [.sortedKeys]
@@ -133,6 +177,21 @@ public enum ControlMessage: Equatable {
         case "text": return .text(try need(e.text, "text"))
         case "key": return .key(try need(e.key, "key"))
         case "revoke": return .revoke
+        case "quality":
+            guard let p = QualityPreset(rawValue: try need(e.preset, "preset")) else { throw CodecError.missingField("preset") }
+            return .quality(p)
+        case "clipboard": return .clipboard(try need(e.text, "text"))
+        case "size": return .size(width: try need(e.width, "width"), height: try need(e.height, "height"))
+        case "stats": return .stats(fps: e.fps ?? 0, latencyMs: e.latencyMs, lossPct: e.lossPct ?? 0)
+        case "file-begin":
+            return .fileBegin(id: try need(e.id, "id"), name: try need(e.name, "name"), size: try need(e.size, "size"),
+                              sha256: try need(e.sha256, "sha256"))
+        case "file-chunk":
+            guard let d = Data(base64Encoded: try need(e.data, "data")) else { throw CodecError.missingField("data") }
+            return .fileChunk(id: try need(e.id, "id"), offset: try need(e.offset, "offset"), data: d)
+        case "file-end": return .fileEnd(id: try need(e.id, "id"))
+        case "file-result": return .fileResult(id: try need(e.id, "id"), ok: e.ok ?? false, reason: e.reason)
+        case "audio": return .audio(e.on ?? true)
         default: throw CodecError.unknownType(e.type)
         }
     }

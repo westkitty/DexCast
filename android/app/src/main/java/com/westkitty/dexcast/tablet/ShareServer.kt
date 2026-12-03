@@ -34,6 +34,25 @@ class ShareServer(
         fun onPairingRejected() {}
         fun onTrusted(token: String, issuedNew: Boolean) {}
         fun onForgotten() {}
+        // 1.3
+        fun onQuality(p: QualityPreset) {}
+        fun onClipboard(text: String) {}
+        fun onViewerStats(s: Control13.Stats) {}
+        fun onAudioWanted(on: Boolean) {}
+        /** Where files dropped on the Mac viewer are saved; null = refuse. */
+        fun incomingFiles(): IncomingFiles? = null
+        fun onFileReceived(name: String, savedAs: String) {}
+        fun onFileFailed(name: String, reason: String) {}
+        fun onFileSent(name: String, ok: Boolean, reason: String?) {}
+    }
+
+    /** Storage for files from the Mac (MediaStore Downloads/DexCast on the device, a temp dir in tests). */
+    interface IncomingFiles { fun open(name: String, size: Long): Incoming }
+    interface Incoming {
+        fun write(b: ByteArray)
+        /** Returns a human-readable location. */
+        fun commit(): String
+        fun abort()
     }
 
     /** What the encoder produces; set before start(). */
@@ -45,6 +64,8 @@ class ShareServer(
 
     private class Viewer(val socket: Socket, val out: OutputStream, val token: Long, val name: String) {
         @Volatile var videoTarget: SocketAddress? = null
+        @Volatile var wantsAudio = false
+        val files = HashMap<String, Pair<FileReceiver, Incoming>>()
     }
 
     private val rng = SecureRandom()
@@ -59,6 +80,101 @@ class ShareServer(
     val boundControlPort get() = server?.localPort ?: -1
     val boundUdpPort get() = udp?.localPort ?: -1
     val hasViewer get() = viewer?.videoTarget != null
+    val viewerConnected get() = viewer != null
+    private var audioSeq = 0L
+
+    /** Sends a control message to the current viewer (any thread). Returns false with no viewer. */
+    fun sendControl(o: JSONObject): Boolean {
+        val v = viewer ?: return false
+        return try { send(v.out, o); true } catch (_: Exception) { false }
+    }
+
+    /** Audio thread: one PCM16 packet to the viewer if it asked for audio. */
+    fun sendAudio(pcm: ByteArray, len: Int, channels: Int, sampleRate: Int, captureUs: Long) {
+        val v = viewer ?: return
+        if (!v.wantsAudio) return
+        val target = v.videoTarget ?: return
+        val sock = udp ?: return
+        val pkt = AudioPacket(channels = channels, sampleRate = sampleRate, seq = audioSeq, captureUs = captureUs,
+            payload = if (len == pcm.size) pcm else pcm.copyOf(len)).encode()
+        audioSeq = (audioSeq + 1) and 0xFFFFFFFFL
+        try { sock.send(DatagramPacket(pkt, pkt.size, target)) } catch (_: Exception) {}
+    }
+
+    /**
+     * Sends a file to the viewer over the control channel (1.3 file-begin/chunk/end). Blocking:
+     * call from a worker thread. `open` must return a fresh stream each time (read twice: hash, then send).
+     */
+    fun sendFile(name: String, size: Long, open: () -> InputStream): Boolean {
+        val v = viewer ?: return false
+        if (size < 0 || size > FileTransfer.MAX_BYTES) return false
+        val md = java.security.MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(FileTransfer.CHUNK_BYTES)
+        open().use { s -> while (true) { val n = s.read(buf); if (n < 0) break; md.update(buf, 0, n) } }
+        val id = java.util.UUID.randomUUID().toString()
+        val clean = FileTransfer.sanitizeName(name)
+        try {
+            send(v.out, FileTransfer.begin(id, clean, size, FileTransfer.hex(md.digest())))
+            var off = 0L
+            open().use { s ->
+                while (true) {
+                    var n = 0
+                    while (n < buf.size) { val r = s.read(buf, n, buf.size - n); if (r < 0) break; n += r }
+                    if (n == 0) break
+                    if (viewer !== v) return false
+                    send(v.out, FileTransfer.chunk(id, off, buf, n))
+                    off += n
+                    if (n < buf.size) break
+                }
+            }
+            send(v.out, FileTransfer.end(id))
+            return true
+        } catch (_: Exception) { return false }
+    }
+
+    private fun handleFile(v: Viewer, o: JSONObject) {
+        val id = o.optString("id")
+        when (o.optString("type")) {
+            "file-begin" -> {
+                val name = o.optString("name", "file")
+                val store = listener.incomingFiles()
+                if (store == null) { send(v.out, FileTransfer.result(id, false, "this tablet doesn't accept files")); return }
+                try {
+                    val r = FileReceiver(id, name, o.optLong("size", -1), o.optString("sha256"))
+                    synchronized(v.files) { v.files[id]?.second?.abort(); v.files[id] = r to store.open(r.name, r.size) }
+                } catch (e: Exception) {
+                    send(v.out, FileTransfer.result(id, false, e.message ?: "refused"))
+                    listener.onFileFailed(name, e.message ?: "refused")
+                }
+            }
+            "file-chunk" -> {
+                val entry = synchronized(v.files) { v.files[id] } ?: return
+                try {
+                    val bytes = java.util.Base64.getDecoder().decode(o.optString("data"))
+                    entry.second.write(entry.first.chunk(o.optLong("offset", -1), bytes))
+                } catch (e: Exception) {
+                    synchronized(v.files) { v.files.remove(id) }
+                    entry.second.abort()
+                    send(v.out, FileTransfer.result(id, false, e.message ?: "write failed"))
+                    listener.onFileFailed(entry.first.name, e.message ?: "write failed")
+                }
+            }
+            "file-end" -> {
+                val entry = synchronized(v.files) { v.files.remove(id) } ?: return
+                try {
+                    entry.first.finish()
+                    val where = entry.second.commit()
+                    send(v.out, FileTransfer.result(id, true))
+                    listener.onFileReceived(entry.first.name, where)
+                } catch (e: Exception) {
+                    entry.second.abort()
+                    send(v.out, FileTransfer.result(id, false, e.message ?: "failed"))
+                    listener.onFileFailed(entry.first.name, e.message ?: "failed")
+                }
+            }
+            "file-result" -> listener.onFileSent(o.optString("name", id), o.optBoolean("ok"), o.optString("reason").ifEmpty { null })
+        }
+    }
 
     fun start() {
         running = true
@@ -133,12 +249,15 @@ class ShareServer(
                                                        gate, System.currentTimeMillis())) {
                                 is DeviceTrust.Result.Accepted -> {
                                     val v = Viewer(s, out, rng.nextLong(), h.optString("name", "Mac"))
+                                    v.wantsAudio = h.optBoolean("audio", false)
                                     val old = viewer
                                     viewer = v; me = v
                                     if (old != null && old.socket !== s) try { old.socket.close() } catch (_: Exception) {}
-                                    send(out, ShareControl.welcome(v.token, boundUdpPort, codec, fps, screenName, width, height, r.token))
+                                    send(out, ShareControl.welcome(v.token, boundUdpPort, codec, fps, screenName, width, height, r.token, Proto13.FEATURES))
                                     listener.onTrusted(r.token, r.issuedNew)
                                     listener.onViewerChanged(v.name)
+                                    listener.onAudioWanted(v.wantsAudio)
+                                    QualityPreset.parse(h.optString("quality"))?.let(listener::onQuality)
                                 }
                                 DeviceTrust.Result.Rejected -> {
                                     listener.onPairingRejected()
@@ -160,6 +279,12 @@ class ShareServer(
                         }
                         "ping" -> send(out, ShareControl.pong(o.optLong("t"), System.nanoTime() / 1000))
                         "keyframe" -> if (me != null) listener.onKeyframeRequested()
+                        "quality" -> if (me != null && viewer === me) QualityPreset.parse(o.optString("preset"))?.let(listener::onQuality)
+                        "clipboard" -> if (me != null && viewer === me) o.optString("text").takeIf { o.has("text") }
+                            ?.let { listener.onClipboard(it.take(Control13.MAX_CLIPBOARD)) }
+                        "stats" -> if (me != null && viewer === me) listener.onViewerStats(Control13.parseStats(o))
+                        "audio" -> if (me != null && viewer === me) { me!!.wantsAudio = o.optBoolean("on", true); listener.onAudioWanted(me!!.wantsAudio) }
+                        "file-begin", "file-chunk", "file-end", "file-result" -> if (me != null && viewer === me) handleFile(me!!, o)
                         else -> if (me != null && viewer === me) ShareControl.parseInput(o)?.let(listener::onInput)
                     }
                 }
@@ -175,6 +300,7 @@ class ShareServer(
         val cur = viewer ?: return
         if (v != null && cur !== v) return
         viewer = null
+        synchronized(cur.files) { cur.files.values.forEach { try { it.second.abort() } catch (_: Exception) {} }; cur.files.clear() }
         try { cur.socket.close() } catch (_: Exception) {}
         listener.onViewerChanged(null)
     }

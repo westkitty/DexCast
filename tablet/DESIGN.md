@@ -157,3 +157,42 @@ View Tablet does not need a new screen-capture prompt. Honest limit: Android 14+
 new MediaProjection consent whenever capture is torn down (app kill, "Stop sharing", or the
 system ending the projection, which Samsung may do after a long sleep). DexCast cannot skip
 that dialog.
+
+## DexCast v4 (protocol 1.3)
+
+What changed, and the limits that come from Android/macOS rather than from DexCast:
+
+- **Live drag** — chained accessibility strokes so drags and scrolls move while the mouse moves. A
+  switch on the tablet's share screen turns it off for apps that misbehave with chained strokes.
+- **Auto-connect** — the Mac app browses `_dexshare._tcp`; when the trusted tablet appears (it only
+  advertises while sharing) the viewer opens by itself. Toggle in the View Tablet panel. Closing the
+  viewer suppresses auto-connect until the tablet stops sharing and starts again.
+- **Quality + status light** — Sharper/Balanced/Faster slider in the viewer title bar and the Tablet
+  menu; a green/yellow/red light with fps · latency · loss. Latency is half the control round-trip
+  (the two clocks are not synchronised), so it does not include encode/decode time.
+- **Rotation** — the tablet watches the default display; on an orientation change it rebuilds the
+  encoder, resizes the same VirtualDisplay (Android 14 allows only one per capture grant), sends `size`
+  and a keyframe. The viewer window reshapes to the new orientation.
+- **Keyboard** — arrows, ⇧-arrows (selection), forward delete, Tab, Home/End, ⌘A/⌘C/⌘X/⌘V, ⌘[ (Back),
+  ⌘⇧H Home, ⌘⇧R Recents, ⌘⇧N notifications, ⌘⇧Q quick settings, ⌘⇧S screenshot. Limits: text goes in
+  through ACTION_SET_TEXT on the focused field, so games/terminals/canvas apps that don't expose an
+  editable accessibility node won't receive typing; up/down outside a text field and Tab fallbacks need
+  Android 13+; ⌥/⌃ combos are not forwarded.
+- **Clipboard** — Mac → tablet works any time (apps may write the clipboard from the background).
+  Tablet → Mac: Android 10+ only lets the *focused* app read the clipboard, so DexCast sends it when (a)
+  you press ⌘C/⌘X in the viewer (the selected text is read through accessibility), (b) the DexCast share
+  screen comes to the front, or (c) you share text to "Send to Mac". Copying inside another tablet app
+  with a finger does not reach the Mac by itself.
+- **Files** — drop files on the viewer (or Tablet → Send File to Tablet…, ⌘O) → tablet
+  Downloads/DexCast via MediaStore. Tablet Share sheet → "Send to Mac" → Mac ~/Downloads/DexCast.
+  32 KiB chunks on the control connection, SHA-256 checked, ≤ 2 GB, partial files deleted on failure.
+  Large files share the control socket with input, so input may lag while a big file is moving.
+- **Audio** — tablet → Mac: AudioPlaybackCapture (needs the RECORD_AUDIO permission; captures what
+  apps play, never the microphone). Apps that opt out of capture (many DRM video apps, calls) stay
+  silent. Mac → tablet: ScreenCaptureKit system audio (same Screen & System Audio Recording permission
+  as the picture), DexCast's own sounds excluded. Uncompressed PCM16 ≈ 1.5 Mb/s; Wi-Fi/UDP only.
+- **Extend (experimental)** — `dexcast-tablet-host --extend` (Mode: Extend in the app) creates a
+  2960×1848 HiDPI virtual display with the private CGVirtualDisplay API and streams it as screen 0, so
+  the tablet becomes a second Mac display. Private API: it can break with a macOS update; if the classes
+  are missing the host logs an error and mirrors instead. Arrange it in System Settings → Displays.
+- Video is still not encrypted (excluded on purpose for v4).

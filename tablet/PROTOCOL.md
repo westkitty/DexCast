@@ -1,4 +1,4 @@
-# DexCast tablet-mirror protocol v1.2
+# DexCast tablet-mirror protocol v1.3
 
 **Protocol version: 1.2 (2026-12-02). 1.2 adds a long-lived device token so Tablet → Mac can reconnect with one button after a single pairing. 1.1 added the reverse direction and input messages. The video packet layout is unchanged, so the packet `version` byte stays `1`; older peers ignore new fields and message types. Any change to the packet layout must bump the `version` byte.**
 
@@ -111,3 +111,50 @@ does not count as a failed code attempt.
 The Mac remembers the tablet's last IPv4 address and Bonjour name (`_dexshare._tcp`) next to
 the token and falls back to the IP if the name does not resolve. v1.1 peers ignore the new
 fields and can still pair with a code.
+
+## 1.3: DexCast v4 extras
+
+`hello.proto` is 3. New optional hello fields: `audio` (bool, "send me your audio"), `quality`
+(`sharp` | `balanced` | `fast`), `features` (string list). `welcome.features` lists what the sender
+supports: `audio clipboard files quality rotation keys2 livedrag stats`. Old peers ignore unknown keys;
+the Mac host accepts proto 1–3.
+
+| type | fields | direction | meaning |
+|---|---|---|---|
+| `quality` | `preset` | viewer → sender | Sharper/Balanced/Faster. Tablet sender rebuilds its encoder (scale 1.0/1.0/0.67, 30/16/8 Mb/s HEVC); Mac host only changes bitrate (40/20/10 Mb/s). |
+| `stats` | `fps`, `latencyMs`?, `lossPct` | viewer → sender | once a second; drives the status light on both sides |
+| `size` | `width`, `height` | sender → viewer | encoder size changed (rotation or quality); a keyframe with new parameter sets follows |
+| `clipboard` | `text` (≤ 16 000 chars) | both | plain-text clipboard |
+| `audio` | `on` | viewer → sender | start/stop audio |
+| `file-begin` | `id`, `name`, `size`, `sha256` | both | start a file (≤ 2 GB). `id` is `[A-Za-z0-9-]{1,64}`, `name` is sanitized to a bare file name |
+| `file-chunk` | `id`, `offset`, `data` (base64, 32 KiB) | both | strictly in order |
+| `file-end` | `id` | both | receiver checks size + SHA-256, then answers |
+| `file-result` | `id`, `ok`, `reason`? | both | outcome |
+
+Keys added to `key`: `delete tab left right up down lineStart lineEnd shiftLeft shiftRight selectAll copy cut paste notifications quickSettings lock screenshot`.
+
+### Audio datagrams
+
+Audio shares the UDP video socket. A datagram starting with `0x44 0x41` ("DA") is audio, never video
+(the video header starts with its own magic). 20-byte big-endian header:
+
+| off | size | field |
+|---|---|---|
+| 0 | 2 | magic `0x4441` |
+| 2 | 1 | version (1) |
+| 3 | 1 | format (1 = PCM16 little-endian interleaved) |
+| 4 | 1 | channels |
+| 5 | 1 | reserved |
+| 6 | 2 | sample rate (48000) |
+| 8 | 4 | sequence |
+| 12 | 8 | capture time, µs, sender clock |
+
+Payload: 5 ms of audio (960 bytes stereo). Receivers drop old/duplicate sequence numbers, keep a ~40 ms
+cushion and shed audio when more than 120 ms is queued. Audio is not sent on the USB/TCP path.
+
+### Live drag
+
+Pointer `down`/`move`/`up` are unchanged on the wire. The tablet turns them into chained accessibility
+strokes (`StrokeDescription.continueStroke`, `willContinue = true`), one ~16 ms segment in flight at a
+time; moves that arrive meanwhile merge into the next segment. If Android cancels a chain the drag is
+replayed on release as in 1.1.

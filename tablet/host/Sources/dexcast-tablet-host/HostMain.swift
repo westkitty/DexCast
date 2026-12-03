@@ -18,6 +18,10 @@ struct HostOptions {
     var warmStandby = true
     var advertise = true
     var listDisplays = false
+    /// v4: send Mac audio to tablets that ask for it (hello.audio).
+    var audio = true
+    /// v4: "Extend" — add a virtual display sized for the tablet and show that instead of mirroring.
+    var extend = false
 
     static let usage = """
     dexcast-tablet-host — low-latency mirror of this Mac's displays to the DexCast Tablet app.
@@ -34,6 +38,8 @@ struct HostOptions {
       --no-warm              only run the encoder for the screen being shown (saves power, slower switch)
       --no-bonjour           don't advertise on the LAN with mDNS/Bonjour
       --list-displays        print the displays and exit
+      --no-audio             never send Mac audio to the tablet
+      --extend               make the tablet a second display (virtual display, experimental) instead of a mirror
     Status lines for DexCast are printed to stdout as: DEXSTATUS {json}
     """
 
@@ -65,6 +71,8 @@ struct HostOptions {
             case "--no-warm": o.warmStandby = false
             case "--no-bonjour": o.advertise = false
             case "--list-displays": o.listDisplays = true
+            case "--no-audio": o.audio = false
+            case "--extend": o.extend = true
             case "-h", "--help": print(usage); exit(0)
             default: fail("unknown option \(args[i])\n\n\(usage)")
             }
@@ -134,6 +142,14 @@ enum HostMain {
             _ = CGRequestScreenCaptureAccess()
             Status.emit(["event": "needs-permission", "permission": "screen-recording"])
             fail("Screen Recording permission is missing. Allow it in System Settings > Privacy & Security > Screen & System Audio Recording, then start again.")
+        }
+        if opts.extend {
+            if let id = VirtualTabletDisplay.create() {
+                DisplayCatalog.preferredID = id
+                Status.log("extend mode: virtual display \(id) is shown on the tablet")
+            } else {
+                Status.emit(["event": "error", "message": "Extend isn't available on this macOS (CGVirtualDisplay missing); mirroring instead."])
+            }
         }
         let server = MirrorServer(options: opts)
         do {

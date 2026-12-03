@@ -7,7 +7,9 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.hardware.display.DisplayManager
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.net.nsd.NsdManager
@@ -29,6 +31,9 @@ class ShareService : Service() {
     private var nsd: NsdManager? = null
     private var nsdListener: NsdManager.RegistrationListener? = null
     private val main = Handler(Looper.getMainLooper())
+    private var audio: AudioCapture? = null
+    private var displayListener: DisplayManager.DisplayListener? = null
+    private val worker = java.util.concurrent.Executors.newSingleThreadExecutor()
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -72,7 +77,9 @@ class ShareService : Service() {
         val enc = ScreenEncoder(bounds.width(), bounds.height(), resources.displayMetrics.densityDpi) { d, k, ps, cap, encUs ->
             srv.sendFrame(d, k, ps, cap, encUs)
         }
+        enc.reconfigure(bounds.width(), bounds.height(), savedPreset(this))   // no display yet: just records the preset
         enc.prepare()
+        val incoming = DownloadsIncoming(this)
         srv = ShareServer(gate, object : ShareServer.Listener {
             override fun onInput(e: InputEvent) { InputService.instance?.handle(e) }
             override fun onKeyframeRequested() { enc.requestKeyframe() }
@@ -92,20 +99,84 @@ class ShareService : Service() {
                 paired = false
                 status = "This Mac was forgotten. Pair again with the code."
             }
+            // ---- v4 (protocol 1.3)
+            override fun onQuality(p: QualityPreset) {
+                getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString("quality", p.wire).apply()
+                worker.execute { rebuild(enc, srv, enc.screenSizeNow(), p) }
+            }
+            override fun onClipboard(text: String) {
+                val svc = InputService.instance
+                if (svc != null) svc.setClipboard(text) else InputService.pendingPaste = text
+            }
+            override fun onViewerStats(s: Control13.Stats) { viewerStats = StatusLight.summary(s.fps, s.latencyMs, s.lossPct) }
+            override fun onAudioWanted(on: Boolean) { main.post { setAudio(on) } }
+            override fun incomingFiles(): ShareServer.IncomingFiles = incoming
+            override fun onFileReceived(name: String, savedAs: String) { lastFile = "Received $savedAs" }
+            override fun onFileFailed(name: String, reason: String) { lastFile = "Couldn't receive $name: $reason" }
+            override fun onFileSent(name: String, ok: Boolean, reason: String?) {
+                lastFile = if (ok) "Sent to the Mac's Downloads/DexCast" else "The Mac refused the file: ${reason ?: "error"}"
+            }
         }, trust)
+        InputService.onClipboard = { t -> srv.sendControl(Control13.clipboard(t)) }
         srv.codec = enc.codecName; srv.fps = enc.fps
         srv.width = enc.width; srv.height = enc.height
         srv.screenName = Build.MODEL ?: "Galaxy Tab"
         srv.start()
         enc.start(p)
         encoder = enc; server = srv
+        activeServer = srv
         running = true
+        watchRotation(enc, srv)
         status = "Waiting for the Mac"
         detail = "${enc.codecName.uppercase()} ${enc.width}×${enc.height} @ ${enc.fps} fps"
 
         val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
         wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "dexcast-share").apply { acquire() }
         advertise()
+    }
+
+    private fun ScreenEncoder.screenSizeNow(): Pair<Int, Int> {
+        val b = getSystemService(WindowManager::class.java).currentWindowMetrics.bounds
+        return b.width() to b.height()
+    }
+
+    /** Rotation or quality change: new encoder size, tell the viewer, force a keyframe. */
+    private fun rebuild(enc: ScreenEncoder, srv: ShareServer, size: Pair<Int, Int>, p: QualityPreset) {
+        try {
+            enc.reconfigure(size.first, size.second, p)
+            srv.width = enc.width; srv.height = enc.height
+            srv.sendControl(Control13.size(enc.width, enc.height))
+            enc.requestKeyframe()
+            detail = "${enc.codecName.uppercase()} ${enc.width}×${enc.height} @ ${enc.fps} fps · ${p.label}"
+        } catch (e: Exception) { Log.e(TAG, "encoder rebuild failed", e) }
+    }
+
+    private fun watchRotation(enc: ScreenEncoder, srv: ShareServer) {
+        val dm = getSystemService(DisplayManager::class.java) ?: return
+        val l = object : DisplayManager.DisplayListener {
+            override fun onDisplayAdded(id: Int) {}
+            override fun onDisplayRemoved(id: Int) {}
+            override fun onDisplayChanged(id: Int) {
+                if (id != android.view.Display.DEFAULT_DISPLAY) return
+                val size = enc.screenSizeNow()
+                val landscapeNow = size.first >= size.second
+                if (landscapeNow != (enc.width >= enc.height)) worker.execute { rebuild(enc, srv, size, enc.preset) }
+            }
+        }
+        dm.registerDisplayListener(l, main)
+        displayListener = l
+    }
+
+    private fun setAudio(on: Boolean) {
+        if (!on) { audio?.stop(); audio = null; return }
+        if (audio != null) return
+        val p = projection ?: return
+        if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            audioNote = "Audio off: allow DexCast to record audio (it only captures what the tablet plays)"; return
+        }
+        val a = AudioCapture(p) { buf, n, us -> server?.sendAudio(buf, n, AudioCapture.CHANNELS, AudioCapture.RATE, us) }
+        audioNote = if (a.start()) "Sending tablet audio" else "This tablet refused audio capture"
+        audio = a
     }
 
     private fun advertise() {
@@ -134,6 +205,11 @@ class ShareService : Service() {
         viewerName = null
         if (!status.startsWith("Couldn't") && !status.startsWith("No screen")) status = "Stopped"
         try { nsdListener?.let { nsd?.unregisterService(it) } } catch (_: Exception) {}
+        try { displayListener?.let { getSystemService(DisplayManager::class.java)?.unregisterDisplayListener(it) } } catch (_: Exception) {}
+        audio?.stop(); audio = null
+        InputService.onClipboard = null
+        activeServer = null
+        worker.shutdownNow()
         server?.stop(); server = null
         encoder?.stop(); encoder = null
         try { projection?.stop() } catch (_: Exception) {}
@@ -171,6 +247,14 @@ class ShareService : Service() {
         @Volatile var detail = ""
         @Volatile var viewerName: String? = null
         @Volatile var paired = false
+        // v4
+        @Volatile var activeServer: ShareServer? = null
+        @Volatile var viewerStats = ""
+        @Volatile var lastFile = ""
+        @Volatile var audioNote = ""
+        const val PREFS = "dexcast-share"
+        fun savedPreset(c: Context): QualityPreset =
+            QualityPreset.parse(c.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString("quality", null)) ?: QualityPreset.BALANCED
         fun forget(context: android.content.Context) {
             TrustStore().forget(context)
             TrustStore.installed = null

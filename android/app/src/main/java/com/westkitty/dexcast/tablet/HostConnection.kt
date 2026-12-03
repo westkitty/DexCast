@@ -43,6 +43,8 @@ class HostConnection(
     private val threads = ArrayList<Thread>()
     @Volatile var bytesReceived = 0L
 
+    private val audio = AudioPlayer()
+
     fun start() {
         thread("dexcast-control") { runControl() }
     }
@@ -52,6 +54,7 @@ class HostConnection(
         try { control?.close() } catch (_: Exception) {}
         try { udp?.close() } catch (_: Exception) {}
         try { tcpVideo?.close() } catch (_: Exception) {}
+        try { audio.close() } catch (_: Exception) {}
         sender.shutdown()
         listener.onClosed(reason, cause)
     }
@@ -152,6 +155,11 @@ class HostConnection(
         while (!closed) {
             pkt.setLength(buf.size)
             sock.receive(pkt)
+            if (AudioPacket.isAudio(buf, pkt.length)) {
+                // v4: Mac audio rides the same UDP socket as the video.
+                if (Control.macAudio) AudioPacket.decode(buf, pkt.length)?.let { audio.play(it) }
+                continue
+            }
             bytesReceived += pkt.length
             listener.onPacket(buf, pkt.length, nowUs())
         }

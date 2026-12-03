@@ -2,11 +2,15 @@ package com.westkitty.dexcast.tablet
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.graphics.Path
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.util.Log
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
@@ -15,10 +19,17 @@ import android.view.accessibility.AccessibilityNodeInfo
  * Injects the Mac's clicks, drags, scrolls and typing. No root: taps and swipes go through
  * dispatchGesture, text through ACTION_SET_TEXT on the focused field, Back/Home/Recents
  * through global actions. The user turns this on in Settings > Accessibility.
+ *
+ * v4: drags are live (chained strokes with willContinue), more keys and shortcuts, and copy/cut
+ * report the selected text so the Mac clipboard gets it (Android blocks background clipboard reads).
  */
 class InputService : AccessibilityService() {
     private val main = Handler(Looper.getMainLooper())
     private val stroke = StrokeTracker()
+    private val live = LiveStroke()
+    /** Set when a live chain was cancelled by the system; that drag is replayed on release instead. */
+    private var liveBroken = false
+    private var lastLiveDown = 0L
 
     override fun onServiceConnected() { instance = this }
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
@@ -38,34 +49,165 @@ class InputService : AccessibilityService() {
             is InputEvent.Pointer -> {
                 val (px, py) = InputLogic.toPixels(e.x, e.y, w, h)
                 val now = SystemClock.uptimeMillis()
+                // The replay tracker always records, so a broken live chain still lands on release.
                 when (e.action) {
-                    "down" -> stroke.down(px, py, now)
-                    "move" -> stroke.move(px, py)
-                    "up" -> stroke.up(px, py, now)?.let(::dispatch)
-                    else -> stroke.cancel()
+                    "down" -> {
+                        stroke.down(px, py, now)
+                        liveBroken = !liveEnabled
+                        lastLiveDown = now
+                        if (!liveBroken) dispatchLive(live.down(px, py))
+                    }
+                    "move" -> {
+                        stroke.move(px, py)
+                        if (!liveBroken) live.move(px, py)?.let(::dispatchLive)
+                    }
+                    "up" -> {
+                        val replay = stroke.up(px, py, now)
+                        if (liveBroken) { live.reset(); replay?.let(::dispatch) } else live.up(px, py)?.let(::dispatchLive)
+                    }
+                    else -> { stroke.cancel(); live.reset() }
                 }
             }
             is InputEvent.Scroll -> InputLogic.scrollGesture(e.x, e.y, e.dx, e.dy, w, h)?.let(::dispatch)
             is InputEvent.Text -> editFocused { cur, s, en -> TextEdit.insert(cur, s, en, e.text) }
-            is InputEvent.Key -> when (e.key) {
-                "backspace" -> editFocused { cur, s, en -> TextEdit.backspace(cur, s, en) }
-                "enter" -> focused()?.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
-                "back" -> performGlobalAction(GLOBAL_ACTION_BACK)
-                "home" -> performGlobalAction(GLOBAL_ACTION_HOME)
-                "recents" -> performGlobalAction(GLOBAL_ACTION_RECENTS)
+            is InputEvent.Key -> key(e.key)
+        }
+    }
+
+    // ------------------------------------------------------------ live strokes
+
+    private var previous: GestureDescription.StrokeDescription? = null
+
+    private fun pathOf(points: List<Pair<Float, Float>>): Path {
+        val p = Path()
+        val (x0, y0) = points.first()
+        p.moveTo(x0, y0)
+        var lx = x0; var ly = y0
+        for (i in 1 until points.size) {
+            val (x, y) = points[i]
+            if (x != lx || y != ly) { p.lineTo(x, y); lx = x; ly = y }
+        }
+        return p
+    }
+
+    private fun dispatchLive(seg: LiveStroke.Segment) {
+        val path = pathOf(seg.points)
+        val sd = try {
+            if (seg.first || previous == null) GestureDescription.StrokeDescription(path, 0, seg.durationMs, seg.willContinue)
+            else previous!!.continueStroke(path, 0, seg.durationMs, seg.willContinue)
+        } catch (e: Exception) {
+            Log.w(TAG, "live stroke rejected, replaying on release", e)
+            liveBroken = true; live.reset(); previous = null
+            return
+        }
+        previous = if (seg.willContinue) sd else null
+        val ok = dispatchGesture(GestureDescription.Builder().addStroke(sd).build(), object : AccessibilityService.GestureResultCallback() {
+            override fun onCompleted(g: GestureDescription?) { main.post { live.completed()?.let(::dispatchLive) } }
+            override fun onCancelled(g: GestureDescription?) {
+                main.post {
+                    // Another gesture or a window change broke the chain: replay this drag when the mouse is released.
+                    liveBroken = true; live.cancelled(); previous = null
+                }
+            }
+        }, main)
+        if (!ok) { liveBroken = true; live.reset(); previous = null }
+    }
+
+    private fun dispatch(g: GestureSpec) {
+        val gesture = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(pathOf(g.points), 0, g.durationMs))
+            .build()
+        dispatchGesture(gesture, null, null)
+    }
+
+    // ------------------------------------------------------------ keys
+
+    private fun key(k: String) {
+        when (k) {
+            "backspace" -> editFocused { cur, s, en -> TextEdit.backspace(cur, s, en) }
+            "delete" -> editFocused { cur, s, en -> TextEdit.forwardDelete(cur, s, en) }
+            "enter" -> focused()?.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+            "tab" -> focused()?.let { moveFocus(it) } ?: Unit
+            "back" -> performGlobalAction(GLOBAL_ACTION_BACK)
+            "home" -> performGlobalAction(GLOBAL_ACTION_HOME)
+            "recents" -> performGlobalAction(GLOBAL_ACTION_RECENTS)
+            "notifications" -> performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS)
+            "quickSettings" -> performGlobalAction(GLOBAL_ACTION_QUICK_SETTINGS)
+            "lock" -> performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN)
+            "screenshot" -> performGlobalAction(GLOBAL_ACTION_TAKE_SCREENSHOT)
+            "left", "right", "shiftLeft", "shiftRight", "lineStart", "lineEnd" -> cursor(k)
+            "up", "down" -> {
+                val node = focused()
+                if (node != null && node.isEditable) {
+                    val action = if (k == "up") AccessibilityNodeInfo.ACTION_PREVIOUS_AT_MOVEMENT_GRANULARITY
+                                 else AccessibilityNodeInfo.ACTION_NEXT_AT_MOVEMENT_GRANULARITY
+                    node.performAction(action, Bundle().apply {
+                        putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_MOVEMENT_GRANULARITY_INT, AccessibilityNodeInfo.MOVEMENT_GRANULARITY_LINE)
+                        putBoolean(AccessibilityNodeInfo.ACTION_ARGUMENT_EXTEND_SELECTION_BOOLEAN, false)
+                    })
+                } else if (Build.VERSION.SDK_INT >= 33) {
+                    performGlobalAction(if (k == "up") GLOBAL_ACTION_DPAD_UP else GLOBAL_ACTION_DPAD_DOWN)
+                }
+            }
+            "selectAll" -> focused()?.takeIf { it.isEditable }?.let { n ->
+                val len = currentText(n).length
+                setSelection(n, 0, len)
+            }
+            "copy", "cut" -> focused()?.let { n ->
+                selectedText(n)?.let { reportClipboard(it) }
+                n.performAction(if (k == "copy") AccessibilityNodeInfo.ACTION_COPY else AccessibilityNodeInfo.ACTION_CUT)
+            }
+            "paste" -> focused()?.let { n ->
+                if (!n.performAction(AccessibilityNodeInfo.ACTION_PASTE)) {
+                    // Some fields don't implement paste: insert the clipboard text directly.
+                    pendingPaste?.let { t -> editFocused { cur, s, en -> TextEdit.insert(cur, s, en, t) } }
+                }
             }
         }
     }
 
-    private fun dispatch(g: GestureSpec) {
-        val path = Path()
-        val (x0, y0) = g.points.first()
-        path.moveTo(x0, y0)
-        for (i in 1 until g.points.size) path.lineTo(g.points[i].first, g.points[i].second)
-        val gesture = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(path, 0, g.durationMs))
-            .build()
-        dispatchGesture(gesture, null, null)
+    private fun moveFocus(n: AccessibilityNodeInfo) {
+        val next = n.focusSearch(android.view.View.FOCUS_FORWARD)
+        if (next != null) next.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+        else if (Build.VERSION.SDK_INT >= 33) performGlobalAction(GLOBAL_ACTION_DPAD_RIGHT)
+    }
+
+    private fun cursor(k: String) {
+        val n = focused() ?: run {
+            if (Build.VERSION.SDK_INT >= 33 && (k == "left" || k == "right"))
+                performGlobalAction(if (k == "left") GLOBAL_ACTION_DPAD_LEFT else GLOBAL_ACTION_DPAD_RIGHT)
+            return
+        }
+        if (!n.isEditable) return
+        val len = currentText(n).length
+        val r = TextEdit.moveCursor(len, n.textSelectionStart, n.textSelectionEnd, k)
+        setSelection(n, r.first, r.second)
+    }
+
+    private fun setSelection(n: AccessibilityNodeInfo, a: Int, b: Int) {
+        n.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, Bundle().apply {
+            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, a)
+            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, b)
+        })
+    }
+
+    private fun currentText(n: AccessibilityNodeInfo) = if (n.isShowingHintText) "" else n.text?.toString() ?: ""
+
+    private fun selectedText(n: AccessibilityNodeInfo): String? {
+        val t = currentText(n)
+        val a = minOf(n.textSelectionStart, n.textSelectionEnd).coerceIn(0, t.length)
+        val b = maxOf(n.textSelectionStart, n.textSelectionEnd).coerceIn(0, t.length)
+        return if (n.textSelectionStart >= 0 && b > a) t.substring(a, b) else null
+    }
+
+    private fun reportClipboard(text: String) { onClipboard?.invoke(text.take(Control13.MAX_CLIPBOARD)) }
+
+    /** Mac clipboard arrived: put it on the tablet clipboard (writing is allowed from the background). */
+    fun setClipboard(text: String) = main.post {
+        pendingPaste = text
+        try {
+            getSystemService(ClipboardManager::class.java)?.setPrimaryClip(ClipData.newPlainText("From Mac", text))
+        } catch (e: Exception) { Log.w(TAG, "clipboard write failed", e) }
     }
 
     private fun focused(): AccessibilityNodeInfo? =
@@ -74,19 +216,22 @@ class InputService : AccessibilityService() {
     private fun editFocused(edit: (String, Int, Int) -> TextEdit.Result) {
         val node = focused() ?: return
         if (!node.isEditable) return
-        val current = if (node.isShowingHintText) "" else node.text?.toString() ?: ""
+        val current = currentText(node)
         val r = edit(current, node.textSelectionStart, node.textSelectionEnd)
         node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, r.text)
         })
-        node.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, Bundle().apply {
-            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, r.cursor)
-            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, r.cursor)
-        })
+        setSelection(node, r.cursor, r.cursor)
     }
 
     companion object {
+        private const val TAG = "DexInput"
         @Volatile var instance: InputService? = null
         val enabled get() = instance != null
+        /** Live drag can be switched off from the share screen if an app misbehaves with chained strokes. */
+        @Volatile var liveEnabled = true
+        /** Called with text the user copied/cut on the tablet via the Mac (⌘C / ⌘X). */
+        @Volatile var onClipboard: ((String) -> Unit)? = null
+        @Volatile var pendingPaste: String? = null
     }
 }

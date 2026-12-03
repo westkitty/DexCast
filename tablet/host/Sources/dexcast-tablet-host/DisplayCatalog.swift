@@ -19,6 +19,9 @@ struct DisplayInfo {
 }
 
 enum DisplayCatalog {
+    /// v4 Extend: this display (the virtual tablet display) becomes stream 0.
+    static var preferredID: CGDirectDisplayID?
+
     /// Stream 0 is the built-in screen and stream 1 the first external screen.
     /// With the lid closed (no built-in screen), the first display becomes stream 0.
     static func load() async throws -> [DisplayInfo] {
@@ -32,7 +35,9 @@ enum DisplayCatalog {
             }
             return m
         }
+        let preferred = preferredID
         let sorted = content.displays.sorted { a, b in
+            if let p = preferred, a.displayID == p || b.displayID == p { return a.displayID == p }
             let ab = CGDisplayIsBuiltin(a.displayID) != 0, bb = CGDisplayIsBuiltin(b.displayID) != 0
             if ab != bb { return ab }
             return a.displayID < b.displayID

@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import Network
 
 /// Runs the low-latency tablet mirror host (dexcast-tablet-host) as a child process
 /// and shows its status. Separate from the Fire Stick / Sunshine path, which is unchanged.
@@ -14,6 +15,13 @@ final class TabletMirrorController: ObservableObject {
     @Published var streamLines: [String] = []
     @Published var lastError = ""
     @Published var codec = "hevc"
+    /// v4: "Extend" makes the tablet a second Mac display (virtual display; experimental). Off = mirror.
+    @Published var extend = UserDefaults.standard.bool(forKey: "tabletExtend") {
+        didSet { UserDefaults.standard.set(extend, forKey: "tabletExtend") }
+    }
+    @Published var sendAudio = UserDefaults.standard.object(forKey: "tabletSendAudio") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(sendAudio, forKey: "tabletSendAudio") }
+    }
 
     private var process: Process?
     private var buffer = Data()
@@ -68,7 +76,10 @@ final class TabletMirrorController: ObservableObject {
         }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: path)
-        p.arguments = ["--codec", codec]
+        var args = ["--codec", codec]
+        if extend { args.append("--extend") }
+        if !sendAudio { args.append("--no-audio") }
+        p.arguments = args
         let out = Pipe()
         p.standardOutput = out
         p.standardError = FileHandle.nullDevice
@@ -237,6 +248,16 @@ struct TabletView: View {
                     Text("H.264").tag("h264")
                 }
                 .frame(width: 160)
+                Picker("Mode", selection: $tablet.extend) {
+                    Text("Mirror").tag(false)
+                    Text("Extend").tag(true)
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 170)
+                .disabled(tablet.running)
+                .help("Extend makes the tablet a second display for this Mac (experimental). Restart the mirror to switch.")
+                Toggle("Mac audio", isOn: $tablet.sendAudio)
+                    .disabled(tablet.running)
                 .disabled(tablet.running)
             }
 
@@ -310,7 +331,54 @@ final class TabletViewerController: ObservableObject {
     private var generation = 0
     private var stopping = false
 
-    init() { refreshPairing() }
+    // v4 auto-connect: when the trusted tablet starts sharing (its Bonjour name appears), open the
+    // viewer by itself. Stopping the viewer by hand suppresses it until the tablet stops sharing.
+    @Published var autoConnect = UserDefaults.standard.object(forKey: "tabletAutoConnect") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(autoConnect, forKey: "tabletAutoConnect"); evaluateAutoConnect() }
+    }
+    @Published var tabletVisible = false
+    private var browser: NWBrowser?
+    private var visibleNames: [String] = []
+    private var suppressedUntilGone = false
+
+    init() {
+        refreshPairing()
+        DispatchQueue.main.async { self.startBrowsing() }
+    }
+
+    private func startBrowsing() {
+        guard browser == nil else { return }
+        let b = NWBrowser(for: .bonjour(type: "_dexshare._tcp", domain: nil), using: .tcp)
+        b.browseResultsChangedHandler = { [weak self] results, _ in
+            let names = results.compactMap { r -> String? in
+                if case .service(let name, _, _, _) = r.endpoint { return name }
+                return nil
+            }
+            DispatchQueue.main.async { self?.visibleNames = names; self?.evaluateAutoConnect() }
+        }
+        b.stateUpdateHandler = { [weak self] st in
+            if case .failed = st { DispatchQueue.main.async { self?.browser = nil
+                DispatchQueue.main.asyncAfter(deadline: .now() + 5) { self?.startBrowsing() } } }
+        }
+        b.start(queue: .main)
+        browser = b
+    }
+
+    /// Mirrors AutoConnectPolicy in DexMirrorProtocol (the app target doesn't link that package).
+    private func evaluateAutoConnect() {
+        let trusted = TrustedTabletRecord.load()
+        let want = trusted?.bonjour ?? trusted?.name
+        let present: Bool = {
+            guard let t = want, !t.isEmpty else { return visibleNames.count == 1 }
+            return visibleNames.contains { $0 == t || $0.contains(t) || t.contains($0) }
+        }()
+        tabletVisible = present
+        if !present { suppressedUntilGone = false; return }
+        if autoConnect, trusted != nil, process == nil, !suppressedUntilGone {
+            appendLog("auto-connect: \(want ?? "tablet") is sharing")
+            start()
+        }
+    }
 
     func refreshPairing() {
         if let t = TrustedTabletRecord.load() {
@@ -413,6 +481,8 @@ final class TabletViewerController: ObservableObject {
                 self.errPipe = nil
                 self.running = false
                 self.stats = ""
+                // Closing the viewer window counts as "stop": don't auto-reopen until the tablet stops sharing.
+                if self.tabletVisible { self.suppressedUntilGone = true }
                 if !self.stopping && self.lastError.isEmpty && proc.terminationStatus != 0 {
                     self.lastError = "Viewer exited (code \(proc.terminationStatus))."
                 }
@@ -441,6 +511,7 @@ final class TabletViewerController: ObservableObject {
 
     func stop() {
         stopping = true
+        if tabletVisible { suppressedUntilGone = true }
         process?.terminate()
     }
 
@@ -545,6 +616,10 @@ struct TabletViewerPanel: View {
                            status: viewer.running ? (viewer.statusLine.hasPrefix("Viewing") ? "ok" : "warn") : "idle")
                 StatusCard(title: "Stream", value: viewer.stats.isEmpty ? "—" : viewer.stats, icon: "speedometer",
                            status: viewer.stats.isEmpty ? "idle" : "ok")
+            }
+            if viewer.paired {
+                Toggle("Open automatically when the tablet starts sharing", isOn: $viewer.autoConnect)
+                    .font(.system(size: 12))
             }
             if viewer.showSetupFields || !viewer.paired {
                 HStack(spacing: 10) {
