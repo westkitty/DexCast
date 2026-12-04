@@ -62,10 +62,16 @@ final class MirrorServer {
     private var session: ClientSession?
     private var statsTimer: DispatchSourceTimer?
     private var activity: NSObjectProtocol?
+    /// v5: the tablet's long-lived token (protocol 1.2 rules, now for Mac -> tablet too), saved in
+    /// ~/Library/Application Support/DexCast/host-trust.json so the tablet reconnects with no code.
+    private let trust: DeviceTrust
+    /// v5: keep recording across tablet reconnects until the user stops it.
+    private var recordWanted = false
 
     init(options: HostOptions) {
         self.options = options
         self.gate = PairingGate(code: options.pairCode)
+        self.trust = DeviceTrust(token: HostTrustFile.load()?.token)
     }
 
     private func tcpParameters() -> NWParameters {
@@ -176,6 +182,7 @@ final class MirrorServer {
     private func controlClosed(_ c: NWConnection) {
         if let s = session, s.control === c {
             Status.emit(["event": "client-disconnected", "name": s.clientName])
+            s.finishRecording()
             s.stop()
             session = nil
             endActivity()
@@ -186,17 +193,26 @@ final class MirrorServer {
     private func handle(_ m: ControlMessage, on c: NWConnection) {
         switch m {
         case .hello(let h):
-            switch gate.check(h.pairCode ?? "", now: ProcessInfo.processInfo.systemUptime) {
-            case .accepted: break
+            guard (1...Proto14.helloProto).contains(h.proto) else { send(.reject(reason: "Unsupported protocol \(h.proto)"), on: c, thenClose: true); return }
+            let issued: String
+            switch trust.accept(deviceToken: h.deviceToken, pairCode: h.pairCode, gate: gate, now: ProcessInfo.processInfo.systemUptime) {
+            case .accepted(let token, let isNew):
+                issued = token
+                if isNew { HostTrustFile.save(.init(token: token, name: h.name)); Status.emit(["event": "tablet-trusted", "name": h.name]) }
             case .rejected:
                 Status.emit(["event": "pairing-rejected", "name": h.name])
                 send(.reject(reason: "Wrong pairing code"), on: c, thenClose: true); return
             case .lockedOut:
                 send(.reject(reason: "Too many wrong codes, wait 30 seconds"), on: c, thenClose: true); return
+            case .unknownDevice:
+                Status.emit(["event": "pairing-rejected", "name": h.name, "reason": "unknown device"])
+                send(.reject(reason: "unknown device"), on: c, thenClose: true); return
             }
-            guard (1...Proto13.helloProto).contains(h.proto) else { send(.reject(reason: "Unsupported protocol \(h.proto)"), on: c, thenClose: true); return }
+            // v5 wake-and-connect: a trusted tablet opening its app turns the Mac display on.
+            if h.wake == true { PowerControl.wakeDisplay() }
+            session?.finishRecording()
             session?.stop()
-            let s = ClientSession(control: c, hello: h, options: options)
+            let s = ClientSession(control: c, hello: h, options: options, trustToken: issued)
             session = s
             beginActivity()
             Task {
@@ -206,6 +222,7 @@ final class MirrorServer {
                         guard self.session === s else { return }
                         self.send(.welcome(welcome), on: c)
                         self.send(.state(mode: s.mode, stream: s.primaryStream), on: c)
+                        if self.recordWanted { s.startRecording() }
                         Status.emit(["event": "client-connected", "name": h.name, "transport": h.transport.rawValue,
                                      "displays": welcome.displays.count])
                     }
@@ -227,13 +244,86 @@ final class MirrorServer {
             send(.pong(clientUs: t, hostUs: HostClock.nowUs()), on: c)
         case .quality(let p):
             guard let s = session, s.control === c else { return }
+            s.setAuto(false)
             s.setQuality(p)
             Status.emit(["event": "quality", "preset": p.rawValue])
+        case .autoQuality:
+            guard let s = session, s.control === c else { return }
+            s.setAuto(true)
+            Status.emit(["event": "quality", "preset": "auto"])
+        case .stats(let fps, let lat, let loss):
+            guard let s = session, s.control === c else { return }
+            s.viewerStats(fps: fps, latencyMs: lat, lossPct: loss)
         case .audio(let on):
             guard let s = session, s.control === c else { return }
             s.setAudio(on)
+        // v5 (protocol 1.4): the tablet controls the Mac.
+        case .mouse(let phase, let x, let y, let stream, let button):
+            guard let s = session, s.control === c, let b = s.inputBounds(stream) else { return }
+            let p = InputMath.globalPoint(x: x, y: y, in: b)
+            MacInput.shared.mouse(phase: phase, at: CGPoint(x: p.x, y: p.y), button: button)
+        case .pen(let sample):
+            guard let s = session, s.control === c, let b = s.inputBounds(sample.stream) else { return }
+            let p = InputMath.globalPoint(x: sample.x, y: sample.y, in: b)
+            MacInput.shared.pen(sample, at: CGPoint(x: p.x, y: p.y))
+        case .wheel(let x, let y, let stream, let dx, let dy):
+            guard let s = session, s.control === c, let b = s.inputBounds(stream) else { return }
+            let p = InputMath.globalPoint(x: x, y: y, in: b)
+            let px = InputMath.wheelPixels(dx: dx, dy: dy, bounds: b)
+            MacInput.shared.wheel(dx: px.dx, dy: px.dy, at: CGPoint(x: p.x, y: p.y))
+        case .gesture(let kind, let phase, let scale, let dir):
+            guard let s = session, s.control === c else { return }
+            if kind == "zoom", let sc = scale { MacInput.shared.zoom(scale: sc, phase: phase) }
+            if kind == "swipe", let d = dir { MacInput.shared.swipe(d) }
+        case .wake:
+            guard let s = session, s.control === c else { return }
+            PowerControl.wakeDisplay()
+        case .displayMode(let extend):
+            guard let s = session, s.control === c else { return }
+            DispatchQueue.main.async {
+                HostCommands.setExtend(extend)
+                self.restartSession(reason: extend ? "extend" : "mirror")
+            }
         default:
             break
+        }
+    }
+
+    // MARK: v5 live changes
+
+    /// Displays changed (Extend toggled, window cast started/stopped): tell the tablet to reconnect,
+    /// which gives it a fresh welcome with the new screen list. A v4 tablet just sees a drop and reconnects.
+    func restartSession(reason: String) {
+        q.async {
+            guard let s = self.session else { return }
+            let c = s.control
+            self.send(.restart(reason: reason), on: c)
+            s.finishRecording()
+            s.stop()
+            self.session = nil
+            self.endActivity()
+            Status.emit(["event": "client-disconnected", "name": s.clientName, "reason": reason])
+            self.q.asyncAfter(deadline: .now() + 0.3) { c.cancel() }
+        }
+    }
+
+    func setRecording(_ on: Bool) {
+        q.async {
+            self.recordWanted = on
+            guard let s = self.session else {
+                if on { Status.emit(["event": "recording", "on": false, "message": "Recording starts when the tablet is watching."]) }
+                Status.emit(["event": "record-armed", "on": on])
+                return
+            }
+            if on { s.startRecording() } else { s.finishRecording() }
+        }
+    }
+
+    func forgetTablet() {
+        q.async {
+            self.trust.forget()
+            HostTrustFile.forget()
+            Status.emit(["event": "tablet-forgotten"])
         }
     }
 
@@ -277,6 +367,7 @@ final class MirrorServer {
     }
 
     private func beginActivity() {
+        PowerControl.keepDisplayAwake(true)
         guard activity == nil else { return }
         activity = ProcessInfo.processInfo.beginActivity(
             options: [.userInitiated, .idleSystemSleepDisabled, .latencyCritical],
@@ -284,6 +375,7 @@ final class MirrorServer {
     }
 
     private func endActivity() {
+        PowerControl.keepDisplayAwake(false)
         if let a = activity { ProcessInfo.processInfo.endActivity(a) }
         activity = nil
     }
@@ -309,10 +401,15 @@ final class ClientSession {
     private var droppedFrames = 0
     private var started = HostClock.nowUs()
 
-    init(control: NWConnection, hello: ControlMessage.Hello, options: HostOptions) {
+    let trustToken: String?
+
+    init(control: NWConnection, hello: ControlMessage.Hello, options: HostOptions, trustToken: String? = nil) {
         self.control = control
         self.hello = hello
         self.options = options
+        self.trustToken = trustToken
+        // v5: "auto" quality from the tablet's hello turns on auto-tune right away.
+        if hello.quality == "auto" { tuner = AutoTuner() }
     }
 
     func start() async throws -> ControlMessage.Welcome {
@@ -331,23 +428,96 @@ final class ClientSession {
             // With --no-warm only the shown screen is captured; others start on demand.
             if options.warmStandby || d.stream == 0 { try await p.start() }
         }
-        if hello.audio == true && options.audio, let d = displays.first { audioDisplay = d.scDisplay; setAudio(true) }
+        audioDisplay = displays.first?.scDisplay
+        if hello.audio == true && options.audio { setAudio(true) }
+        if let t = tuner { apply(t.level) }
+        let mode = displays.first?.scWindow != nil ? "window" : (VirtualTabletDisplay.displayID != nil ? "extend" : "mirror")
+        Status.emit(["event": "mode", "mode": mode])
         return .init(session: String(token), udpPort: Int(options.udpPort), tcpVideoPort: Int(options.tcpVideoPort),
                      codec: options.codec.rawValue, fps: fps, displays: displays.map(\.wire),
-                     features: Proto13.features)
+                     trust: hello.proto >= 4 ? trustToken : nil,
+                     features: Proto14.features, mac: HardwareAddress.primary(), mode: mode)
+    }
+
+    // MARK: v5
+
+    func inputBounds(_ stream: UInt8) -> InputMath.Rect? {
+        lock.lock(); let p = pipelines[stream]; lock.unlock()
+        return p?.display.inputBounds
+    }
+
+    private var tuner: AutoTuner?
+
+    func setAuto(_ on: Bool) {
+        lock.lock()
+        if on { if tuner == nil { tuner = AutoTuner() } } else { tuner = nil }
+        let level = tuner?.level
+        lock.unlock()
+        if let l = level { apply(l) }
+    }
+
+    /// Once a second from a v5 tablet: drives auto-tune and the host status line.
+    func viewerStats(fps: Double, latencyMs: Double?, lossPct: Double) {
+        lock.lock()
+        let changed = tuner?.update(lossPct: lossPct, latencyMs: latencyMs)
+        lock.unlock()
+        Status.emit(["event": "viewer-stats", "fps": fps, "latencyMs": latencyMs ?? -1, "lossPct": lossPct,
+                     "light": StatusLight.grade(fps: fps, latencyMs: latencyMs, lossPct: lossPct).rawValue])
+        if let l = changed {
+            apply(l)
+            Status.emit(["event": "autotune", "mbps": l.bitrate / 1_000_000, "fps": l.fps])
+        }
+    }
+
+    private func apply(_ l: AutoTuner.Level) {
+        lock.lock(); let ps = pipelines; let both = mode == .both; lock.unlock()
+        let fpsCap = min(l.fps, min(options.fps, max(30, hello.maxFps)))
+        for (_, p) in ps { p.setBitrate(both ? l.bitrate / 2 : l.bitrate); p.setFrameRate(fpsCap) }
+    }
+
+    // Recording (Mac screen -> ~/Movies/DexCast), straight from the encoder, plus Mac audio.
+    private var recorder: ClipRecorder?
+    private var recordStream: UInt8 = 0
+    private var audioForRecorder = false
+
+    func startRecording() {
+        lock.lock()
+        guard recorder == nil else { lock.unlock(); return }
+        let r = ClipRecorder(url: ClipRecorder.newURL(source: "Mac"), withAudio: options.audio)
+        recorder = r
+        recordStream = primaryStream
+        let p = pipelines[primaryStream]
+        lock.unlock()
+        if options.audio { audioForRecorder = true; setAudio(true, forRecorder: true) }
+        p?.requestKeyframe()
+        Status.emit(["event": "recording", "on": true, "path": r.url.path])
+    }
+
+    func finishRecording() {
+        lock.lock(); let r = recorder; recorder = nil; lock.unlock()
+        guard let r = r else { return }
+        if audioForRecorder { audioForRecorder = false; if hello.audio != true || !tabletWantsAudio { setAudio(false) } }
+        r.finish { url, err in
+            if let url = url { Status.emit(["event": "recording", "on": false, "path": url.path]) }
+            else { Status.emit(["event": "recording", "on": false, "message": "Recording failed: \(err ?? "unknown")"]) }
+        }
     }
 
     // MARK: v4
 
     private var audioCapture: HostAudioCapture?
     private var audioDisplay: SCDisplay?
+    /// What the tablet asked for (hello.audio / `audio`); recording may run capture without sending.
+    private var tabletWantsAudio = false
 
-    func setAudio(_ on: Bool) {
+    func setAudio(_ on: Bool, forRecorder: Bool = false) {
         lock.lock()
+        if !forRecorder { tabletWantsAudio = on }
+        let keep = on || (recorder != nil && audioForRecorder)
         let existing = audioCapture
-        if !on { audioCapture = nil }
+        if !keep { audioCapture = nil }
         lock.unlock()
-        if !on { existing?.stop(); return }
+        if !keep { existing?.stop(); return }
         guard existing == nil, options.audio, let d = audioDisplay else { return }
         let cap = HostAudioCapture { [weak self] pkt in self?.sendAudio(pkt) }
         lock.lock(); audioCapture = cap; lock.unlock()
@@ -359,8 +529,11 @@ final class ClientSession {
 
     /// Audio rides the UDP video path only (the USB/TCP path stays video-only).
     private func sendAudio(_ pkt: Data) {
-        lock.lock(); let s = sink as? UDPSink; lock.unlock()
-        s?.send([pkt], keyframe: false)
+        lock.lock(); let s = sink as? UDPSink; let r = recorder; let send = tabletWantsAudio; lock.unlock()
+        if send { s?.send([pkt], keyframe: false) }
+        if let r = r, let a = AudioPacket.decode(pkt) {
+            r.appendAudio(pcm16: a.payload, channels: Int(a.channels), rate: Int(a.sampleRate), captureUs: Int64(a.captureUs))
+        }
     }
 
     /// The tablet's Sharper/Faster slider: bitrate only (resolution stays, so no encoder restart).
@@ -436,6 +609,7 @@ final class ClientSession {
     /// tablet isn't showing are discarded here: the encoder stays warm, the network stays quiet.
     private func deliver(_ frame: EncodedFrame) {
         lock.lock()
+        if let r = recorder, frame.stream == recordStream, let sb = frame.sample { r.appendVideo(sb, keyframe: frame.keyframe) }
         guard active.contains(frame.stream), let sink = sink else { lock.unlock(); return }
         let n = (seq[frame.stream] ?? 0) &+ 1
         seq[frame.stream] = n

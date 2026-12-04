@@ -230,13 +230,13 @@ final class ViewerSession {
         lastControlRx = Date()
         let screen = NSScreen.main?.frame.size ?? CGSize(width: 2560, height: 1600)
         let scale = NSScreen.main?.backingScaleFactor ?? 2
-        send(.hello(.init(proto: Proto13.helloProto,
+        send(.hello(.init(proto: Proto14.helloProto,
                           pairCode: opts.pairCode.isEmpty ? nil : opts.pairCode,
                           deviceToken: opts.trust.isEmpty ? nil : opts.trust,
                           name: Host.current().localizedName ?? "Mac",
                           maxWidth: Int(screen.width * scale), maxHeight: Int(screen.height * scale),
                           maxFps: 120, transport: .udp,
-                          audio: audioOn, quality: preset.rawValue, features: Proto13.features)))
+                          audio: audioOn, quality: preset.rawValue, features: Proto14.features)))
         receiveControl(c)
         title("pairing…")
     }
@@ -273,6 +273,9 @@ final class ViewerSession {
                 ViewerTrustFile.remember(token: t, host: lastKnownIP, bonjour: opts.bonjourName.isEmpty ? tabletName : opts.bonjourName, name: tabletName)
                 Status.emit(["event": "viewer-trusted", "name": tabletName, "host": lastKnownIP ?? ""])
             }
+            tabletFeatures = w.features ?? []
+            // v5: auto-tune runs on the tablet (it knows its encoder); old tablets keep the fixed preset.
+            if autoQuality && tabletFeatures.contains("autotune") { send(.autoQuality(fallback: preset)) }
             Status.emit(["event": "viewer-connected", "name": tabletName, "codec": w.codec])
             startVideo(host: host, port: UInt16(w.udpPort))
             startTimers()
@@ -411,6 +414,44 @@ final class ViewerSession {
         queue.async { self.preset = p; self.send(.quality(p)) }
     }
 
+    // MARK: v5
+
+    var autoQuality = UserDefaults.standard.object(forKey: "autoQuality") as? Bool ?? true
+    private(set) var tabletFeatures: [String] = []
+    private var recorder: ClipRecorder?
+    var onRecording: ((Bool, String) -> Void)?
+
+    func setAutoQuality(_ on: Bool) {
+        UserDefaults.standard.set(on, forKey: "autoQuality")
+        queue.async {
+            self.autoQuality = on
+            if on && self.tabletFeatures.contains("autotune") { self.send(.autoQuality(fallback: self.preset)) }
+            else { self.send(.quality(self.preset)) }
+        }
+    }
+
+    /// Records the tablet's picture and sound to ~/Movies/DexCast (no re-encode for the video).
+    func toggleRecording() {
+        queue.async {
+            if let r = self.recorder {
+                self.recorder = nil
+                self.decoder.recordTap = nil
+                r.finish { url, err in
+                    let msg = url.map { "Saved \($0.lastPathComponent) in Movies/DexCast" } ?? "Recording failed: \(err ?? "unknown")"
+                    Status.emit(["event": "recording", "on": false, "path": url?.path ?? "", "message": msg])
+                    DispatchQueue.main.async { self.onRecording?(false, msg) }
+                }
+                return
+            }
+            let r = ClipRecorder(url: ClipRecorder.newURL(source: "Tablet"), withAudio: true)
+            self.recorder = r
+            self.decoder.recordTap = { data, fd, key, pts in r.appendVideo(lengthPrefixed: data, format: fd, keyframe: key, ptsUs: pts) }
+            self.askKeyframe()
+            Status.emit(["event": "recording", "on": true, "path": r.url.path])
+            DispatchQueue.main.async { self.onRecording?(true, "Recording to Movies/DexCast…") }
+        }
+    }
+
     func setAudio(_ on: Bool) {
         UserDefaults.standard.set(on, forKey: "playTabletAudio")
         queue.async { self.audioOn = on; self.send(.audio(on)); if !on { self.audio.stop() } }
@@ -438,7 +479,10 @@ final class ViewerSession {
         v.receiveMessage { [weak self] data, _, _, err in
             guard let self = self, gen == self.generation else { return }
             if let d = data, !d.isEmpty, AudioPacket.isAudio(d) {
-                if self.audioOn, let p = AudioPacket.decode(d) { self.audio.play(p) }
+                if let p = AudioPacket.decode(d) {
+                    if self.audioOn { self.audio.play(p) }
+                    self.recorder?.appendAudio(pcm16: p.payload, channels: Int(p.channels), rate: Int(p.sampleRate), captureUs: Int64(p.captureUs))
+                }
             } else if let d = data, !d.isEmpty {
                 self.bytesThisSecond += d.count
                 for ev in self.reassembler.push(d) {
@@ -446,7 +490,7 @@ final class ViewerSession {
                     case .frame(let f):
                         self.framesThisSecond += 1
                         self.lossMeter.delivered()
-                        self.decoder.decode(f.data)
+                        self.decoder.decode(f.data, ptsUs: Int64(f.captureUs))
                     case .needKeyframe:
                         self.askKeyframe()
                     }
@@ -504,6 +548,8 @@ final class ViewerSession {
     func sendInput(_ m: ControlMessage) { queue.async { self.send(m) } }
 
     private func teardown() {
+        if let r = recorder { recorder = nil; decoder.recordTap = nil; r.finish { url, _ in
+            if let url = url { Status.emit(["event": "recording", "on": false, "path": url.path]) } } }
         generation += 1
         timers.forEach { $0.cancel() }; timers = []
         browser?.cancel(); browser = nil
@@ -646,7 +692,10 @@ final class ViewerDecoder {
         layer.flush()
     }
 
-    func decode(_ annexB: Data) {
+    /// v5 recording: gets each frame (length-prefixed NAL units) with its format and sender timestamp.
+    var recordTap: ((Data, CMVideoFormatDescription, Bool, Int64) -> Void)?
+
+    func decode(_ annexB: Data, ptsUs: Int64 = 0) {
         let nals = AnnexB.splitNALs(annexB)
         let params = nals.filter { AnnexB.isParameterSet($0, codec: codec) }
         if !params.isEmpty, let fd = makeFormat(params) {
@@ -661,7 +710,9 @@ final class ViewerDecoder {
         let vcl = nals.filter { !AnnexB.isParameterSet($0, codec: codec) }
         guard let fd = format, !vcl.isEmpty else { onNeedKeyframe?(); return }
         let keyframe = !params.isEmpty
-        guard let sb = makeSample(AnnexB.lengthPrefixed(vcl), format: fd, keyframe: keyframe) else { return }
+        let payload = AnnexB.lengthPrefixed(vcl)
+        recordTap?(payload, fd, keyframe, ptsUs)
+        guard let sb = makeSample(payload, format: fd, keyframe: keyframe) else { return }
         if layer.status == .failed {
             layer.flush()
             onNeedKeyframe?()
@@ -874,6 +925,27 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     private var audioItem: NSMenuItem?
     private var clipItem: NSMenuItem?
     private var qualityItems: [NSMenuItem] = []
+    // v5
+    private let autoBox = NSButton(checkboxWithTitle: "Auto", target: nil, action: nil)
+    private let recButton = NSButton(title: "● Rec", target: nil, action: nil)
+    private var autoItem: NSMenuItem?
+    private var recItem: NSMenuItem?
+
+    @objc private func autoToggled(_ b: NSButton) { setAuto(b.state == .on) }
+    @objc private func toggleAutoMenu() { setAuto(!session.autoQuality) }
+    private func setAuto(_ on: Bool) {
+        session.setAutoQuality(on)
+        autoBox.state = on ? .on : .off
+        slider.isEnabled = !on
+        syncMenuState()
+    }
+    @objc private func toggleRecording() { session.toggleRecording() }
+    private func showRecording(_ on: Bool, _ msg: String) {
+        recButton.title = on ? "■ Stop" : "● Rec"
+        recButton.contentTintColor = on ? .systemRed : nil
+        recItem?.title = on ? "Stop Recording" : "Start Recording"
+        statsLabel.stringValue = msg
+    }
 
     init(opts: ViewerOptions) { self.opts = opts }
 
@@ -911,6 +983,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         session.onStats = { [weak self] l, text in self?.showStats(l, text) }
         session.onNotice = { [weak self] text in self?.statsLabel.stringValue = text }
         session.onClipboard = { [weak self] text in self?.receiveClipboard(text) }
+        session.onRecording = { [weak self] on, msg in self?.showRecording(on, msg) }
         buildAccessory()
         syncMenuState()
         clipboardTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.pollClipboard() }
@@ -958,11 +1031,22 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         func small(_ t: String) -> NSTextField {
             let f = NSTextField(labelWithString: t); f.font = .systemFont(ofSize: 10); f.textColor = .secondaryLabelColor; return f
         }
-        let stack = NSStackView(views: [light, statsLabel, small("Sharper"), slider, small("Faster")])
+        autoBox.target = self
+        autoBox.action = #selector(autoToggled(_:))
+        autoBox.controlSize = .small
+        autoBox.state = session.autoQuality ? .on : .off
+        autoBox.toolTip = "Auto: the tablet adjusts sharpness to your Wi-Fi (needs DexCast Tablet v5)."
+        slider.isEnabled = !session.autoQuality
+        recButton.bezelStyle = .rounded
+        recButton.controlSize = .small
+        recButton.target = self
+        recButton.action = #selector(toggleRecording)
+        recButton.toolTip = "Record the tablet's screen and sound to Movies/DexCast"
+        let stack = NSStackView(views: [light, statsLabel, autoBox, small("Sharper"), slider, small("Faster"), recButton])
         stack.orientation = .horizontal
         stack.spacing = 6
         stack.edgeInsets = NSEdgeInsets(top: 0, left: 8, bottom: 0, right: 10)
-        stack.frame = NSRect(x: 0, y: 0, width: 470, height: 28)
+        stack.frame = NSRect(x: 0, y: 0, width: 620, height: 28)
         let acc = NSTitlebarAccessoryViewController()
         acc.view = stack
         acc.layoutAttribute = .trailing
@@ -989,6 +1073,8 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
 
     private func applyQuality(_ p: QualityPreset) {
+        if session.autoQuality { session.autoQuality = false; UserDefaults.standard.set(false, forKey: "autoQuality")
+            autoBox.state = .off; slider.isEnabled = true }
         session.setQuality(p)
         slider.doubleValue = p.sliderValue
         syncMenuState()
@@ -1017,6 +1103,11 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         }
     }
 
+    @objc private func revealMovies() {
+        try? FileManager.default.createDirectory(at: ClipRecorder.folder, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(ClipRecorder.folder)
+    }
+
     @objc private func revealDownloads() {
         let dir = ViewerSession.downloadsFolder
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -1026,7 +1117,8 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     private func syncMenuState() {
         audioItem?.state = session.audioOn ? .on : .off
         clipItem?.state = syncClipboard ? .on : .off
-        for i in qualityItems { i.state = (i.representedObject as? String) == session.preset.rawValue ? .on : .off }
+        for i in qualityItems { i.state = !session.autoQuality && (i.representedObject as? String) == session.preset.rawValue ? .on : .off }
+        autoItem?.state = session.autoQuality ? .on : .off
     }
 
     /// ⌘V: send the Mac clipboard first so the tablet pastes what you expect.
@@ -1086,6 +1178,14 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             i.target = self; i.representedObject = p.rawValue
             qualityItems.append(i); t.addItem(i)
         }
+        let au = NSMenuItem(title: "Quality: Auto", action: #selector(toggleAutoMenu), keyEquivalent: "")
+        au.target = self; autoItem = au; t.addItem(au)
+        t.addItem(.separator())
+        let rec = NSMenuItem(title: "Start Recording", action: #selector(toggleRecording), keyEquivalent: "r")
+        rec.keyEquivalentModifierMask = [.command, .option]
+        rec.target = self; recItem = rec; t.addItem(rec)
+        let movies = NSMenuItem(title: "Show Recordings", action: #selector(revealMovies), keyEquivalent: "")
+        movies.target = self; t.addItem(movies)
         t.addItem(.separator())
         let a = NSMenuItem(title: "Play Tablet Audio", action: #selector(toggleAudio), keyEquivalent: "")
         a.target = self; audioItem = a; t.addItem(a)
