@@ -1,4 +1,4 @@
-# DexCast tablet-mirror protocol v1.3
+# DexCast tablet-mirror protocol v1.4
 
 **Protocol version: 1.2 (2026-12-02). 1.2 adds a long-lived device token so Tablet → Mac can reconnect with one button after a single pairing. 1.1 added the reverse direction and input messages. The video packet layout is unchanged, so the packet `version` byte stays `1`; older peers ignore new fields and message types. Any change to the packet layout must bump the `version` byte.**
 
@@ -158,3 +158,64 @@ Pointer `down`/`move`/`up` are unchanged on the wire. The tablet turns them into
 strokes (`StrokeDescription.continueStroke`, `willContinue = true`), one ~16 ms segment in flight at a
 time; moves that arrive meanwhile merge into the next segment. If Android cancels a chain the drag is
 replayed on release as in 1.1.
+
+## 1.4: DexCast v5 extras
+
+Hello `proto` is 4. A v5 tablet that gets `reject` "Unsupported protocol 4" from a v4 Mac reconnects with
+proto 3 and uses none of the messages below. **A v4 Mac closes the connection on any unknown message type**,
+so every 1.4 message is sent only when the peer's `welcome.features` lists its feature:
+
+| Feature    | Messages (tablet → Mac host unless noted) |
+|------------|--------------------------------------------|
+| `input`    | `mouse`, `wheel` |
+| `pen`      | `pen` |
+| `gestures` | `gesture` |
+| `wake`     | `wake`, hello `wake` |
+| `extend`   | `display-mode`, and Mac → tablet `restart` |
+| `window`   | Mac → tablet `restart` when the cast window changes |
+| `autotune` | `quality` with `auto:true`, `stats` drive the sender's bitrate |
+| `record`   | (informational: the sender can record its own stream) |
+
+New hello fields: `deviceToken` (from the last welcome's `trust`; the Mac host now keeps one trusted tablet
+in `~/Library/Application Support/DexCast/host-trust.json`, so the tablet reconnects with no code), `wake`
+(turn the Mac display on), `quality:"auto"`. An unknown token without a pairing code gets
+`reject` "unknown device"; the tablet then forgets its token and asks for the code.
+
+New welcome fields: `trust` (token), `mac` (the host's Wi-Fi MAC, `aa:bb:cc:dd:ee:ff`, for Wake-on-LAN),
+`mode` (`mirror` | `extend` | `window`), `features`.
+
+Coordinates are 0…1 of the stream's picture (`stream` = display index from the welcome).
+
+```json
+{"type":"mouse","phase":"down","x":0.5,"y":0.5,"stream":0,"button":"left"}      // phase: move|down|up|cancel|hover; button: left|right
+{"type":"wheel","x":0.5,"y":0.5,"stream":0,"dx":0,"dy":0.02}                    // finger travel, fraction of the picture
+{"type":"pen","phase":"down","x":0.5,"y":0.25,"stream":0,"pressure":0.75,"tiltX":0.1,"tiltY":-0.2,"rotation":45,"barrel":false}
+                                                                                // phase: enter|hover|down|move|up|leave; tilt -1…1; rotation degrees
+{"type":"gesture","kind":"zoom","phase":"change","scale":1.4}                    // phase: begin|change|end; cumulative scale
+{"type":"gesture","kind":"swipe","dir":"up"}                                     // three-finger swipe: up|down|left|right
+{"type":"wake"}
+{"type":"display-mode","extend":true}
+{"type":"restart","reason":"Switching to Extend"}                                // Mac → tablet; reconnect for a fresh welcome
+{"type":"quality","preset":"balanced","auto":true}                               // 1.3 peers read only preset
+```
+
+What the Mac host does with them (macOS has no public API for some trackpad gestures, so some are
+mapped to keyboard shortcuts):
+
+| Message | Mac result |
+|---------|------------|
+| `mouse` | `CGEvent` mouse down/drag/up at the point on that display (or cast window); right button for `button:"right"`; double-clicks counted |
+| `pen`   | mouse events with subtype `tabletPoint` (pressure, tilt, rotation) plus `tabletProximity` enter/leave events, so pressure-aware apps see a tablet; barrel button = right click |
+| `wheel` | continuous pixel scroll (`scrollWheelEvent2Source`), clamped to ±4000 px per message |
+| `gesture zoom` | ⌘= / ⌘− key presses, one per 25 % of pinch (no public magnify-event API) |
+| `gesture swipe` | up: opens Mission Control; down: ⌃↓ (App Exposé); left: ⌃→, right: ⌃← (switch Spaces; the System Settings default shortcuts must be on) |
+| `wake`  | `IOPMAssertionDeclareUserActivity` + `caffeinate -u` to light the display; a `PreventUserIdleDisplaySleep` assertion is held while a tablet is connected |
+| `display-mode` | creates/removes the virtual display, then sends `restart` and closes |
+
+Mouse, pen, wheel and gestures need **Accessibility** permission for DexCast on the Mac; without it the host
+reports `needs-permission accessibility` and ignores input.
+
+### Host stdin commands (DexCast.app → dexcast-tablet-host)
+
+One per line: `window <CGWindowID>`, `display`, `extend on|off`, `record on|off`, `forget`.
+`--window <id>` and `--list-windows` (JSON) are the matching command-line options.
