@@ -211,8 +211,10 @@ What changed, and the limits that come from Android/macOS rather than from DexCa
   only works when the host is running: DexCast can start Cast to Tablet at launch, and Launch at Login keeps
   it running after a restart. A Mac in deep sleep that ignores Wake-on-LAN can't be woken from the tablet.
 - **Quick toolbar.** A draggable pill over the picture opens screens, Mirror/Extend, Sound, Quality
-  (Auto/Sharper/Balanced/Faster), Touch Control/View, Record, Stats and Disconnect. It is part of the app
-  window, so no "display over other apps" permission is needed.
+  (Auto/Sharper/Balanced/Faster), Touch Control/View, Record, Stats and Disconnect. In the viewer it is part
+  of the app window. While *sharing* the tablet to the Mac, an optional floating toolbar (mute, quality,
+  record, stop) can sit over other apps if "Display over other apps" is allowed; without it the same actions
+  are in the notification.
 - **Window casting.** The Mac app lists windows (CGWindowList); the host casts one with
   `SCContentFilter(desktopIndependentWindow:)`. Input maps to that window's frame. Changing the window (or
   Mirror/Extend) restarts the session: the host sends `restart`, the tablet reconnects and gets a new
@@ -229,5 +231,6 @@ What changed, and the limits that come from Android/macOS rather than from DexCa
   Launch at Login (`SMAppService.mainApp`), Show Dock Icon and auto-start. With the Dock icon hidden,
   DexCast keeps running from the menu bar.
 - **Permissions added in v5.** Mac: Accessibility (posting input), Login Items (if Launch at Login is on).
-  Tablet: the audio-capture prompt only when sharing tablet sound (as in v4). Extend still uses the private
+  Tablet: optional "Display over other apps" for the share-mode floating toolbar; the audio-capture prompt
+  only when sharing tablet sound (as in v4). Extend still uses the private
   CGVirtualDisplay API and falls back to mirroring when it is missing.
