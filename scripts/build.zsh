@@ -19,7 +19,7 @@ echo "Compiling Objective-C display helper..."
 clang -c -framework Foundation -framework CoreGraphics "$ROOT/src/dexcast-virtual-display.m" -o "$ROOT/src/dexcast-virtual-display.o"
 
 echo "Compiling Swift source..."
-xcrun swiftc -parse-as-library "$ROOT"/src/*.swift "$ROOT/src/dexcast-virtual-display.o" -o "$MACOS/DexCast" -framework SwiftUI -framework AppKit -framework IOKit -framework Carbon
+xcrun swiftc -parse-as-library "$ROOT"/src/*.swift "$ROOT/src/dexcast-virtual-display.o" -o "$MACOS/DexCast" -framework SwiftUI -framework AppKit -framework IOKit -framework Carbon -framework ServiceManagement
 
 # 2b. Build the low-latency tablet mirror host (optional: failure doesn't affect Fire Stick casting)
 if [ -f "$ROOT/tablet/host/Package.swift" ]; then
@@ -47,9 +47,9 @@ if [ -f "$ROOT/tablet/host/Package.swift" ]; then
   <key>CFBundleIdentifier</key>
   <string>local.andrew.dexcast.viewer</string>
   <key>CFBundleVersion</key>
-  <string>1.0</string>
+  <string>5.0</string>
   <key>CFBundleShortVersionString</key>
-  <string>1.0</string>
+  <string>5.0</string>
   <key>CFBundleExecutable</key>
   <string>DexCastViewer</string>
   <key>CFBundlePackageType</key>
@@ -99,9 +99,9 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleIdentifier</key>
   <string>local.andrew.dexcast</string>
   <key>CFBundleVersion</key>
-  <string>1.0</string>
+  <string>5.0</string>
   <key>CFBundleShortVersionString</key>
-  <string>1.0</string>
+  <string>5.0</string>
   <key>CFBundleExecutable</key>
   <string>DexCast</string>
   <key>CFBundleIconFile</key>

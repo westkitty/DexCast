@@ -1,6 +1,8 @@
 import SwiftUI
 import AppKit
 import Network
+import ApplicationServices
+import CoreGraphics
 
 /// Runs the low-latency tablet mirror host (dexcast-tablet-host) as a child process
 /// and shows its status. Separate from the Fire Stick / Sunshine path, which is unchanged.
@@ -23,8 +25,73 @@ final class TabletMirrorController: ObservableObject {
         didSet { UserDefaults.standard.set(sendAudio, forKey: "tabletSendAudio") }
     }
 
+    // ---- v5
+    /// Start "Cast to Tablet" when DexCast opens, so the tablet can wake-and-connect any time.
+    @Published var autoStart = UserDefaults.standard.object(forKey: "tabletAutoStart") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(autoStart, forKey: "tabletAutoStart") }
+    }
+    /// nil = whole display; otherwise the CGWindowID being cast.
+    @Published var castWindowID: Int? = nil
+    @Published var castWindowName = ""
+    @Published var recording = false
+    @Published var recordingNote = ""
+    @Published var accessibilityGranted = AXIsProcessTrusted()
+    @Published var trustedTabletName = ""
+    @Published var viewerLine = ""
+    @Published var autoLine = ""
+    /// "mirror" | "extend" | "window" as reported by the host.
+    @Published var hostMode = ""
+
     private var process: Process?
+    private var stdinPipe: Pipe?
     private var buffer = Data()
+
+    /// Live command to the running host (v5): window ID | display | extend on|off | record on|off | forget.
+    func sendCommand(_ line: String) {
+        guard let w = stdinPipe?.fileHandleForWriting else { return }
+        try? w.write(contentsOf: Data((line + "\n").utf8))
+    }
+
+    func setExtend(_ on: Bool) {
+        extend = on
+        if running { sendCommand("extend \(on ? "on" : "off")") }
+    }
+
+    func castWindow(_ w: CastableWindow?) {
+        castWindowID = w.map { Int($0.id) }
+        castWindowName = w?.title ?? ""
+        if running { sendCommand(w.map { "window \($0.id)" } ?? "display") }
+    }
+
+    func toggleRecording() {
+        guard running else { recordingNote = "Start Cast to Tablet first."; return }
+        sendCommand("record \(recording ? "off" : "on")")
+    }
+
+    func forgetTablet() {
+        if running { sendCommand("forget") }
+        let url = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("DexCast/host-trust.json")
+        try? FileManager.default.removeItem(at: url)
+        trustedTabletName = ""
+    }
+
+    func refreshAccessibility() { accessibilityGranted = AXIsProcessTrusted() }
+
+    /// Shows the system prompt (once) and opens the Accessibility pane.
+    func requestAccessibility() {
+        let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+        accessibilityGranted = AXIsProcessTrustedWithOptions([key: true] as CFDictionary)
+        if !accessibilityGranted, let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    static func openRecordings() {
+        let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Movies/DexCast")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(dir)
+    }
 
     /// Looks for the helper next to the app binary first, then in the source checkout.
     /// `Bundle.main.bundleURL` is already the .app, so "Contents/MacOS/…" is appended to that,
@@ -77,10 +144,14 @@ final class TabletMirrorController: ObservableObject {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: path)
         var args = ["--codec", codec]
-        if extend { args.append("--extend") }
+        if let wid = castWindowID { args += ["--window", String(wid)] }
+        else if extend { args.append("--extend") }
         if !sendAudio { args.append("--no-audio") }
         p.arguments = args
         let out = Pipe()
+        let inp = Pipe()
+        p.standardInput = inp
+        stdinPipe = inp
         p.standardOutput = out
         p.standardError = FileHandle.nullDevice
         out.fileHandleForReading.readabilityHandler = { [weak self] h in
@@ -93,6 +164,8 @@ final class TabletMirrorController: ObservableObject {
                 guard let self = self else { return }
                 out.fileHandleForReading.readabilityHandler = nil
                 self.process = nil
+                self.stdinPipe = nil
+                self.recording = false
                 self.running = false
                 self.clientName = ""
                 self.streamLines = []
@@ -160,7 +233,43 @@ final class TabletMirrorController: ObservableObject {
         case "pairing-rejected":
             lastError = "A device tried a wrong pairing code."
         case "needs-permission":
-            lastError = "Allow Screen Recording for DexCast in System Settings → Privacy & Security, then start again."
+            if (j["permission"] as? String) == "accessibility" {
+                accessibilityGranted = false
+                if (j["soft"] as? Bool) != true {
+                    lastError = "To control the Mac from the tablet (touch, S Pen, gestures), allow DexCast in System Settings → Privacy & Security → Accessibility."
+                }
+            } else {
+                lastError = "Allow Screen Recording for DexCast in System Settings → Privacy & Security, then start again."
+            }
+        case "recording":
+            recording = j["on"] as? Bool ?? false
+            if let path = j["path"] as? String {
+                recordingNote = recording ? "Recording to \((path as NSString).lastPathComponent)" : "Saved \((path as NSString).lastPathComponent) in Movies/DexCast"
+            } else if let m = j["message"] as? String { recordingNote = m }
+        case "record-armed":
+            if (j["on"] as? Bool) == true && !recording { recordingNote = "Recording starts when the tablet is watching." }
+        case "mode":
+            hostMode = j["mode"] as? String ?? ""
+            if hostMode == "extend" { extend = true } else if hostMode == "mirror" { extend = false }
+        case "cast-target":
+            let w = j["window"] as? Int ?? 0
+            if w == 0 { castWindowID = nil; castWindowName = "" }
+        case "trusted-tablet", "tablet-trusted":
+            trustedTabletName = j["name"] as? String ?? ""
+        case "tablet-forgotten":
+            trustedTabletName = ""
+        case "viewer-stats":
+            let fps = j["fps"] as? Double ?? 0
+            let lat = j["latencyMs"] as? Double ?? -1
+            let loss = j["lossPct"] as? Double ?? 0
+            viewerLine = String(format: "Tablet sees %.0f fps, %@, %.1f%% loss", fps, lat >= 0 ? String(format: "%.0f ms", lat) : "– ms", loss)
+        case "autotune":
+            autoLine = "Auto quality: \(j["mbps"] as? Int ?? 0) Mb/s @ \(j["fps"] as? Int ?? 60) fps"
+        case "quality":
+            let p = j["preset"] as? String ?? ""
+            autoLine = p == "auto" ? "Auto quality" : "Quality: \(p)"
+        case "woke-display":
+            statusLine = "Tablet woke the Mac"
         case "error":
             lastError = j["message"] as? String ?? "Error"
         case "selected":
@@ -248,17 +357,53 @@ struct TabletView: View {
                     Text("H.264").tag("h264")
                 }
                 .frame(width: 160)
-                Picker("Mode", selection: $tablet.extend) {
+                Picker("Mode", selection: Binding(get: { tablet.extend }, set: { tablet.setExtend($0) })) {
                     Text("Mirror").tag(false)
                     Text("Extend").tag(true)
                 }
                 .pickerStyle(.segmented)
                 .frame(width: 170)
-                .disabled(tablet.running)
-                .help("Extend makes the tablet a second display for this Mac (experimental). Restart the mirror to switch.")
+                .disabled(tablet.castWindowID != nil)
+                .help("Extend makes the tablet a second display for this Mac (experimental). Switching reconnects the tablet.")
                 Toggle("Mac audio", isOn: $tablet.sendAudio)
                     .disabled(tablet.running)
                 .disabled(tablet.running)
+            }
+
+            HStack(spacing: 10) {
+                Menu {
+                    Button("Whole screen") { tablet.castWindow(nil) }
+                    Divider()
+                    ForEach(CastableWindow.list()) { w in
+                        Button(w.title) { tablet.castWindow(w) }
+                    }
+                } label: {
+                    Label(tablet.castWindowID == nil ? "Cast: whole screen" : "Cast: \(tablet.castWindowName)", systemImage: "macwindow")
+                }
+                .frame(width: 280)
+                .help("Cast one window instead of the whole screen. The tablet reconnects when you switch.")
+                Button(action: { tablet.toggleRecording() }) {
+                    Label(tablet.recording ? "Stop Recording" : "Record", systemImage: tablet.recording ? "stop.circle.fill" : "record.circle")
+                }
+                Button("Show Recordings") { TabletMirrorController.openRecordings() }
+                Toggle("Start when DexCast opens", isOn: $tablet.autoStart)
+                    .help("Keeps Cast to Tablet ready so opening the tablet app wakes the Mac and connects.")
+            }
+            HStack(spacing: 10) {
+                if tablet.accessibilityGranted {
+                    Label("Tablet can control the Mac (Accessibility on)", systemImage: "checkmark.seal.fill").foregroundColor(.green)
+                        .font(.system(size: 12))
+                } else {
+                    Button("Allow tablet touch & S Pen control (Accessibility)…") { tablet.requestAccessibility() }
+                }
+                if !tablet.trustedTabletName.isEmpty {
+                    Text("Trusted tablet: \(tablet.trustedTabletName)").font(.system(size: 12)).foregroundColor(.secondary)
+                    Button("Forget tablet") { tablet.forgetTablet() }
+                }
+            }
+            .onAppear { tablet.refreshAccessibility() }
+            ForEach([tablet.recordingNote, tablet.viewerLine, tablet.autoLine].filter { !$0.isEmpty }, id: \.self) {
+                Text($0).font(.system(size: 11, design: .monospaced)).foregroundColor(.secondary)
             }
 
             if !tablet.lastError.isEmpty {
@@ -675,5 +820,31 @@ struct TabletViewerPanel: View {
                 .foregroundColor(.secondary)
         }
         .padding(20)
+    }
+}
+
+
+/// A window DexCast can cast on its own (v5). Listed with CGWindowList so the Mac app doesn't
+/// need ScreenCaptureKit; the host resolves the ID to an SCWindow.
+struct CastableWindow: Identifiable, Hashable {
+    let id: UInt32
+    let title: String
+
+    static func list() -> [CastableWindow] {
+        guard let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return [] }
+        let me = ProcessInfo.processInfo.processIdentifier
+        var out: [CastableWindow] = []
+        for w in info {
+            guard (w[kCGWindowLayer as String] as? Int) == 0,
+                  let id = w[kCGWindowNumber as String] as? UInt32,
+                  let owner = w[kCGWindowOwnerName as String] as? String,
+                  (w[kCGWindowOwnerPID as String] as? Int32) != me else { continue }
+            if let b = w[kCGWindowBounds as String] as? [String: Any],
+               let wd = b["Width"] as? Double, let ht = b["Height"] as? Double, wd < 120 || ht < 80 { continue }
+            let name = (w[kCGWindowName as String] as? String) ?? ""
+            let title = name.isEmpty ? owner : "\(owner) — \(name)"
+            out.append(CastableWindow(id: id, title: String(title.prefix(60))))
+        }
+        return out
     }
 }
