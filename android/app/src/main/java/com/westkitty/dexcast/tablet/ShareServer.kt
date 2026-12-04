@@ -36,6 +36,8 @@ class ShareServer(
         fun onForgotten() {}
         // 1.3
         fun onQuality(p: QualityPreset) {}
+        /** v5: the Mac asked for (or left) automatic quality. */
+        fun onAutoQuality(on: Boolean) {}
         fun onClipboard(text: String) {}
         fun onViewerStats(s: Control13.Stats) {}
         fun onAudioWanted(on: Boolean) {}
@@ -253,11 +255,12 @@ class ShareServer(
                                     val old = viewer
                                     viewer = v; me = v
                                     if (old != null && old.socket !== s) try { old.socket.close() } catch (_: Exception) {}
-                                    send(out, ShareControl.welcome(v.token, boundUdpPort, codec, fps, screenName, width, height, r.token, Proto13.FEATURES))
+                                    send(out, ShareControl.welcome(v.token, boundUdpPort, codec, fps, screenName, width, height, r.token, Proto14.SHARE_FEATURES))
                                     listener.onTrusted(r.token, r.issuedNew)
                                     listener.onViewerChanged(v.name)
                                     listener.onAudioWanted(v.wantsAudio)
-                                    QualityPreset.parse(h.optString("quality"))?.let(listener::onQuality)
+                                    if (h.optString("quality") == "auto") listener.onAutoQuality(true)
+                                    else QualityPreset.parse(h.optString("quality"))?.let(listener::onQuality)
                                 }
                                 DeviceTrust.Result.Rejected -> {
                                     listener.onPairingRejected()
@@ -279,7 +282,10 @@ class ShareServer(
                         }
                         "ping" -> send(out, ShareControl.pong(o.optLong("t"), System.nanoTime() / 1000))
                         "keyframe" -> if (me != null) listener.onKeyframeRequested()
-                        "quality" -> if (me != null && viewer === me) QualityPreset.parse(o.optString("preset"))?.let(listener::onQuality)
+                        "quality" -> if (me != null && viewer === me) {
+                            if (Control14.isAuto(o)) listener.onAutoQuality(true)
+                            else { listener.onAutoQuality(false); QualityPreset.parse(o.optString("preset"))?.let(listener::onQuality) }
+                        }
                         "clipboard" -> if (me != null && viewer === me) o.optString("text").takeIf { o.has("text") }
                             ?.let { listener.onClipboard(it.take(Control13.MAX_CLIPBOARD)) }
                         "stats" -> if (me != null && viewer === me) listener.onViewerStats(Control13.parseStats(o))

@@ -16,6 +16,10 @@ class LatencyStats {
     var lastSwitchMs: Double = Double.NaN
     var lastText = ""
         private set
+    /** v5: last window's numbers, for the auto-tune stats sent to the Mac. */
+    var lastFps = 0.0; private set
+    var lastFrames = 0; private set
+    var lastLatencyMs: Double? = null; private set
 
     @Synchronized fun onFrame(encodeUs: Long, networkUs: Long?) {
         enc.add(encodeUs)
@@ -31,6 +35,8 @@ class LatencyStats {
         val secs = maxOf(0.001, (now - windowStartUs) / 1e6)
         val e = enc.avgMs(); val n = net.avgMs(); val d = dec.avgMs()
         val total = listOf(e, n, d).filter { !it.isNaN() }.sum()
+        lastFps = frames / secs; lastFrames = frames
+        lastLatencyMs = if (n.isNaN()) null else total
         lastText = buildString {
             append(String.format("%s  %.0f fps  %.1f Mbps\n", mode, frames / secs, bytes * 8 / secs / 1e6))
             append(String.format("encode %s  net %s  decode %s ms\n", fmt(e), fmt(n), fmt(d)))

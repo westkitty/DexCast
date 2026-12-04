@@ -30,6 +30,7 @@ class ShareActivity : Activity() {
     private lateinit var inputText: TextView
     private lateinit var addrText: TextView
     private lateinit var startButton: Button
+    private lateinit var recordButton: Button
     private lateinit var extraText: TextView
     private var lastSentClip: String? = null
     private lateinit var forgetButton: Button
@@ -73,6 +74,11 @@ class ShareActivity : Activity() {
             ShareService.forget(this)
             refresh()
         }.also { it.id = android.view.View.generateViewId(); forgetButton = it })
+        recordButton = button("● Record this screen") {
+            startService(android.content.Intent(this, ShareService::class.java).setAction(ShareService.ACTION_RECORD))
+            main.postDelayed({ refresh() }, 300)
+        }
+        form.addView(recordButton)
         statusText = label("", 18f)
         form.addView(statusText)
         extraText = label("", 16f, Color.rgb(180, 180, 180))
@@ -158,7 +164,9 @@ class ShareActivity : Activity() {
             else -> ShareService.pairCode
         }
         if (paired && !ShareService.running) codeText.textSize = 22f else if (ShareService.running && !paired) codeText.textSize = 64f
-        extraText.text = listOf(ShareService.viewerStats, ShareService.audioNote, ShareService.lastFile)
+        recordButton.visibility = if (ShareService.running) android.view.View.VISIBLE else android.view.View.GONE
+        recordButton.text = if (ShareService.recording) "■ Stop recording" else "● Record this screen"
+        extraText.text = listOf(ShareService.viewerStats, ShareService.autoNote, ShareService.audioNote, ShareService.recordNote, ShareService.lastFile)
             .filter { it.isNotEmpty() && ShareService.running }.joinToString("\n")
         addrText.text = "This tablet's address: " + (localAddresses().joinToString(", ").ifEmpty { "not on Wi-Fi?" })
     }
