@@ -96,21 +96,22 @@ fi
 sign "$WORKDIR/req-app.txt" "$APP"
 
 verify() {
-  local path="$1" expect_id="$2"
-  codesign --verify --deep --strict "$path"
-  echo "---- codesign -dv $path ----"
+  # Do not name a local `path`: in zsh that is tied to PATH and breaks codesign lookup.
+  local bundle="$1" expect_id="$2"
+  codesign --verify --deep --strict "$bundle"
+  echo "---- codesign -dv $bundle ----"
   local info
-  info="$(codesign -dv --verbose=2 "$path" 2>&1)"
+  info="$(codesign -dv --verbose=2 "$bundle" 2>&1)"
   echo "$info"
   if echo "$info" | grep -q 'Signature=adhoc'; then
-    echo "ERROR: $path is still ad-hoc signed" >&2
+    echo "ERROR: $bundle is still ad-hoc signed" >&2
     exit 1
   fi
-  echo "$info" | grep -q "Identifier=$expect_id" || { echo "ERROR: $path identifier is not $expect_id" >&2; exit 1; }
-  echo "$info" | grep -q "Authority=$IDENTITY" || { echo "ERROR: $path was not signed by $IDENTITY" >&2; exit 1; }
+  echo "$info" | grep -q "Identifier=$expect_id" || { echo "ERROR: $bundle identifier is not $expect_id" >&2; exit 1; }
+  echo "$info" | grep -q "Authority=$IDENTITY" || { echo "ERROR: $bundle was not signed by $IDENTITY" >&2; exit 1; }
   echo "---- designated requirement ----"
   local req
-  req="$(codesign -d -r- "$path" 2>&1)"
+  req="$(codesign -d -r- "$bundle" 2>&1)"
   echo "$req"
   echo "$req" | grep -q "identifier \"$expect_id\"" || { echo "ERROR: DR missing identifier $expect_id" >&2; exit 1; }
   echo "$req" | grep -qi "certificate leaf = H\"$FOUND_SHA1\"" || { echo "ERROR: DR missing stable certificate leaf" >&2; exit 1; }
