@@ -57,6 +57,12 @@ jobs:
           DEXCAST_SKIP_DESKTOP: "1"
           DEXCAST_REQUIRE_TABLET: "1"
         run: zsh scripts/build.zsh
+      - name: Sign with the stable DexCast Local Signing identity
+        env:
+          DEXCAST_ROOT: ${{ github.workspace }}
+          MACOS_SIGNING_P12_BASE64: ${{ secrets.MACOS_SIGNING_P12_BASE64 }}
+          MACOS_SIGNING_P12_PASSWORD: ${{ secrets.MACOS_SIGNING_P12_PASSWORD }}
+        run: zsh scripts/ci-sign-macos.zsh
       - name: Host CLI smoke test (help text only, no screen capture)
         run: |
           DexCast.app/Contents/MacOS/dexcast-tablet-host --help
@@ -75,11 +81,21 @@ jobs:
           DEXCAST_ROOT: ${{ github.workspace }}
         run: zsh scripts/test.zsh
       - name: Zip app bundle
-        run: ditto -c -k --keepParent DexCast.app DexCast-macOS-adhoc.zip
+        run: |
+          if codesign -dv DexCast.app 2>&1 | grep -q 'Signature=adhoc'; then
+            NAME=DexCast-macOS-adhoc.zip
+            ART=DexCast-macOS-adhoc-signed
+          else
+            NAME=DexCast-macOS-signed.zip
+            ART=DexCast-macOS-signed
+          fi
+          ditto -c -k --keepParent DexCast.app "$NAME"
+          echo "artifact_name=$ART" >> "$GITHUB_ENV"
+          echo "artifact_path=$NAME" >> "$GITHUB_ENV"
       - uses: actions/upload-artifact@v4
         with:
-          name: DexCast-macOS-adhoc-signed
-          path: DexCast-macOS-adhoc.zip
+          name: ${{ env.artifact_name }}
+          path: ${{ env.artifact_path }}
           retention-days: 30
 
   android:
