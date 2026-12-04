@@ -1,0 +1,169 @@
+package com.westkitty.dexcast.tablet
+
+import android.content.Context
+import android.graphics.Color
+import android.graphics.PixelFormat
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.provider.Settings
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.WindowManager
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.TextView
+import kotlin.math.abs
+
+/** Pure rules for the floating quick toolbar (unit tested). */
+object OverlayLogic {
+    /** Quality choices in toolbar order. `preset == null` means Auto. */
+    val QUALITY_CYCLE: List<QualityPreset?> = listOf(null, QualityPreset.SHARP, QualityPreset.BALANCED, QualityPreset.FAST)
+
+    fun nextQuality(current: QualityPreset?): QualityPreset? {
+        val i = QUALITY_CYCLE.indexOf(current)
+        return QUALITY_CYCLE[(i + 1) % QUALITY_CYCLE.size]
+    }
+
+    fun qualityLabel(p: QualityPreset?) = "Quality: " + (p?.label ?: "Auto")
+
+    /** A touch that moved less than the slop is a tap (toggle the buttons); more is a drag (move the toolbar). */
+    fun isTap(dx: Float, dy: Float, slopPx: Float) = abs(dx) <= slopPx && abs(dy) <= slopPx
+
+    /** Keeps the toolbar's top-left corner on screen. */
+    fun clamp(x: Int, y: Int, w: Int, h: Int, screenW: Int, screenH: Int): Pair<Int, Int> =
+        x.coerceIn(0, maxOf(0, screenW - w)) to y.coerceIn(0, maxOf(0, screenH - h))
+}
+
+/**
+ * v5 floating quick toolbar shown over other apps while the tablet shares its screen.
+ * Needs "Display over other apps" (SYSTEM_ALERT_WINDOW); without it the share screen and the
+ * notification keep the same controls. A pill you can drag anywhere; tap it to open the buttons.
+ */
+class QuickOverlay(private val context: Context, private val actions: Actions) {
+    interface Actions {
+        fun muted(): Boolean
+        fun toggleMute()
+        fun quality(): QualityPreset?   // null = Auto
+        fun setQuality(p: QualityPreset?)
+        fun recording(): Boolean
+        fun toggleRecording()
+        fun stop()
+    }
+
+    private val wm = context.getSystemService(WindowManager::class.java)
+    private var root: LinearLayout? = null
+    private lateinit var buttons: LinearLayout
+    private lateinit var muteButton: Button
+    private lateinit var qualityButton: Button
+    private lateinit var recButton: Button
+    private lateinit var lp: WindowManager.LayoutParams
+
+    val showing get() = root != null
+
+    private fun dp(v: Int) = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), context.resources.displayMetrics).toInt()
+    private fun rounded(color: Int) = GradientDrawable().apply { cornerRadius = dp(16).toFloat(); setColor(color) }
+
+    private fun button(text: String, color: Int = Color.argb(230, 44, 48, 60), onClick: () -> Unit) = Button(context).apply {
+        this.text = text
+        isAllCaps = false
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+        setTextColor(Color.WHITE)
+        background = rounded(color)
+        minHeight = dp(52); minimumHeight = dp(52)
+        setPadding(dp(16), dp(6), dp(16), dp(6))
+        stateListAnimator = null
+        setOnClickListener { onClick(); refresh() }
+    }
+
+    /** Returns false when the permission is missing (caller falls back to in-app controls). */
+    fun show(): Boolean {
+        if (root != null) return true
+        if (!Settings.canDrawOverlays(context)) return false
+        val handle = TextView(context).apply {
+            text = "⠿  DexCast"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            background = rounded(Color.argb(200, 37, 99, 235))
+            setPadding(dp(18), dp(10), dp(18), dp(10))
+            gravity = Gravity.CENTER
+        }
+        muteButton = button("Mute") { actions.toggleMute() }
+        qualityButton = button("Quality: Auto") { actions.setQuality(OverlayLogic.nextQuality(actions.quality())) }
+        recButton = button("● Record") { actions.toggleRecording() }
+        val stop = button("Stop sharing", Color.argb(230, 200, 50, 50)) { actions.stop() }
+        buttons = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            visibility = View.GONE
+            for (b in listOf(muteButton, qualityButton, recButton, stop))
+                addView(b, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { setMargins(dp(6), 0, 0, 0) })
+        }
+        val r = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(handle)
+            addView(buttons)
+        }
+        lp = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT,
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            val p = context.getSharedPreferences(ShareService.PREFS, Context.MODE_PRIVATE)
+            x = p.getInt("overlayX", dp(24)); y = p.getInt("overlayY", dp(120))
+        }
+        attachDrag(handle, r)
+        try { wm.addView(r, lp) } catch (_: Exception) { return false }
+        root = r
+        refresh()
+        return true
+    }
+
+    private fun attachDrag(handle: View, r: View) {
+        val slop = dp(8).toFloat()
+        var downX = 0f; var downY = 0f; var startX = 0; var startY = 0
+        handle.setOnTouchListener { _, ev ->
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> { downX = ev.rawX; downY = ev.rawY; startX = lp.x; startY = lp.y }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = ev.rawX - downX; val dy = ev.rawY - downY
+                    if (!OverlayLogic.isTap(dx, dy, slop)) move(r, startX + dx.toInt(), startY + dy.toInt())
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (OverlayLogic.isTap(ev.rawX - downX, ev.rawY - downY, slop)) {
+                        buttons.visibility = if (buttons.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+                        refresh()
+                    } else {
+                        context.getSharedPreferences(ShareService.PREFS, Context.MODE_PRIVATE).edit()
+                            .putInt("overlayX", lp.x).putInt("overlayY", lp.y).apply()
+                    }
+                }
+            }
+            true
+        }
+    }
+
+    private fun move(r: View, x: Int, y: Int) {
+        val b = wm.currentWindowMetrics.bounds
+        val (cx, cy) = OverlayLogic.clamp(x, y, r.width, r.height, b.width(), b.height())
+        lp.x = cx; lp.y = cy
+        try { wm.updateViewLayout(r, lp) } catch (_: Exception) {}
+    }
+
+    fun refresh() {
+        if (root == null) return
+        muteButton.text = if (actions.muted()) "Unmute" else "Mute"
+        qualityButton.text = OverlayLogic.qualityLabel(actions.quality())
+        recButton.text = if (actions.recording()) "■ Stop rec" else "● Record"
+    }
+
+    fun hide() {
+        val r = root ?: return
+        root = null
+        try { wm.removeView(r) } catch (_: Exception) {}
+    }
+}

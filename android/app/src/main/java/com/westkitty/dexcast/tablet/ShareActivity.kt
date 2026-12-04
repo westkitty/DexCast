@@ -34,6 +34,7 @@ class ShareActivity : Activity() {
     private lateinit var extraText: TextView
     private var lastSentClip: String? = null
     private lateinit var forgetButton: Button
+    private lateinit var overlayButton: Button
 
     private val tick = object : Runnable {
         override fun run() { refresh(); main.postDelayed(this, 1000) }
@@ -89,6 +90,23 @@ class ShareActivity : Activity() {
             setOnCheckedChangeListener { _, c -> InputService.liveEnabled = c }
         }
         form.addView(live)
+        overlayButton = button("Allow the floating toolbar (Display over other apps)") {
+            try {
+                startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+            } catch (_: Exception) {
+                startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+            }
+        }
+        form.addView(overlayButton)
+        val prefs = getSharedPreferences(ShareService.PREFS, MODE_PRIVATE)
+        form.addView(android.widget.CheckBox(this).apply {
+            text = "Show the floating toolbar while sharing (mute, quality, record, stop)"; textSize = 16f; setTextColor(Color.WHITE)
+            isChecked = prefs.getBoolean("overlay", true)
+            setOnCheckedChangeListener { _, c ->
+                prefs.edit().putBoolean("overlay", c).apply()
+                if (ShareService.running) startService(Intent(this@ShareActivity, ShareService::class.java).setAction(ShareService.ACTION_OVERLAY))
+            }
+        })
 
         form.addView(label("3. On the Mac", 24f).apply { setPadding(0, dp(24), 0, dp(4)) })
         form.addView(label("First time: DexCast → Tablet → Tablet → Mac → type this code → View Tablet. After that, just press View Tablet.", 16f, Color.rgb(180, 180, 180)))
@@ -102,7 +120,12 @@ class ShareActivity : Activity() {
         })
     }
 
-    override fun onResume() { super.onResume(); main.post(tick) }
+    override fun onResume() {
+        super.onResume()
+        main.post(tick)
+        // Coming back from the "Display over other apps" screen: show the toolbar now if it was just allowed.
+        if (ShareService.running) startService(Intent(this, ShareService::class.java).setAction(ShareService.ACTION_OVERLAY))
+    }
     override fun onPause() { main.removeCallbacks(tick); super.onPause() }
 
     private fun toggle() {
@@ -166,7 +189,9 @@ class ShareActivity : Activity() {
         if (paired && !ShareService.running) codeText.textSize = 22f else if (ShareService.running && !paired) codeText.textSize = 64f
         recordButton.visibility = if (ShareService.running) android.view.View.VISIBLE else android.view.View.GONE
         recordButton.text = if (ShareService.recording) "■ Stop recording" else "● Record this screen"
-        extraText.text = listOf(ShareService.viewerStats, ShareService.autoNote, ShareService.audioNote, ShareService.recordNote, ShareService.lastFile)
+        overlayButton.visibility = if (Settings.canDrawOverlays(this)) android.view.View.GONE else android.view.View.VISIBLE
+        extraText.text = listOf(ShareService.viewerStats, ShareService.autoNote, ShareService.audioNote,
+            if (ShareService.muted) "Sound to the Mac: muted" else "", ShareService.overlayNote, ShareService.recordNote, ShareService.lastFile)
             .filter { it.isNotEmpty() && ShareService.running }.joinToString("\n")
         addrText.text = "This tablet's address: " + (localAddresses().joinToString(", ").ifEmpty { "not on Wi-Fi?" })
     }
