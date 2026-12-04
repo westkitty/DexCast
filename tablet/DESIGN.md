@@ -196,3 +196,41 @@ What changed, and the limits that come from Android/macOS rather than from DexCa
   the tablet becomes a second Mac display. Private API: it can break with a macOS update; if the classes
   are missing the host logs an error and mirrors instead. Arrange it in System Settings → Displays.
 - Video is still not encrypted (excluded on purpose for v4).
+
+## DexCast v5 (protocol 1.4)
+
+- **S Pen and touch control of the Mac.** In the tablet app "Touch: Control" mode turns the picture into a
+  touch surface for the Mac: one finger is the mouse (tap = click, drag, hold = right-click), two fingers
+  scroll or pinch, a two-finger tap is a right-click, three-finger swipes do Mission Control, App Exposé and
+  Spaces. The S Pen sends pressure, tilt and hover; the Mac posts tablet-point `CGEvent`s so apps that read
+  pressure get it. Limits: macOS has no public API to synthesize trackpad magnify/rotate/swipe gestures, so
+  pinch becomes ⌘=/⌘− and swipes become the default Mission Control shortcuts. Needs Accessibility.
+- **Wake-and-connect.** The tablet saves the Mac's trust token and MAC address. Opening the app sends a
+  Wake-on-LAN packet (best effort: the Mac must have "Wake for network access" and be reachable), then
+  connects with the token and `wake:true`; the host declares user activity so the display turns on. This
+  only works when the host is running: DexCast can start Cast to Tablet at launch, and Launch at Login keeps
+  it running after a restart. A Mac in deep sleep that ignores Wake-on-LAN can't be woken from the tablet.
+- **Quick toolbar.** A draggable pill over the picture opens screens, Mirror/Extend, Sound, Quality
+  (Auto/Sharper/Balanced/Faster), Touch Control/View, Record, Stats and Disconnect. In the viewer it is part
+  of the app window. While *sharing* the tablet to the Mac, an optional floating toolbar (mute, quality,
+  record, stop) can sit over other apps if "Display over other apps" is allowed; without it the same actions
+  are in the notification.
+- **Window casting.** The Mac app lists windows (CGWindowList); the host casts one with
+  `SCContentFilter(desktopIndependentWindow:)`. Input maps to that window's frame. Changing the window (or
+  Mirror/Extend) restarts the session: the host sends `restart`, the tablet reconnects and gets a new
+  welcome with the new size. If the window closes, the host falls back to the whole display.
+- **Recording.** Both ends record the stream they already have, without re-encoding the picture: the Mac host
+  writes the HEVC/H.264 it encodes to `~/Movies/DexCast` (AVAssetWriter passthrough, AAC sound); the Mac
+  viewer records the tablet's stream the same way; the tablet writes what it receives (or, when sharing,
+  what it encodes) to Movies/DexCast with MediaMuxer. Recording runs only while a session is streaming.
+- **Auto quality.** Default on. The viewer sends `stats` every second; the sender steps its bitrate down
+  after 2 s of loss > 2 % or latency > 60 ms (two steps when loss > 8 % or latency > 120 ms) and back up
+  after 6 good seconds. Mac ladder: 40/30/20/14/10 Mb/s at 60 fps, then 7 and 4 Mb/s at 30 fps. Tablet
+  ladder: 30/24/16/12/8 Mb/s, then 5 Mb/s at 0.67 scale.
+- **Menu bar mode.** The status-bar paw has Cast, View Tablet, Mirror/Extend, Cast Window, Record,
+  Launch at Login (`SMAppService.mainApp`), Show Dock Icon and auto-start. With the Dock icon hidden,
+  DexCast keeps running from the menu bar.
+- **Permissions added in v5.** Mac: Accessibility (posting input), Login Items (if Launch at Login is on).
+  Tablet: optional "Display over other apps" for the share-mode floating toolbar; the audio-capture prompt
+  only when sharing tablet sound (as in v4). Extend still uses the private
+  CGVirtualDisplay API and falls back to mirroring when it is missing.

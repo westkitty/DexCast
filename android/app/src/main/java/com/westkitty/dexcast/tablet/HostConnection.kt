@@ -25,6 +25,13 @@ class HostConnection(
     private val maxFps: Int,
     private val usb: Boolean,
     private val listener: Listener,
+    /** v5: the token the Mac handed out last time, so no code is needed. */
+    private val token: String? = null,
+    /** v5: hello proto; 4 for 1.4 Macs, 3 when a v4 Mac refused 4. */
+    private val proto: Int = Proto14.HELLO_PROTO,
+    /** v5: ask the Mac to turn its display on (wake-and-connect). */
+    private val wake: Boolean = true,
+    private val autoQuality: Boolean = true,
 ) {
     interface Listener {
         fun onWelcome(w: Welcome)
@@ -32,7 +39,17 @@ class HostConnection(
         fun onPacket(data: ByteArray, len: Int, arrivalUs: Long)
         /** cause tells the activity whether an automatic reconnect makes sense. */
         fun onClosed(reason: String, cause: ReconnectPolicy.Cause)
+        /** v5: the Mac gave this tablet a token / told us its MAC address / its current mode. */
+        fun onTrust(token: String?, mac: String?, mode: String?, features: Set<String>) {}
+        /** v5: raw audio for the recorder (PCM16). */
+        fun onAudio(p: AudioPacket) {}
+        /** v5: the Mac is restarting the session (Extend toggled, window cast changed). */
+        fun onRestart(reason: String) {}
     }
+
+    /** What the Mac said it supports (welcome.features). Empty for v3 Macs. */
+    @Volatile var features: Set<String> = emptySet(); private set
+    fun has(f: String) = f in features
 
     val clock = ClockSync()
     @Volatile private var closed = false
@@ -60,6 +77,10 @@ class HostConnection(
     }
 
     fun select(both: Boolean, stream: Int) = send(Control.select(both, stream))
+
+    /** Sends a 1.4 message only when the Mac listed [feature]: v4 Macs drop the connection on unknown types. */
+    fun sendIf(feature: String, o: JSONObject) { if (has(feature)) send(o) }
+    fun sendRaw(o: JSONObject) = send(o)
     fun requestKeyframe(stream: Int) = send(Control.keyframe(stream))
 
     private val sender = java.util.concurrent.Executors.newSingleThreadExecutor()
@@ -103,7 +124,16 @@ class HostConnection(
         s.soTimeout = 10_000
         control = s
         controlOut = s.getOutputStream()
-        controlOut!!.write(Control.frame(Control.hello(pairCode, deviceName, maxWidth, maxHeight, maxFps, usb)))
+        val hello = Control.hello(pairCode, deviceName, maxWidth, maxHeight, maxFps, usb)
+        hello.getJSONObject("hello").apply {
+            put("proto", proto)
+            if (!token.isNullOrEmpty()) put("deviceToken", token)
+            if (proto >= Proto14.HELLO_PROTO) {
+                put("wake", wake)
+                if (autoQuality) put("quality", "auto")
+            }
+        }
+        controlOut!!.write(Control.frame(hello))
         controlOut!!.flush()
         val input: InputStream = s.getInputStream()
         val deframer = StreamDeframer(4, 64 * 1024)
@@ -119,6 +149,9 @@ class HostConnection(
         when (o.optString("type")) {
             "welcome" -> {
                 val w = Control.parseWelcome(o)
+                val inner = o.getJSONObject("welcome")
+                features = inner.optJSONArray("features")?.let { a -> (0 until a.length()).map { a.getString(it) }.toSet() } ?: emptySet()
+                listener.onTrust(w.trust, inner.optString("mac", "").ifEmpty { null }, inner.optString("mode", "").ifEmpty { null }, features)
                 control?.soTimeout = 3_000
                 listener.onWelcome(w)
                 if (usb) thread("dexcast-tcp-video") { runTcpVideo(w) } else thread("dexcast-udp-video") { runUdp(w) }
@@ -132,6 +165,11 @@ class HostConnection(
             "pong" -> clock.add(o.getLong("t"), o.getLong("host"), nowUs())
             "state" -> Control.parseState(o).let { (both, stream) -> listener.onState(both, stream) }
             "reject" -> close(o.optString("reason", "The Mac refused the connection"), ReconnectPolicy.Cause.REJECTED)
+            "restart" -> {
+                val why = o.optString("reason", "Changing mode")
+                listener.onRestart(why)
+                close(why, ReconnectPolicy.Cause.NETWORK)
+            }
         }
     }
 
@@ -157,7 +195,7 @@ class HostConnection(
             sock.receive(pkt)
             if (AudioPacket.isAudio(buf, pkt.length)) {
                 // v4: Mac audio rides the same UDP socket as the video.
-                if (Control.macAudio) AudioPacket.decode(buf, pkt.length)?.let { audio.play(it) }
+                if (Control.macAudio) AudioPacket.decode(buf, pkt.length)?.let { audio.play(it); listener.onAudio(it) }
                 continue
             }
             bytesReceived += pkt.length

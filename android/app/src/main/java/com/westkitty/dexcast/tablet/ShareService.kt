@@ -34,11 +34,20 @@ class ShareService : Service() {
     private var audio: AudioCapture? = null
     private var displayListener: DisplayManager.DisplayListener? = null
     private val worker = java.util.concurrent.Executors.newSingleThreadExecutor()
+    @Volatile private var tuner: AutoTuner? = null
+    @Volatile private var recorder: ClipRecorder? = null
+    private var overlay: QuickOverlay? = null
+    private val overlayTick = object : Runnable {
+        override fun run() { overlay?.refresh(); if (overlay != null) main.postDelayed(this, 1000) }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_RECORD) { if (recorder == null) startRecording() else stopRecording(); return START_NOT_STICKY }
         if (intent?.action == ACTION_STOP) { stopSelf(); return START_NOT_STICKY }
+        if (intent?.action == ACTION_MUTE) { muted = !muted; overlay?.refresh(); updateNotification(); return START_NOT_STICKY }
+        if (intent?.action == ACTION_OVERLAY) { syncOverlay(); return START_NOT_STICKY }
         if (projection != null) return START_NOT_STICKY
         val resultCode = intent?.getIntExtra(EXTRA_RESULT_CODE, 0) ?: 0
         @Suppress("DEPRECATION")
@@ -76,9 +85,11 @@ class ShareService : Service() {
         lateinit var srv: ShareServer
         val enc = ScreenEncoder(bounds.width(), bounds.height(), resources.displayMetrics.densityDpi) { d, k, ps, cap, encUs ->
             srv.sendFrame(d, k, ps, cap, encUs)
+            recorder?.video(d, k, cap)
         }
         enc.reconfigure(bounds.width(), bounds.height(), savedPreset(this))   // no display yet: just records the preset
         enc.prepare()
+        if (getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean("autoQuality", true)) tuner = AutoTuner()
         val incoming = DownloadsIncoming(this)
         srv = ShareServer(gate, object : ShareServer.Listener {
             override fun onInput(e: InputEvent) { InputService.instance?.handle(e) }
@@ -100,15 +111,19 @@ class ShareService : Service() {
                 status = "This Mac was forgotten. Pair again with the code."
             }
             // ---- v4 (protocol 1.3)
-            override fun onQuality(p: QualityPreset) {
-                getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString("quality", p.wire).apply()
-                worker.execute { rebuild(enc, srv, enc.screenSizeNow(), p) }
-            }
+            override fun onQuality(p: QualityPreset) { setPreset(p) }
             override fun onClipboard(text: String) {
                 val svc = InputService.instance
                 if (svc != null) svc.setClipboard(text) else InputService.pendingPaste = text
             }
-            override fun onViewerStats(s: Control13.Stats) { viewerStats = StatusLight.summary(s.fps, s.latencyMs, s.lossPct) }
+            override fun onViewerStats(s: Control13.Stats) {
+                viewerStats = StatusLight.summary(s.fps, s.latencyMs, s.lossPct)
+                val t = tuner ?: return
+                val level = t.update(s.lossPct, s.latencyMs) ?: return
+                worker.execute { applyLevel(enc, srv, level) }
+            }
+            // ---- v5 (protocol 1.4)
+            override fun onAutoQuality(on: Boolean) { setAutoQuality(on) }
             override fun onAudioWanted(on: Boolean) { main.post { setAudio(on) } }
             override fun incomingFiles(): ShareServer.IncomingFiles = incoming
             override fun onFileReceived(name: String, savedAs: String) { lastFile = "Received $savedAs" }
@@ -133,6 +148,49 @@ class ShareService : Service() {
         val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
         wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "dexcast-share").apply { acquire() }
         advertise()
+        syncOverlay()
+    }
+
+    // ---- v5 quality from the Mac's slider or the tablet's toolbar
+    private fun setPreset(p: QualityPreset) {
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString("quality", p.wire).apply()
+        val enc = encoder ?: return; val srv = server ?: return
+        worker.execute { rebuild(enc, srv, enc.screenSizeNow(), p) }
+    }
+
+    private fun setAutoQuality(on: Boolean) {
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean("autoQuality", on).apply()
+        tuner = if (on) AutoTuner() else null
+        autoNote = if (on) "Quality: Auto" else ""
+        val enc = encoder ?: return; val srv = server ?: return
+        if (on) tuner?.let { t -> worker.execute { applyLevel(enc, srv, t.level) } }
+    }
+
+    /** Toolbar choice: null = Auto, else a fixed preset (turns Auto off, like the Mac slider). */
+    private fun setLocalQuality(p: QualityPreset?) {
+        if (p == null) setAutoQuality(true) else { setAutoQuality(false); setPreset(p) }
+    }
+
+    /** Shows the floating toolbar when sharing and "Display over other apps" is allowed; hides it otherwise. */
+    private fun syncOverlay() {
+        val want = running && getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean("overlay", true)
+        if (!want) { overlay?.hide(); overlay = null; return }
+        if (overlay?.showing == true) return
+        val o = QuickOverlay(this, object : QuickOverlay.Actions {
+            override fun muted() = muted
+            override fun toggleMute() { muted = !muted; updateNotification() }
+            override fun quality(): QualityPreset? = if (tuner != null) null else savedPreset(this@ShareService)
+            override fun setQuality(p: QualityPreset?) = setLocalQuality(p)
+            override fun recording() = recorder != null
+            override fun toggleRecording() { if (recorder == null) startRecording() else stopRecording() }
+            override fun stop() { stopSelf() }
+        })
+        if (o.show()) { overlay = o; overlayNote = ""; main.removeCallbacks(overlayTick); main.post(overlayTick) }
+        else overlayNote = "Floating toolbar off: allow \"Display over other apps\" for DexCast"
+    }
+
+    private fun updateNotification() {
+        try { getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notification()) } catch (_: Exception) {}
     }
 
     private fun ScreenEncoder.screenSizeNow(): Pair<Int, Int> {
@@ -174,9 +232,39 @@ class ShareService : Service() {
         if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             audioNote = "Audio off: allow DexCast to record audio (it only captures what the tablet plays)"; return
         }
-        val a = AudioCapture(p) { buf, n, us -> server?.sendAudio(buf, n, AudioCapture.CHANNELS, AudioCapture.RATE, us) }
+        val a = AudioCapture(p) { buf, n, us ->
+            if (!muted) server?.sendAudio(buf, n, AudioCapture.CHANNELS, AudioCapture.RATE, us)
+            recorder?.audio(buf.copyOf(n), AudioCapture.CHANNELS, AudioCapture.RATE)
+        }
         audioNote = if (a.start()) "Sending tablet audio" else "This tablet refused audio capture"
         audio = a
+    }
+
+    /** v5 auto-tune: bitrate changes live; the lowest step also shrinks the picture. */
+    private fun applyLevel(enc: ScreenEncoder, srv: ShareServer, level: AutoTuner.Level) {
+        val wantSmall = level.scale < 1.0
+        val isSmall = enc.preset.scale < 1.0
+        if (wantSmall != isSmall) rebuild(enc, srv, enc.screenSizeNow(), if (wantSmall) QualityPreset.FAST else QualityPreset.BALANCED)
+        enc.setBitrate(level.bitrate)
+        autoNote = "Quality: Auto (${level.bitrate / 1_000_000} Mb/s)"
+    }
+
+    private fun startRecording() {
+        val enc = encoder ?: return
+        if (recorder != null) return
+        val r = ClipRecorder(this, enc.codecName, enc.width, enc.height, audio != null, "Tablet")
+        if (!r.open()) { recordNote = "Couldn't start recording"; return }
+        recorder = r
+        recording = true
+        recordNote = "Recording to Movies/DexCast"
+        enc.requestKeyframe()
+    }
+
+    private fun stopRecording() {
+        val r = recorder ?: return
+        recorder = null
+        recording = false
+        worker.execute { recordNote = r.finish()?.let { "Saved Movies/DexCast/$it" } ?: "Nothing recorded" }
     }
 
     private fun advertise() {
@@ -203,9 +291,12 @@ class ShareService : Service() {
     override fun onDestroy() {
         running = false
         viewerName = null
+        main.removeCallbacks(overlayTick)
+        overlay?.hide(); overlay = null
         if (!status.startsWith("Couldn't") && !status.startsWith("No screen")) status = "Stopped"
         try { nsdListener?.let { nsd?.unregisterService(it) } } catch (_: Exception) {}
         try { displayListener?.let { getSystemService(DisplayManager::class.java)?.unregisterDisplayListener(it) } } catch (_: Exception) {}
+        recorder?.let { r -> recorder = null; recording = false; recordNote = r.finish()?.let { "Saved Movies/DexCast/$it" } ?: "" }
         audio?.stop(); audio = null
         InputService.onClipboard = null
         activeServer = null
@@ -230,6 +321,10 @@ class ShareService : Service() {
             .setContentText("Tap to see the pairing code")
             .setContentIntent(open)
             .addAction(Notification.Action.Builder(null, "Stop", stop).build())
+            .addAction(Notification.Action.Builder(null, if (muted) "Unmute" else "Mute",
+                PendingIntent.getService(this, 3, Intent(this, ShareService::class.java).setAction(ACTION_MUTE), PendingIntent.FLAG_IMMUTABLE)).build())
+            .addAction(Notification.Action.Builder(null, "Record",
+                PendingIntent.getService(this, 4, Intent(this, ShareService::class.java).setAction(ACTION_RECORD), PendingIntent.FLAG_IMMUTABLE)).build())
             .setOngoing(true)
             .build()
     }
@@ -238,6 +333,9 @@ class ShareService : Service() {
         const val EXTRA_RESULT_CODE = "resultCode"
         const val EXTRA_DATA = "data"
         const val ACTION_STOP = "com.westkitty.dexcast.tablet.STOP_SHARE"
+        const val ACTION_RECORD = "com.westkitty.dexcast.tablet.TOGGLE_RECORD"
+        const val ACTION_MUTE = "com.westkitty.dexcast.tablet.TOGGLE_MUTE"
+        const val ACTION_OVERLAY = "com.westkitty.dexcast.tablet.SYNC_OVERLAY"
         private const val CHANNEL = "share"
         private const val NOTIFICATION_ID = 7
         private const val TAG = "DexShare"
@@ -252,6 +350,13 @@ class ShareService : Service() {
         @Volatile var viewerStats = ""
         @Volatile var lastFile = ""
         @Volatile var audioNote = ""
+        // v5
+        @Volatile var autoNote = ""
+        @Volatile var recording = false
+        @Volatile var recordNote = ""
+        /** Tablet sound to the Mac paused from the toolbar/notification (capture keeps running). */
+        @Volatile var muted = false
+        @Volatile var overlayNote = ""
         const val PREFS = "dexcast-share"
         fun savedPreset(c: Context): QualityPreset =
             QualityPreset.parse(c.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString("quality", null)) ?: QualityPreset.BALANCED

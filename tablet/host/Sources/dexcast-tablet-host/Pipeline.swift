@@ -18,6 +18,8 @@ struct EncodedFrame {
     let hasParameterSets: Bool
     let captureUs: Int64
     let encodeUs: Int64
+    /// v5: the VideoToolbox output, for recording without re-encoding.
+    var sample: CMSampleBuffer? = nil
 }
 
 /// One display: a ScreenCaptureKit stream feeding a VideoToolbox real-time encoder.
@@ -27,13 +29,14 @@ final class DisplayPipeline: NSObject, SCStreamOutput, SCStreamDelegate {
     let display: DisplayInfo
     let width: Int
     let height: Int
-    let fps: Int
+    private(set) var fps: Int
     let codec: VideoCodec
     let keyframeIntervalSeconds: Double
     let onFrame: (EncodedFrame) -> Void
 
     private let queue: DispatchQueue
     private var scStream: SCStream?
+    private var config: SCStreamConfiguration?
     private var session: VTCompressionSession?
     private var lastPixelBuffer: CVPixelBuffer?
     private var forceKeyframe = true
@@ -72,11 +75,14 @@ final class DisplayPipeline: NSObject, SCStreamOutput, SCStreamDelegate {
         cfg.queueDepth = 3                                                    // smallest allowed: least buffering
         cfg.showsCursor = true
         cfg.scalesToFit = true
-        let filter = SCContentFilter(display: display.scDisplay, excludingWindows: [])
+        // v5: a single window (window casting) or the whole display.
+        let filter = display.scWindow.map { SCContentFilter(desktopIndependentWindow: $0) }
+            ?? SCContentFilter(display: display.scDisplay, excludingWindows: [])
         let s = SCStream(filter: filter, configuration: cfg, delegate: self)
         try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
         try await s.startCapture()
         scStream = s
+        config = cfg
         Status.log("stream \(display.stream) (\(display.name)) capturing \(width)x\(height) @\(fps) \(codec.rawValue), low-latency RC: \(lowLatencyRateControl)")
     }
 
@@ -112,6 +118,19 @@ final class DisplayPipeline: NSObject, SCStreamOutput, SCStreamDelegate {
         queue.async {
             self.bitrate = bps
             if let s = self.session { self.applyBitrate(s) }
+        }
+    }
+
+    /// v5 auto-tune: lower/raise the capture rate without restarting the stream.
+    func setFrameRate(_ newFps: Int) {
+        queue.async {
+            guard newFps != self.fps, let s = self.scStream, let cfg = self.config else { return }
+            self.fps = newFps
+            cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(newFps))
+            if let session = self.session {
+                VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: newFps))
+            }
+            s.updateConfiguration(cfg) { err in if let err { Status.log("fps change failed: \(err.localizedDescription)") } }
         }
     }
 
@@ -224,7 +243,7 @@ final class DisplayPipeline: NSObject, SCStreamOutput, SCStreamDelegate {
         encodeUsTotal += encodeUs
         bytesOut += annexB.count
         onFrame(EncodedFrame(stream: display.stream, annexB: annexB, keyframe: keyframe,
-                             hasParameterSets: !paramSets.isEmpty, captureUs: captureUs, encodeUs: encodeUs))
+                             hasParameterSets: !paramSets.isEmpty, captureUs: captureUs, encodeUs: encodeUs, sample: sample))
     }
 
     static func parameterSets(_ fmt: CMFormatDescription, codec: VideoCodec) -> (sets: [Data], nalLength: Int32) {

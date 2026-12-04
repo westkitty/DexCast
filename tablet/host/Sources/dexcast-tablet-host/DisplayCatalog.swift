@@ -12,6 +12,16 @@ struct DisplayInfo {
     let pixelHeight: Int
     let builtin: Bool
     let scDisplay: SCDisplay
+    /// v5 window casting: when set, this stream shows one window instead of the whole display.
+    var scWindow: SCWindow? = nil
+
+    var windowID: CGWindowID? { scWindow?.windowID }
+
+    /// Where tablet input for this stream lands, in global points.
+    var inputBounds: InputMath.Rect {
+        if let id = windowID, let r = InputTargets.bounds(window: id) { return r }
+        return InputTargets.bounds(display: displayID)
+    }
 
     var wire: ControlMessage.Display {
         .init(stream: stream, name: name, width: pixelWidth, height: pixelHeight, builtin: builtin)
@@ -52,7 +62,35 @@ enum DisplayCatalog {
                                    name: names[d.displayID] ?? (builtin ? "Built-in Display" : "External Display"),
                                    pixelWidth: w, pixelHeight: h, builtin: builtin, scDisplay: d))
         }
+        // v5: cast one window as stream 0 (picked in the DexCast app).
+        if let wid = CastSelection.windowID {
+            if let w = content.windows.first(where: { $0.windowID == wid }), let base = out.first {
+                let scale = await MainActor.run { () -> CGFloat in
+                    NSScreen.screens.first { $0.frame.intersects(w.frame) }?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+                }
+                let pw = max(64, Int(w.frame.width * scale)) & ~1, ph = max(64, Int(w.frame.height * scale)) & ~1
+                let app = w.owningApplication?.applicationName ?? "Window"
+                let title = (w.title ?? "").isEmpty ? app : "\(app) — \(w.title!)"
+                out[0] = DisplayInfo(stream: 0, displayID: base.displayID, name: String(title.prefix(60)),
+                                     pixelWidth: pw, pixelHeight: ph, builtin: false, scDisplay: base.scDisplay, scWindow: w)
+            } else {
+                CastSelection.windowID = nil
+                Status.emit(["event": "cast-target", "window": 0, "message": "That window is gone; showing the screen again."])
+            }
+        }
         return out
+    }
+
+    /// Windows worth casting (normal layer, on screen, a reasonable size), for `--list-windows`.
+    static func castableWindows() async throws -> [[String: Any]] {
+        let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+        let me = ProcessInfo.processInfo.processIdentifier
+        return content.windows.filter { w in
+            w.windowLayer == 0 && w.frame.width >= 120 && w.frame.height >= 90 && w.owningApplication?.processID != me
+        }.map { w in
+            ["id": Int(w.windowID), "app": w.owningApplication?.applicationName ?? "", "title": w.title ?? "",
+             "width": Int(w.frame.width), "height": Int(w.frame.height)]
+        }
     }
 }
 #endif

@@ -22,6 +22,9 @@ struct HostOptions {
     var audio = true
     /// v4: "Extend" — add a virtual display sized for the tablet and show that instead of mirroring.
     var extend = false
+    /// v5: cast one window (CGWindowID) instead of the whole screen.
+    var window: UInt32?
+    var listWindows = false
 
     static let usage = """
     dexcast-tablet-host — low-latency mirror of this Mac's displays to the DexCast Tablet app.
@@ -40,6 +43,10 @@ struct HostOptions {
       --list-displays        print the displays and exit
       --no-audio             never send Mac audio to the tablet
       --extend               make the tablet a second display (virtual display, experimental) instead of a mirror
+      --window ID            cast one window (CGWindowID) instead of the whole screen
+      --list-windows         print castable windows as JSON and exit
+    Live commands on stdin (one per line): window ID | display | extend on|off | record on|off | forget
+    The first pairing code makes the tablet trusted; later it reconnects (and wakes the display) with no code.
     Status lines for DexCast are printed to stdout as: DEXSTATUS {json}
     """
 
@@ -73,6 +80,10 @@ struct HostOptions {
             case "--list-displays": o.listDisplays = true
             case "--no-audio": o.audio = false
             case "--extend": o.extend = true
+            case "--window":
+                guard let id = UInt32(next()) else { fail("window id must be a number") }
+                o.window = id == 0 ? nil : id
+            case "--list-windows": o.listWindows = true
             case "-h", "--help": print(usage); exit(0)
             default: fail("unknown option \(args[i])\n\n\(usage)")
             }
@@ -138,6 +149,19 @@ enum HostMain {
             }
             dispatchMain()
         }
+        if opts.listWindows {
+            Task {
+                do {
+                    let list = try await DisplayCatalog.castableWindows()
+                    let d = try JSONSerialization.data(withJSONObject: list, options: [.sortedKeys])
+                    print(String(decoding: d, as: UTF8.self))
+                    exit(0)
+                } catch {
+                    fail("could not list windows: \(error.localizedDescription). Grant Screen Recording permission.")
+                }
+            }
+            dispatchMain()
+        }
         if !CGPreflightScreenCaptureAccess() {
             _ = CGRequestScreenCaptureAccess()
             Status.emit(["event": "needs-permission", "permission": "screen-recording"])
@@ -151,11 +175,18 @@ enum HostMain {
                 Status.emit(["event": "error", "message": "Extend isn't available on this macOS (CGVirtualDisplay missing); mirroring instead."])
             }
         }
+        CastSelection.windowID = opts.window
         let server = MirrorServer(options: opts)
         do {
             try server.start()
         } catch {
             fail("could not start: \(error)")
+        }
+        HostCommands.listen(server: server)
+        Status.emit(["event": "mode", "mode": opts.window != nil ? "window" : (VirtualTabletDisplay.displayID != nil ? "extend" : "mirror")])
+        Status.emit(["event": "trusted-tablet", "name": HostTrustFile.load()?.name ?? ""])
+        if !MacInput.isTrusted(prompt: false) {
+            Status.emit(["event": "needs-permission", "permission": "accessibility", "soft": true])
         }
         signal(SIGINT, SIG_IGN)
         signal(SIGTERM, SIG_IGN)

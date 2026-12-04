@@ -26,10 +26,13 @@ import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
+import android.widget.Toast
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import kotlin.math.abs
+import com.westkitty.dexcast.tablet.MacTouchMapper.Action as A
 
 /** A SurfaceView that keeps the video's aspect ratio inside whatever space it gets. */
 class AspectSurfaceView(context: Context) : SurfaceView(context) {
@@ -57,6 +60,7 @@ class MainActivity : Activity() {
     private val surfaceReady = BooleanArray(2)
     private lateinit var overlay: TextView
     private lateinit var controls: LinearLayout
+    private lateinit var controlsScroller: View
     private lateinit var statusText: TextView
     private lateinit var hostsBox: LinearLayout
     private lateinit var ipField: EditText
@@ -83,6 +87,30 @@ class MainActivity : Activity() {
     private var wifiLock: WifiManager.WifiLock? = null
     private var showStats = true
 
+    // ---- v5
+    private val prefs by lazy { getSharedPreferences("dexcast", MODE_PRIVATE) }
+    private lateinit var dock: LinearLayout
+    private lateinit var handle: TextView
+    private lateinit var autoBox: CheckBox
+    private var modeButton: Button? = null
+    private var soundButton: Button? = null
+    private var qualityButton: Button? = null
+    private var touchButton: Button? = null
+    private var recButton: Button? = null
+    @Volatile private var macFeatures: Set<String> = emptySet()
+    private var macMode: String? = null
+    /** Touch on the picture controls the Mac (v5) instead of the viewer gestures. */
+    private var touchControl = true
+    /** null = Auto. */
+    private var quality: QualityPreset? = null
+    @Volatile private var recorder: ClipRecorder? = null
+    @Volatile private var recStream = 0
+    /** A v4 Mac refuses hello proto 4: fall back to 3 for this connection target. */
+    private var legacyProto = false
+    private lateinit var mapper: MacTouchMapper
+    private var touchSlot = 0
+    private var lastLost = 0
+
     private val reconnect = ReconnectPolicy()
     private var lastTarget: Target? = null
     private var reconnectPending = false
@@ -96,6 +124,42 @@ class MainActivity : Activity() {
         buildUi()
         setContentView(root)
         discovery = Discovery(this) { hosts -> showHosts(hosts) }
+        mapper = MacTouchMapper(slopPx = dp(12).toFloat(), swipeMinPx = dp(110).toFloat())
+        touchControl = prefs.getBoolean("touchControl", true)
+        quality = QualityPreset.parse(prefs.getString("quality", "auto"))
+        Control.macAudio = prefs.getBoolean("sound", true)
+        // v5 wake-and-connect: opening the app reconnects to the last Mac (and wakes it).
+        if (savedInstanceState == null && autoBox.isChecked) autoConnect()
+    }
+
+    private fun autoConnect() {
+        val ip = prefs.getString("ip", "")?.trim().orEmpty()
+        val usb = prefs.getBoolean("usb", false)
+        if (ip.isEmpty() && !usb) return
+        val hasCredential = !prefs.getString("hostToken", null).isNullOrEmpty() || HostAddress.validPairCode(prefs.getString("code", "") ?: "")
+        if (!hasCredential) return
+        sendWakeOnLan()
+        statusText.text = "Waking and connecting to the Mac…"
+        main.postDelayed({ if (conn == null && !reconnectPending) connect(ip) }, 300)
+    }
+
+    /** Best effort: wakes a sleeping Mac with "Wake for network access" on. Needs the MAC from a past welcome. */
+    private fun sendWakeOnLan() {
+        val mac = WakeOnLan.parseMac(prefs.getString("hostMac", null)) ?: return
+        val ip = prefs.getString("ip", "")?.trim().orEmpty()
+        Thread {
+            try {
+                java.net.DatagramSocket().use { s ->
+                    s.broadcast = true
+                    val pkt = WakeOnLan.magicPacket(mac)
+                    val targets = mutableListOf("255.255.255.255")
+                    HostAddress.parse(ip)?.first?.let { h -> h.substringBeforeLast('.', "").takeIf { it.isNotEmpty() }?.let { targets += "$it.255" } }
+                    for (t in targets) for (port in intArrayOf(9, 7)) {
+                        try { s.send(java.net.DatagramPacket(pkt, pkt.size, java.net.InetAddress.getByName(t), port)) } catch (_: Exception) {}
+                    }
+                }
+            } catch (_: Exception) {}
+        }.apply { isDaemon = true }.start()
     }
 
     override fun onResume() {
@@ -192,7 +256,11 @@ class MainActivity : Activity() {
                 return false
             }
         })
-        videoRow.setOnTouchListener { _, ev -> onVideoTouch(ev, gestures); true }
+        videoRow.setOnTouchListener { _, ev ->
+            if (controllingMac()) onControlTouch(ev) else onVideoTouch(ev, gestures)
+            true
+        }
+        videoRow.setOnGenericMotionListener { _, ev -> onPenHover(ev) }
 
         overlay = TextView(this).apply {
             setTextColor(Color.rgb(150, 255, 180))
@@ -206,19 +274,49 @@ class MainActivity : Activity() {
 
         controls = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            background = rounded(Color.argb(200, 16, 16, 20))
-            setPadding(dp(14), dp(12), dp(2), dp(12))
+            setPadding(dp(10), dp(8), dp(2), dp(8))
+        }
+        val b0 = tool("MacBook screen") { setBoth(false); selectScreen(0) }
+        val b1 = tool("External monitor") { setBoth(false); selectScreen(1) }
+        val bb = tool("Both") { setBoth(true) }
+        screenButtons += listOf(b0, b1, bb)
+        for (b in screenButtons) controls.addView(b, spaced(b, 8))
+        modeButton = tool("Extend") { toggleExtend() }
+        soundButton = tool("Sound on") { toggleSound() }
+        qualityButton = tool("Quality: Auto") { cycleQuality() }
+        touchButton = tool("Touch: Control") { toggleTouch() }
+        recButton = tool("● Record") { toggleRecording() }
+        for (b in listOf(modeButton!!, soundButton!!, qualityButton!!, touchButton!!, recButton!!)) controls.addView(b, spaced(b, 8))
+        val bs = tool("Stats") { showStats = !showStats; overlay.visibility = if (showStats) View.VISIBLE else View.GONE; pokeControls() }
+        val bd = tool("Disconnect") { userDisconnect() }.apply { background = rounded(DANGER) }
+        controls.addView(bs, spaced(bs, 8)); controls.addView(bd, spaced(bd, 8))
+        val scroller = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            background = rounded(Color.argb(215, 16, 16, 20))
+            addView(controls)
             visibility = View.GONE
         }
-        val b0 = button("MacBook screen") { setBoth(false); selectScreen(0) }
-        val b1 = button("External monitor") { setBoth(false); selectScreen(1) }
-        val bb = button("Both side by side") { setBoth(true) }
-        screenButtons += listOf(b0, b1, bb)
-        for (b in screenButtons) controls.addView(b, spaced(b))
-        val bs = button("Stats") { showStats = !showStats; overlay.visibility = if (showStats) View.VISIBLE else View.GONE; pokeControls() }
-        val bd = button("Disconnect") { userDisconnect() }.apply { background = rounded(DANGER) }
-        controls.addView(bs, spaced(bs)); controls.addView(bd, spaced(bd))
-        root.addView(controls, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply { bottomMargin = dp(28) })
+        // v5 quick toolbar: a small pill that floats over the picture. Tap = show/hide the buttons, drag = move it.
+        handle = TextView(this).apply {
+            text = "⠿  DexCast"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            background = rounded(Color.argb(190, 37, 99, 235))
+            setPadding(dp(20), dp(10), dp(20), dp(10))
+            minHeight = dp(48)
+            gravity = Gravity.CENTER
+        }
+        dock = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            addView(handle, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(6) })
+            addView(scroller, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            visibility = View.GONE
+        }
+        controlsScroller = scroller
+        attachDrag()
+        root.addView(dock, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.START))
 
         connectPanel = ScrollView(this)
         val form = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(48), dp(40), dp(48), dp(40)) }
@@ -242,8 +340,16 @@ class MainActivity : Activity() {
             minHeight = dp(64)
             isChecked = prefs.getBoolean("usb", false)
         }
+        autoBox = CheckBox(this).apply {
+            text = "Connect automatically when DexCast opens (wakes the Mac)"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
+            setTextColor(Color.WHITE)
+            minHeight = dp(64)
+            isChecked = prefs.getBoolean("autoConnect", true)
+            setOnCheckedChangeListener { _, on -> prefs.edit().putBoolean("autoConnect", on).apply() }
+        }
         val fieldLp = { LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(14) } }
-        form.addView(ipField, fieldLp()); form.addView(codeField, fieldLp()); form.addView(usbBox, fieldLp())
+        form.addView(ipField, fieldLp()); form.addView(codeField, fieldLp()); form.addView(usbBox, fieldLp()); form.addView(autoBox, fieldLp())
         val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         connectButton = button("Connect") { connect(ipField.text.toString()) }.apply { background = rounded(ACCENT); minWidth = dp(220) }
         cancelButton = button("Stop trying") { userDisconnect() }.apply { background = rounded(DANGER); visibility = View.GONE }
@@ -251,8 +357,10 @@ class MainActivity : Activity() {
         form.addView(actions)
         statusText = label("", 20f, Color.rgb(255, 200, 110)).apply { setPadding(0, dp(16), 0, 0) }
         form.addView(statusText)
-        form.addView(label("While mirroring: two-finger swipe left or right = other screen · double-tap = both screens · tap = big buttons. " +
-            "Reconnects by itself if Wi-Fi drops. Latency is not yet measured on real devices.", 17f, Color.rgb(170, 170, 170)).apply { setPadding(0, dp(24), 0, 0) })
+        form.addView(label("While mirroring, the blue DexCast pill opens the toolbar (drag it anywhere). With Touch: Control your finger is the Mac's mouse: " +
+            "tap = click, drag = drag, hold = right-click, two fingers = scroll or pinch to zoom, two-finger tap = right-click, " +
+            "three-finger swipe up = Mission Control, down = App Exposé, left/right = switch Spaces. The S Pen draws with pressure and tilt. " +
+            "With Touch: View: two-finger swipe = other screen, double-tap = both screens. Reconnects by itself if Wi-Fi drops.", 17f, Color.rgb(170, 170, 170)).apply { setPadding(0, dp(24), 0, 0) })
         connectPanel.addView(form)
         root.addView(connectPanel, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
     }
@@ -302,14 +410,14 @@ class MainActivity : Activity() {
     }
 
     private fun toggleControls() {
-        controls.visibility = if (controls.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+        controlsScroller.visibility = if (controlsScroller.visibility == View.VISIBLE) View.GONE else View.VISIBLE
         pokeControls()
     }
     private fun pokeControls() {
         main.removeCallbacks(hideControls)
-        if (controls.visibility == View.VISIBLE) main.postDelayed(hideControls, 5000)
+        if (controlsScroller.visibility == View.VISIBLE) main.postDelayed(hideControls, 6000)
     }
-    private val hideControls = Runnable { controls.visibility = View.GONE }
+    private val hideControls = Runnable { controlsScroller.visibility = View.GONE }
 
     @Suppress("DEPRECATION")
     private fun goImmersive() {
@@ -340,13 +448,15 @@ class MainActivity : Activity() {
     private fun connect(input: String) {
         val usb = usbBox.isChecked
         val code = codeField.text.toString().trim()
-        if (!HostAddress.validPairCode(code)) { statusText.text = "Enter the 6-digit code from DexCast on the Mac."; return }
+        val hasToken = !prefs.getString("hostToken", null).isNullOrEmpty()
+        if (!HostAddress.validPairCode(code) && !hasToken) { statusText.text = "Enter the 6-digit code from DexCast on the Mac."; return }
         val parsed = if (usb) "127.0.0.1" to (HostAddress.parse(input)?.second ?: Wire.DEFAULT_CONTROL_PORT) else HostAddress.parse(input)
         if (parsed == null) { statusText.text = "Pick a Mac above or type its IP address (like 10.0.0.42)."; return }
         getSharedPreferences("dexcast", MODE_PRIVATE).edit()
             .putString("ip", input.trim()).putString("code", code).putBoolean("usb", usb).apply()
         cancelReconnect()
         reconnect.reset()
+        legacyProto = false
         both = false; primary = 0       // a fresh connect starts on the MacBook screen
         statusText.text = "Connecting…"
         startConnection(Target(parsed.first, parsed.second, code, usb))
@@ -369,7 +479,10 @@ class MainActivity : Activity() {
         connectButton.isEnabled = false
         val gen = ++connGen
         conn = HostConnection(t.host, t.port, t.code, Build.MODEL ?: "Android tablet", w, h,
-            Math.round(refresh), t.usb, ConnListener(gen)).also { it.start() }
+            Math.round(refresh), t.usb, ConnListener(gen),
+            token = prefs.getString("hostToken", null),
+            proto = if (legacyProto) 3 else Proto14.HELLO_PROTO,
+            wake = true, autoQuality = quality == null).also { it.start() }
     }
 
     /** Closes the current connection without triggering a reconnect. */
@@ -409,6 +522,11 @@ class MainActivity : Activity() {
         override fun onClosed(reason: String, cause: ReconnectPolicy.Cause) {
             if (current()) main.post { if (current()) handleClosed(reason, cause) }
         }
+        override fun onTrust(token: String?, mac: String?, mode: String?, features: Set<String>) {
+            if (current()) main.post { if (current()) handleTrust(token, mac, mode, features) }
+        }
+        override fun onAudio(p: AudioPacket) { if (current()) recorder?.audio(p.payload, p.channels, p.sampleRate) }
+        override fun onRestart(reason: String) { if (current()) main.post { if (current()) statusText.text = reason } }
     }
 
     private fun handleWelcome(w: Welcome) {
@@ -419,6 +537,8 @@ class MainActivity : Activity() {
         connectPanel.visibility = View.GONE
         videoRow.visibility = View.VISIBLE
         overlay.visibility = if (showStats) View.VISIBLE else View.GONE
+        dock.visibility = View.VISIBLE
+        placeDock()
         screenButtons[1].isEnabled = w.displays.size > 1
         screenButtons[2].isEnabled = w.displays.size > 1
         screenButtons[1].visibility = if (w.displays.size > 1) View.VISIBLE else View.GONE
@@ -454,6 +574,18 @@ class MainActivity : Activity() {
     private fun handleClosed(reason: String, cause: ReconnectPolicy.Cause) {
         conn = null
         tearDownVideo()
+        if (cause == ReconnectPolicy.Cause.REJECTED && reason.startsWith("Unsupported protocol") && !legacyProto) {
+            // A v4 Mac: say hello as 1.3 and carry on without the v5 extras.
+            legacyProto = true
+            lastTarget?.let { startConnection(it) }
+            return
+        }
+        if (cause == ReconnectPolicy.Cause.REJECTED && reason == "unknown device") {
+            prefs.edit().remove("hostToken").apply()
+            reconnect.reset()
+            showConnectPanel("The Mac doesn't know this tablet any more. Type the 6-digit code shown in DexCast and press Connect.")
+            return
+        }
         val delay = reconnect.nextDelayMs(cause)
         if (delay == null) {
             reconnect.reset()
@@ -468,6 +600,7 @@ class MainActivity : Activity() {
     }
 
     private fun tearDownVideo() {
+        stopRecording()
         main.removeCallbacks(statsTick)
         releaseDecoder(0); releaseDecoder(1)
         welcome = null
@@ -477,7 +610,8 @@ class MainActivity : Activity() {
         if (!reconnectPending && conn == null) wifiLock?.let { if (it.isHeld) it.release() }.also { wifiLock = null }
         videoRow.visibility = View.GONE
         overlay.visibility = View.GONE
-        controls.visibility = View.GONE
+        controlsScroller.visibility = View.GONE
+        dock.visibility = View.GONE
         connectPanel.visibility = View.VISIBLE
         connectButton.isEnabled = true
         statusText.text = reason
@@ -580,6 +714,7 @@ class MainActivity : Activity() {
             when (ev) {
                 is Reassembler.Event.Delivered -> {
                     val f = ev.frame
+                    recorder?.let { r -> if (stream == recStream) r.video(f.data, f.keyframe, f.captureUs) }
                     val offset = conn?.clock?.offsetUs
                     val net = offset?.let { (arrivalUs + it) - (f.captureUs + f.encodeUs) }
                     stats.onFrame(f.encodeUs, net)
@@ -613,9 +748,251 @@ class MainActivity : Activity() {
             val bytes = c.bytesReceived
             c.bytesReceived = 0
             val codec = decoders[0]?.codecName?.takeIf { it.isNotEmpty() }?.let { "\n$it · ${w?.codec ?: ""} ${w?.fps ?: ""} fps max" } ?: ""
-            overlay.text = stats.snapshot(c.clock.lastRttUs, lost, fixed, bytes, mode) + codec
+            overlay.text = stats.snapshot(c.clock.lastRttUs, lost, fixed, bytes, mode) + codec +
+                (if (quality == null && c.has("autotune")) "\nquality: auto" else "") + (if (recorder != null) "\n● recording" else "")
+            // v5 auto-tune: the Mac picks bitrate/fps from what this tablet actually receives.
+            val newLost = (lost - lastLost).coerceAtLeast(0); lastLost = lost
+            val frames = stats.lastFrames
+            val lossPct = if (frames + newLost > 0) 100.0 * newLost / (frames + newLost) else 0.0
+            c.sendIf("stats", Control13.stats(stats.lastFps, stats.lastLatencyMs, lossPct))
             main.postDelayed(this, 500)
         }
+    }
+
+    // ---------------------------------------------------------------- v5: toolbar, Mac control, recording
+
+    private fun tool(text: String, onClick: () -> Unit) = Button(this).apply {
+        this.text = text
+        isAllCaps = false
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        setTextColor(Color.WHITE)
+        background = rounded(BUTTON)
+        minHeight = dp(60); minimumHeight = dp(60)
+        minWidth = dp(96); minimumWidth = dp(96)
+        setPadding(dp(16), dp(8), dp(16), dp(8))
+        stateListAnimator = null
+        setOnClickListener { onClick(); pokeControls() }
+    }
+
+    private fun attachDrag() {
+        var downX = 0f; var downY = 0f; var startX = 0f; var startY = 0f; var dragging = false
+        val slop = dp(8)
+        handle.setOnTouchListener { _, ev ->
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> { downX = ev.rawX; downY = ev.rawY; startX = dock.x; startY = dock.y; dragging = false }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = ev.rawX - downX; val dy = ev.rawY - downY
+                    if (!dragging && (abs(dx) > slop || abs(dy) > slop)) dragging = true
+                    if (dragging) {
+                        dock.x = (startX + dx).coerceIn(0f, (root.width - dock.width).toFloat().coerceAtLeast(0f))
+                        dock.y = (startY + dy).coerceIn(0f, (root.height - dock.height).toFloat().coerceAtLeast(0f))
+                    }
+                }
+                MotionEvent.ACTION_UP -> if (dragging) {
+                    prefs.edit().putFloat("dockX", dock.x / root.width.coerceAtLeast(1)).putFloat("dockY", dock.y / root.height.coerceAtLeast(1)).apply()
+                } else toggleControls()
+            }
+            true
+        }
+    }
+
+    private fun placeDock() {
+        root.post {
+            val fx = prefs.getFloat("dockX", -1f); val fy = prefs.getFloat("dockY", -1f)
+            dock.x = if (fx >= 0) (fx * root.width).coerceIn(0f, (root.width - dock.width).toFloat().coerceAtLeast(0f)) else ((root.width - handle.width) / 2f).coerceAtLeast(0f)
+            dock.y = if (fy >= 0) (fy * root.height).coerceIn(0f, (root.height - dock.height).toFloat().coerceAtLeast(0f)) else dp(12).toFloat()
+        }
+    }
+
+    private fun handleTrust(token: String?, mac: String?, mode: String?, features: Set<String>) {
+        macFeatures = features
+        macMode = mode
+        prefs.edit().apply {
+            if (!token.isNullOrEmpty()) putString("hostToken", token)
+            if (mac != null) putString("hostMac", mac)
+        }.apply()
+        refreshToolbar()
+        // A v4 Mac (no autotune) still understands a plain preset.
+        val c = conn ?: return
+        val q = quality
+        if (q != null) c.sendIf("quality", Control13.quality(q))
+        if (!Control.macAudio) c.sendIf("audio", Control13.audio(false))
+    }
+
+    private fun refreshToolbar() {
+        val f = macFeatures
+        modeButton?.apply {
+            visibility = if ("extend" in f) View.VISIBLE else View.GONE
+            text = if (macMode == "extend") "Mode: Extend" else "Mode: Mirror"
+        }
+        soundButton?.apply { visibility = if ("audio" in f) View.VISIBLE else View.GONE; text = if (Control.macAudio) "Sound on" else "Sound off" }
+        qualityButton?.apply {
+            visibility = if ("quality" in f || "autotune" in f) View.VISIBLE else View.GONE
+            text = "Quality: " + (quality?.label ?: "Auto")
+        }
+        touchButton?.apply {
+            visibility = if ("input" in f) View.VISIBLE else View.GONE
+            text = if (touchControl) "Touch: Control" else "Touch: View"
+            background = rounded(if (touchControl && "input" in f) ACCENT else BUTTON)
+        }
+        recButton?.apply { text = if (recorder != null) "■ Stop recording" else "● Record"; background = rounded(if (recorder != null) DANGER else BUTTON) }
+    }
+
+    private fun controllingMac() = touchControl && "input" in macFeatures && conn != null
+
+    private fun toggleExtend() {
+        val c = conn ?: return
+        if (!c.has("extend")) return
+        val extend = macMode != "extend"
+        statusText.text = if (extend) "Switching to Extend…" else "Switching to Mirror…"
+        c.sendIf("extend", Control14.displayMode(extend))
+        Toast.makeText(this, if (extend) "Extending the Mac desktop to this tablet…" else "Back to mirroring…", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun toggleSound() {
+        Control.macAudio = !Control.macAudio
+        prefs.edit().putBoolean("sound", Control.macAudio).apply()
+        conn?.sendIf("audio", Control13.audio(Control.macAudio))
+        refreshToolbar()
+    }
+
+    private fun cycleQuality() {
+        quality = when (quality) { null -> QualityPreset.SHARP; QualityPreset.SHARP -> QualityPreset.BALANCED; QualityPreset.BALANCED -> QualityPreset.FAST; QualityPreset.FAST -> null }
+        prefs.edit().putString("quality", quality?.wire ?: "auto").apply()
+        val c = conn
+        if (c != null) {
+            val q = quality
+            if (q != null) c.sendIf("quality", Control13.quality(q))
+            else if (c.has("autotune")) c.sendRaw(Control14.autoQuality(QualityPreset.BALANCED))
+            else c.sendIf("quality", Control13.quality(QualityPreset.BALANCED))
+        }
+        refreshToolbar()
+    }
+
+    private fun toggleTouch() {
+        touchControl = !touchControl
+        prefs.edit().putBoolean("touchControl", touchControl).apply()
+        refreshToolbar()
+    }
+
+    private fun toggleRecording() { if (recorder != null) stopRecording() else startRecording() }
+
+    private fun startRecording() {
+        val w = welcome ?: return
+        val stream = streamForSlot(0).coerceAtLeast(0)
+        val d = w.displays.firstOrNull { it.stream == stream } ?: return
+        val r = ClipRecorder(this, w.codec, d.width, d.height, Control.macAudio, "Mac")
+        if (!r.open()) { Toast.makeText(this, "Couldn't start recording (storage unavailable)", Toast.LENGTH_LONG).show(); return }
+        recStream = stream
+        recorder = r
+        conn?.requestKeyframe(stream)
+        refreshToolbar()
+        Toast.makeText(this, "Recording to Movies/DexCast", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun stopRecording() {
+        val r = recorder ?: return
+        recorder = null
+        Thread {
+            val name = r.finish()
+            main.post {
+                refreshToolbar()
+                Toast.makeText(this, name?.let { "Saved Movies/DexCast/$it" } ?: "Nothing recorded", Toast.LENGTH_LONG).show()
+            }
+        }.start()
+    }
+
+    /** Which slot (left/right picture) a screen point is over. */
+    private fun slotAt(rawX: Float): Int {
+        if (!both) return 0
+        val loc = IntArray(2)
+        slots[1]!!.getLocationOnScreen(loc)
+        return if (rawX >= loc[0]) 1 else 0
+    }
+
+    private fun normalized(slot: Int, rawX: Float, rawY: Float): Pair<Double, Double> {
+        val sv = surfaces[slot]!!
+        val loc = IntArray(2)
+        sv.getLocationOnScreen(loc)
+        val x = ((rawX - loc[0]) / sv.width.coerceAtLeast(1)).toDouble().coerceIn(0.0, 1.0)
+        val y = ((rawY - loc[1]) / sv.height.coerceAtLeast(1)).toDouble().coerceIn(0.0, 1.0)
+        return x to y
+    }
+
+    private fun pointers(ev: MotionEvent, skip: Int): List<MacTouchMapper.P> {
+        val out = ArrayList<MacTouchMapper.P>()
+        for (i in 0 until ev.pointerCount) {
+            if (i == skip) continue
+            val rx = ev.getRawX(i); val ry = ev.getRawY(i)
+            val (x, y) = normalized(touchSlot, rx, ry)
+            out += MacTouchMapper.P(x, y, rx, ry)
+        }
+        return out
+    }
+
+    private val longPress = Runnable { sendOuts(mapper.onTick(android.os.SystemClock.uptimeMillis())) }
+
+    private fun onControlTouch(ev: MotionEvent) {
+        if (ev.getToolType(0) == MotionEvent.TOOL_TYPE_STYLUS && conn?.has("pen") == true) { onPen(ev); return }
+        val (action, skip) = when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> { touchSlot = slotAt(ev.rawX); A.DOWN to -1 }
+            MotionEvent.ACTION_MOVE -> A.MOVE to -1
+            MotionEvent.ACTION_UP -> A.UP to ev.actionIndex
+            MotionEvent.ACTION_CANCEL -> A.CANCEL to -1
+            MotionEvent.ACTION_POINTER_DOWN -> A.POINTER_DOWN to -1
+            MotionEvent.ACTION_POINTER_UP -> A.POINTER_UP to ev.actionIndex
+            else -> return
+        }
+        val ps = if (action == A.UP || action == A.CANCEL) emptyList() else pointers(ev, skip)
+        if (action == A.DOWN) { main.removeCallbacks(longPress); main.postDelayed(longPress, 560) }
+        if (action != A.MOVE || ev.pointerCount > 1) if (action != A.DOWN) main.removeCallbacks(longPress)
+        sendOuts(mapper.onEvent(action, ps, ev.eventTime))
+    }
+
+    private fun sendOuts(outs: List<MacTouchMapper.Out>) {
+        val c = conn ?: return
+        val stream = streamForSlot(touchSlot).coerceAtLeast(0)
+        for (o in outs) when (o) {
+            is MacTouchMapper.Out.Mouse -> {
+                if (o.phase == "down" || o.phase == "up") main.removeCallbacks(longPress)
+                c.sendIf("input", Control14.mouse(o.phase, o.x, o.y, stream, o.button))
+            }
+            is MacTouchMapper.Out.Wheel -> c.sendIf("input", Control14.wheel(o.x, o.y, stream, o.dx, o.dy))
+            is MacTouchMapper.Out.Zoom -> c.sendIf("gestures", Control14.zoom(o.phase, o.scale))
+            is MacTouchMapper.Out.Swipe -> c.sendIf("gestures", Control14.swipe(o.dir))
+        }
+    }
+
+    private fun penMessage(ev: MotionEvent, phase: String, slot: Int) {
+        val c = conn ?: return
+        val (x, y) = normalized(slot, ev.rawX, ev.rawY)
+        val (tx, ty, rot) = PenMath.tilt(ev.getAxisValue(MotionEvent.AXIS_TILT), ev.getAxisValue(MotionEvent.AXIS_ORIENTATION))
+        val barrel = ev.buttonState and (MotionEvent.BUTTON_STYLUS_PRIMARY or MotionEvent.BUTTON_SECONDARY) != 0
+        val pressure = if (phase == "down" || phase == "move") PenMath.pressure(ev.pressure) else 0.0
+        c.sendIf("pen", Control14.pen(phase, x, y, streamForSlot(slot).coerceAtLeast(0), pressure, tx, ty, rot, barrel))
+    }
+
+    private fun onPen(ev: MotionEvent) {
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> { touchSlot = slotAt(ev.rawX); penMessage(ev, "down", touchSlot) }
+            MotionEvent.ACTION_MOVE -> penMessage(ev, "move", touchSlot)
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> penMessage(ev, "up", touchSlot)
+        }
+    }
+
+    /** S Pen hovering above the glass moves the Mac pointer without clicking. */
+    private fun onPenHover(ev: MotionEvent): Boolean {
+        if (!controllingMac() || conn?.has("pen") != true) return false
+        if (ev.getToolType(0) != MotionEvent.TOOL_TYPE_STYLUS) return false
+        val slot = slotAt(ev.rawX)
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_HOVER_ENTER -> penMessage(ev, "enter", slot)
+            MotionEvent.ACTION_HOVER_MOVE -> penMessage(ev, "hover", slot)
+            MotionEvent.ACTION_HOVER_EXIT -> penMessage(ev, "leave", slot)
+            else -> return false
+        }
+        return true
     }
 
     companion object {

@@ -128,6 +128,11 @@ class ScreenEncoder(
         Log.i(TAG, "reconfigured ${width}x$height preset=${preset.wire}")
     }
 
+    /** v5 auto-tune: change the bitrate live (no encoder rebuild). */
+    fun setBitrate(bps: Int) {
+        try { codec?.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, bps) }) } catch (_: Exception) {}
+    }
+
     fun requestKeyframe() {
         val now = System.nanoTime()
         if (now - lastSyncRequest < 100_000_000L) return

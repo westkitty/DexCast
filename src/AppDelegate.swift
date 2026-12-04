@@ -1,7 +1,8 @@
 import AppKit
 import Carbon
+import ServiceManagement
 
-class AppDelegate: NSObject, NSApplicationDelegate {
+class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var statusItem: NSStatusItem?
     
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -11,24 +12,94 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
         setupMenu()
         setupGlobalHotkey()
+        // v5 menu bar mode: optionally no Dock icon, and Cast to Tablet ready at launch so the
+        // tablet can wake-and-connect without anyone touching the Mac.
+        MenuBarPrefs.applyDockIcon()
+        if TabletMirrorController.shared.autoStart {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { TabletMirrorController.shared.start() }
+        }
     }
-    
+
+    /// With no Dock icon, closing the last window must not quit: the menu bar item stays.
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
     func setupMenu() {
         let menu = NSMenu()
-        
-        menu.addItem(NSMenuItem(title: "🐾 Cast to Tablet (start/stop)", action: #selector(toggleTabletMirror), keyEquivalent: "t"))
-        menu.addItem(NSMenuItem.separator())
-        menu.addItem(NSMenuItem(title: "Sit With Dexter (Fire Stick, legacy)", action: #selector(sitWithDexter), keyEquivalent: "d"))
-        menu.addItem(NSMenuItem(title: "🛑 Stop Sunshine", action: #selector(stopSunshine), keyEquivalent: "s"))
-        menu.addItem(NSMenuItem(title: "Stop Mirrors", action: #selector(stopMirrors), keyEquivalent: "m"))
-        
-        menu.addItem(NSMenuItem.separator())
-        
-        menu.addItem(NSMenuItem(title: "Open DexCast Dashboard", action: #selector(openDashboard), keyEquivalent: "o"))
-        menu.addItem(NSMenuItem(title: "Quit", action: #selector(quitApp), keyEquivalent: "q"))
-        
+        menu.delegate = self
         statusItem?.menu = menu
+        rebuildMenu(menu)
     }
+
+    func menuNeedsUpdate(_ menu: NSMenu) { rebuildMenu(menu) }
+
+    private func item(_ title: String, _ action: Selector, _ key: String = "", state: Bool? = nil, enabled: Bool = true) -> NSMenuItem {
+        let i = NSMenuItem(title: title, action: action, keyEquivalent: key)
+        i.target = self
+        if let s = state { i.state = s ? .on : .off }
+        i.isEnabled = enabled
+        return i
+    }
+
+    private func rebuildMenu(_ menu: NSMenu) {
+        menu.removeAllItems()
+        menu.autoenablesItems = false
+        let t = TabletMirrorController.shared
+        let v = TabletViewerController.shared
+        let header = NSMenuItem(title: t.running ? (t.clientName.isEmpty ? "Cast to Tablet: waiting for the tablet" : "Casting to \(t.clientName)") : "Cast to Tablet: off", action: nil, keyEquivalent: "")
+        header.isEnabled = false
+        menu.addItem(header)
+        menu.addItem(item(t.running ? "Stop Cast to Tablet" : "🐾 Cast to Tablet", #selector(toggleTabletMirror), "t"))
+        menu.addItem(item(v.running ? "Stop Viewing Tablet" : "View Tablet on Mac", #selector(toggleViewer), "v"))
+        menu.addItem(item("Mirror", #selector(setMirror), state: !t.extend, enabled: t.castWindowID == nil))
+        menu.addItem(item("Extend (tablet as second display)", #selector(setExtendMode), state: t.extend, enabled: t.castWindowID == nil))
+        let castItem = NSMenuItem(title: t.castWindowID == nil ? "Cast Window" : "Cast Window: \(t.castWindowName)", action: nil, keyEquivalent: "")
+        let sub = NSMenu()
+        let whole = item("Whole screen", #selector(castWhole), state: t.castWindowID == nil)
+        sub.addItem(whole)
+        sub.addItem(.separator())
+        for w in CastableWindow.list() {
+            let i = item(w.title, #selector(castWindowItem(_:)), state: t.castWindowID == Int(w.id))
+            i.tag = Int(w.id)
+            i.representedObject = w.title
+            sub.addItem(i)
+        }
+        castItem.submenu = sub
+        menu.addItem(castItem)
+        menu.addItem(item(t.recording ? "Stop Recording" : "Start Recording", #selector(toggleRecording), "r", enabled: t.running))
+        menu.addItem(item("Show Recordings", #selector(showRecordings)))
+        if !t.accessibilityGranted {
+            menu.addItem(item("Allow Tablet Control (Accessibility)…", #selector(askAccessibility)))
+        }
+        menu.addItem(NSMenuItem.separator())
+        menu.addItem(item("Launch at Login", #selector(toggleLoginItem), state: MenuBarPrefs.launchAtLogin))
+        menu.addItem(item("Show Dock Icon", #selector(toggleDockIcon), state: MenuBarPrefs.showDockIcon))
+        menu.addItem(item("Start Cast to Tablet When DexCast Opens", #selector(toggleAutoStart), state: t.autoStart))
+        menu.addItem(NSMenuItem.separator())
+        let legacy = NSMenuItem(title: "Fire Stick (legacy)", action: nil, keyEquivalent: "")
+        let lsub = NSMenu()
+        lsub.addItem(item("Sit With Dexter (Fire Stick)", #selector(sitWithDexter), "d"))
+        lsub.addItem(item("🛑 Stop Sunshine", #selector(stopSunshine), "s"))
+        lsub.addItem(item("Stop Mirrors", #selector(stopMirrors), "m"))
+        legacy.submenu = lsub
+        menu.addItem(legacy)
+        menu.addItem(NSMenuItem.separator())
+        menu.addItem(item("Open DexCast Dashboard", #selector(openDashboard), "o"))
+        menu.addItem(item("Quit", #selector(quitApp), "q"))
+    }
+
+    @objc func toggleViewer() { TabletViewerController.shared.toggle() }
+    @objc func setMirror() { TabletMirrorController.shared.setExtend(false) }
+    @objc func setExtendMode() { TabletMirrorController.shared.setExtend(true) }
+    @objc func castWhole() { TabletMirrorController.shared.castWindow(nil) }
+    @objc func castWindowItem(_ sender: NSMenuItem) {
+        TabletMirrorController.shared.castWindow(CastableWindow(id: UInt32(sender.tag), title: sender.representedObject as? String ?? "Window"))
+    }
+    @objc func toggleRecording() { TabletMirrorController.shared.toggleRecording() }
+    @objc func showRecordings() { TabletMirrorController.openRecordings() }
+    @objc func askAccessibility() { TabletMirrorController.shared.requestAccessibility() }
+    @objc func toggleLoginItem() { MenuBarPrefs.launchAtLogin.toggle() }
+    @objc func toggleDockIcon() { MenuBarPrefs.showDockIcon.toggle(); MenuBarPrefs.applyDockIcon() }
+    @objc func toggleAutoStart() { TabletMirrorController.shared.autoStart.toggle() }
     
     @objc func sitWithDexter() {
         AppState.shared.runAction("mac-fire")
@@ -48,7 +119,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     
     @objc func openDashboard() {
         NSApp.activate(ignoringOtherApps: true)
-        if let window = NSApp.windows.first {
+        if let window = NSApp.windows.first(where: { $0.canBecomeMain }) ?? NSApp.windows.first {
             window.makeKeyAndOrderFront(nil)
         }
     }
@@ -78,5 +149,33 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // cmdKey = 0x0100, optionKey = 0x0800
         let modifiers = 0x0100 | 0x0800
         RegisterEventHotKey(2, UInt32(modifiers), gMyHotKeyID, GetApplicationEventTarget(), 0, &hotKeyRef)
+    }
+}
+
+
+/// v5 menu bar mode settings.
+enum MenuBarPrefs {
+    /// SMAppService.mainApp registers DexCast.app itself as a login item (macOS 13+).
+    /// The user may have to approve it in System Settings → General → Login Items.
+    static var launchAtLogin: Bool {
+        get { SMAppService.mainApp.status == .enabled }
+        set {
+            do {
+                if newValue { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
+            } catch {
+                NSLog("DexCast: login item change failed: \(error.localizedDescription)")
+                if SMAppService.mainApp.status == .requiresApproval { SMAppService.openSystemSettingsLoginItems() }
+            }
+        }
+    }
+
+    static var showDockIcon: Bool {
+        get { UserDefaults.standard.object(forKey: "showDockIcon") as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: "showDockIcon") }
+    }
+
+    static func applyDockIcon() {
+        NSApp.setActivationPolicy(showDockIcon ? .regular : .accessory)
+        if !showDockIcon { NSApp.activate(ignoringOtherApps: true) }
     }
 }
