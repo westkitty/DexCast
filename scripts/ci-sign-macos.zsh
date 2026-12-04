@@ -64,8 +64,12 @@ fi
 echo "Imported $IDENTITY (leaf SHA-1 $FOUND_SHA1)"
 security find-identity -v -p codesigning "$KEYCHAIN"
 
-REQ_MAIN="=identifier \"local.andrew.dexcast\" and certificate leaf = H\"$FOUND_SHA1\""
-REQ_VIEWER="=identifier \"local.andrew.dexcast.viewer\" and certificate leaf = H\"$FOUND_SHA1\""
+# Write requirements to a file. Passing "=identifier ..." on the command line is
+# parsed as a requirements document starting at "identifier" and fails.
+req_file() {
+  local ident="$1" dest="$2"
+  printf 'designated => identifier "%s" and certificate leaf = H"%s"\n' "$ident" "$FOUND_SHA1" > "$dest"
+}
 
 sign() {
   local req="$1"; shift
@@ -81,13 +85,15 @@ sign() {
 }
 
 # Inside-out, no --deep on the parent (that would stamp the viewer's DR with the app id).
+req_file "local.andrew.dexcast.viewer" "$WORKDIR/req-viewer.txt"
+req_file "local.andrew.dexcast" "$WORKDIR/req-app.txt"
 if [ -d "$VIEWER" ]; then
-  sign "$REQ_VIEWER" "$VIEWER"
+  sign "$WORKDIR/req-viewer.txt" "$VIEWER"
 fi
 if [ -x "$HOST" ]; then
   sign "" "$HOST"
 fi
-sign "$REQ_MAIN" "$APP"
+sign "$WORKDIR/req-app.txt" "$APP"
 
 verify() {
   local path="$1" expect_id="$2"
