@@ -31,6 +31,24 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <!-- v6: Phone and tablet (Android to Android casting). Own launcher icon so it's one tap on the phone. -->
+        <activity
+            android:name=".PeerActivity"
+            android:exported="false"
+            android:label="@string/peer_label"
+            android:screenOrientation="fullUser"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|smallestScreenSize" />
+        <activity-alias
+            android:name=".PeerLauncher"
+            android:targetActivity=".PeerActivity"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher"
+            android:label="@string/peer_label">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
         <activity
             android:name=".ShareActivity"
             android:exported="false"

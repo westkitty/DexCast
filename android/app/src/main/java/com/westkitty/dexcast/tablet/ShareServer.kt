@@ -26,6 +26,8 @@ class ShareServer(
     private val isAllowed: (InetAddress) -> Boolean = ::isLanAddress,
     private val bindAddress: InetAddress? = null,
     private val silenceTimeoutMs: Int = ShareDefaults.SILENCE_TIMEOUT_MS,
+    /** v6: pairing for Android receivers (Phone and tablet), kept apart so pairing a phone never unpairs the Mac. */
+    private val peerTrust: DeviceTrust = DeviceTrust(),
 ) {
     interface Listener {
         fun onInput(e: InputEvent)
@@ -46,6 +48,9 @@ class ShareServer(
         fun onFileReceived(name: String, savedAs: String) {}
         fun onFileFailed(name: String, reason: String) {}
         fun onFileSent(name: String, ok: Boolean, reason: String?) {}
+        // v6 (protocol 1.5): an Android receiver paired / revoked (the Mac uses onTrusted / onForgotten).
+        fun onPeerTrusted(token: String, issuedNew: Boolean) {}
+        fun onPeerForgotten() {}
     }
 
     /** Storage for files from the Mac (MediaStore Downloads/DexCast on the device, a temp dir in tests). */
@@ -64,7 +69,7 @@ class ShareServer(
     @Volatile var height = 1848
     @Volatile var screenName = "Galaxy Tab"
 
-    private class Viewer(val socket: Socket, val out: OutputStream, val token: Long, val name: String) {
+    private class Viewer(val socket: Socket, val out: OutputStream, val token: Long, val name: String, val isPeer: Boolean = false) {
         @Volatile var videoTarget: SocketAddress? = null
         @Volatile var wantsAudio = false
         val files = HashMap<String, Pair<FileReceiver, Incoming>>()
@@ -83,6 +88,8 @@ class ShareServer(
     val boundUdpPort get() = udp?.localPort ?: -1
     val hasViewer get() = viewer?.videoTarget != null
     val viewerConnected get() = viewer != null
+    /** v6: the current viewer is another Android device (Phone and tablet), not the Mac. */
+    val viewerIsPeer get() = viewer?.isPeer == true
     private var audioSeq = 0L
 
     /** Sends a control message to the current viewer (any thread). Returns false with no viewer. */
@@ -246,17 +253,19 @@ class ShareServer(
                     when (o.optString("type")) {
                         "hello" -> {
                             val h = o.optJSONObject("hello") ?: continue
-                            when (val r = trust.accept(h.optString("deviceToken").ifEmpty { null },
+                            val isPeer = h.optBoolean(PeerDefaults.HELLO_PEER, false)
+                            val slot = if (isPeer) peerTrust else trust
+                            when (val r = slot.accept(h.optString("deviceToken").ifEmpty { null },
                                                        h.optString("pairCode").ifEmpty { null },
                                                        gate, System.currentTimeMillis())) {
                                 is DeviceTrust.Result.Accepted -> {
-                                    val v = Viewer(s, out, rng.nextLong(), h.optString("name", "Mac"))
+                                    val v = Viewer(s, out, rng.nextLong(), h.optString("name", if (isPeer) "Android" else "Mac"), isPeer)
                                     v.wantsAudio = h.optBoolean("audio", false)
                                     val old = viewer
                                     viewer = v; me = v
                                     if (old != null && old.socket !== s) try { old.socket.close() } catch (_: Exception) {}
                                     send(out, ShareControl.welcome(v.token, boundUdpPort, codec, fps, screenName, width, height, r.token, Proto14.SHARE_FEATURES))
-                                    listener.onTrusted(r.token, r.issuedNew)
+                                    if (isPeer) listener.onPeerTrusted(r.token, r.issuedNew) else listener.onTrusted(r.token, r.issuedNew)
                                     listener.onViewerChanged(v.name)
                                     listener.onAudioWanted(v.wantsAudio)
                                     if (h.optString("quality") == "auto") listener.onAutoQuality(true)
@@ -276,8 +285,8 @@ class ShareServer(
                             }
                         }
                         "revoke" -> if (me != null && viewer === me) {
-                            trust.forget()
-                            listener.onForgotten()
+                            if (me!!.isPeer) { peerTrust.forget(); listener.onPeerForgotten() }
+                            else { trust.forget(); listener.onForgotten() }
                             return
                         }
                         "ping" -> send(out, ShareControl.pong(o.optLong("t"), System.nanoTime() / 1000))

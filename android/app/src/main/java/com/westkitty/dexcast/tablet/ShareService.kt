@@ -81,6 +81,8 @@ class ShareService : Service() {
         pairCode = gate.code
         val store = TrustStore()
         val trust = DeviceTrust(store.load(this))
+        val peerStore = TrustStore(TrustStore.PEER_PREFS)
+        val peerTrust = DeviceTrust(peerStore.load(this))
         paired = trust.token != null
         lateinit var srv: ShareServer
         val enc = ScreenEncoder(bounds.width(), bounds.height(), resources.displayMetrics.densityDpi) { d, k, ps, cap, encUs ->
@@ -92,12 +94,18 @@ class ShareService : Service() {
         if (getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean("autoQuality", true)) tuner = AutoTuner()
         val incoming = DownloadsIncoming(this)
         srv = ShareServer(gate, object : ShareServer.Listener {
-            override fun onInput(e: InputEvent) { InputService.instance?.handle(e) }
+            override fun onInput(e: InputEvent) {
+                // v6: a phone/tablet viewer may only control this device after the owner turned that on here.
+                if (srv.viewerIsPeer && !peerControlAllowed(this@ShareService)) return
+                InputService.instance?.handle(e)
+            }
             override fun onKeyframeRequested() { enc.requestKeyframe() }
             override fun onViewerChanged(name: String?) {
                 viewerName = name
                 // Stay sharing after a drop so the Mac can press View Tablet again without a new capture prompt.
                 status = if (name == null) "Waiting for the Mac (still sharing)" else "Sharing to $name"
+                peerViewer = if (name != null && srv.viewerIsPeer) name else null
+                if (peerViewer != null) sendPeerControlStatus()
                 enc.requestKeyframe()
             }
             override fun onPairingRejected() { status = "Someone tried a wrong pairing code" }
@@ -128,10 +136,12 @@ class ShareService : Service() {
             override fun incomingFiles(): ShareServer.IncomingFiles = incoming
             override fun onFileReceived(name: String, savedAs: String) { lastFile = "Received $savedAs" }
             override fun onFileFailed(name: String, reason: String) { lastFile = "Couldn't receive $name: $reason" }
+            override fun onPeerTrusted(token: String, issuedNew: Boolean) { peerStore.save(this@ShareService, token) }
+            override fun onPeerForgotten() { peerStore.forget(this@ShareService) }
             override fun onFileSent(name: String, ok: Boolean, reason: String?) {
                 lastFile = if (ok) "Sent to the Mac's Downloads/DexCast" else "The Mac refused the file: ${reason ?: "error"}"
             }
-        }, trust)
+        }, trust, peerTrust = peerTrust)
         InputService.onClipboard = { t -> srv.sendControl(Control13.clipboard(t)) }
         srv.codec = enc.codecName; srv.fps = enc.fps
         srv.width = enc.width; srv.height = enc.height
@@ -291,6 +301,7 @@ class ShareService : Service() {
     override fun onDestroy() {
         running = false
         viewerName = null
+        peerViewer = null
         main.removeCallbacks(overlayTick)
         overlay?.hide(); overlay = null
         if (!status.startsWith("Couldn't") && !status.startsWith("No screen")) status = "Stopped"
@@ -357,6 +368,23 @@ class ShareService : Service() {
         /** Tablet sound to the Mac paused from the toolbar/notification (capture keeps running). */
         @Volatile var muted = false
         @Volatile var overlayNote = ""
+        // v6 (Phone and tablet)
+        /** Name of the Android device watching right now, or null (the Mac, or nobody). */
+        @Volatile var peerViewer: String? = null
+        fun peerControlAllowed(c: Context): Boolean =
+            c.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean("peerControl", false)
+        fun setPeerControlAllowed(c: Context, on: Boolean) {
+            c.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean("peerControl", on).apply()
+            Thread { sendPeerControlStatus() }.start()
+        }
+        /** Tells an Android viewer whether its touches work (allowed here and the input service is on). */
+        fun sendPeerControlStatus() {
+            val srv = activeServer ?: return
+            if (!srv.viewerIsPeer) return
+            val ctx = InputService.instance
+            val allowed = ctx != null && peerControlAllowed(ctx)
+            srv.sendControl(PeerControl.status(allowed))
+        }
         const val PREFS = "dexcast-share"
         fun savedPreset(c: Context): QualityPreset =
             QualityPreset.parse(c.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString("quality", null)) ?: QualityPreset.BALANCED

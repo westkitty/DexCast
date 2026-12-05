@@ -16,8 +16,13 @@ import javax.crypto.spec.GCMParameterSpec
  * and stored in private SharedPreferences. JVM unit tests use an in-memory override.
  */
 class TrustStore(private val prefsName: String = PREFS) {
+    // The process-wide cache belongs to the default (Mac) store; other stores (v6 peer pairing) keep their own.
+    private var cached: String?
+        get() = if (prefsName == PREFS) installed else others[prefsName]
+        set(v) { if (prefsName == PREFS) installed = v else if (v == null) others.remove(prefsName) else others[prefsName] = v }
+
     fun load(context: Context): String? {
-        installed?.let { return it }
+        cached?.let { return it }
         val prefs = context.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
         val wrapped = prefs.getString(KEY, null) ?: return null
         val plain = try { decrypt(wrapped) } catch (_: Exception) { null }
@@ -26,14 +31,14 @@ class TrustStore(private val prefsName: String = PREFS) {
 
     fun save(context: Context, token: String) {
         if (!DeviceToken.isWellFormed(token)) return
-        installed = token
+        cached = token
         val wrapped = try { encrypt(token) } catch (_: Exception) { return }
         context.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
             .edit().putString(KEY, wrapped).apply()
     }
 
     fun forget(context: Context) {
-        installed = null
+        cached = null
         context.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
             .edit().remove(KEY).apply()
     }
@@ -43,6 +48,9 @@ class TrustStore(private val prefsName: String = PREFS) {
         const val KEY = "device_token"
         private const val ANDROID_KEY = "dexcast_trust_aes"
         @Volatile var installed: String? = null   // process-wide cache / test seam
+        /** v6: the share server's pairing for Android receivers (Phone and tablet). */
+        const val PEER_PREFS = "dexcast_trust_peer"
+        private val others = java.util.concurrent.ConcurrentHashMap<String, String>()
 
         private fun secretKey(): SecretKey {
             val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
