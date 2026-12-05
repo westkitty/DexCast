@@ -1,4 +1,4 @@
-# DexCast tablet-mirror protocol v1.4
+# DexCast tablet-mirror protocol v1.5
 
 **Protocol version: 1.2 (2026-12-02). 1.2 adds a long-lived device token so Tablet → Mac can reconnect with one button after a single pairing. 1.1 added the reverse direction and input messages. The video packet layout is unchanged, so the packet `version` byte stays `1`; older peers ignore new fields and message types. Any change to the packet layout must bump the `version` byte.**
 
@@ -214,6 +214,39 @@ mapped to keyboard shortcuts):
 
 Mouse, pen, wheel and gestures need **Accessibility** permission for DexCast on the Mac; without it the host
 reports `needs-permission accessibility` and ignores input.
+
+## 1.5: DexCast v6 Phone and tablet (Android ↔ Android)
+
+Nothing changes on the Mac side or in 1.4. An Android device can now be the viewer of another Android
+device's 1.1 share server (`_dexshare._tcp`, 47110/47112): the receiver uses the same viewer connection it uses
+for the Mac, the sender uses the same share server the Mac connects to.
+
+**Invite (new, Android only).** A device with the Phone-and-tablet screen open listens on TCP **47120** and
+advertises `_dexpeer._tcp` with TXT `id` (random per-install id, 8–64 of `[0-9a-z-]`) and `name`. Messages use
+the normal 4-byte length + JSON framing; one exchange per connection, 4 s timeout, LAN addresses only.
+
+```
+sender → receiver  {"type":"cast-invite","v":1,"id":"<sender id>","name":"SM-G991U","port":47110}
+receiver → sender  {"type":"invite-reply","accepted":true,"paired":false,"name":"SM-X910"}
+                   {"type":"invite-reply","accepted":false,"reason":"already showing ..."}
+```
+
+The sender starts its share server first, then invites. The receiver connects back to the **address the invite
+came from** (never an address named in the message) on `port`, as an ordinary 1.1 viewer. `paired` tells the
+sender whether to show its pairing code.
+
+**Hello additions (receiver → sender share server).** `"peer": true` and `"peerId"`. The share server keeps a
+**separate trusted token for peer viewers**, so pairing a phone never unpairs the Mac and a Mac token does not
+unlock the peer slot. `revoke` from a peer viewer forgets only the peer token. Old share servers ignore both keys.
+
+**Sender → peer viewer** `{"type":"peer-control","on":bool}` after the welcome and whenever it changes: whether
+this device's owner allowed the other device to control it **and** the DexCast input accessibility service is on.
+Input (`pointer`, `key`, ...) from a peer viewer is dropped unless allowed. Only sent to peer viewers (never to a Mac).
+Rotation still uses 1.3 `size`; the viewer rebuilds its decoder at the new size.
+
+The receiver sends one-finger `pointer` messages (down/move/up/cancel, 0..1 of the sender's screen, moves thinned
+to one per 8 ms; a second finger cancels) and `key` back/home/recents. Audio is the 1.3 hello `audio` flag
+(Android playback capture: apps that opt out of capture stay silent).
 
 ### Host stdin commands (DexCast.app → dexcast-tablet-host)
 

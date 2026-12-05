@@ -234,3 +234,25 @@ What changed, and the limits that come from Android/macOS rather than from DexCa
   Tablet: optional "Display over other apps" for the share-mode floating toolbar; the audio-capture prompt
   only when sharing tablet sound (as in v4). Extend still uses the private
   CGVirtualDisplay API and falls back to mirroring when it is missing.
+
+## DexCast v6: Phone and tablet (protocol 1.5)
+
+One APK (0.6.0) for the Galaxy S21 and the Tab S9 Ultra. Either device can cast its screen to the other.
+
+- **Reuse, no rewrite.** Sender = `ShareService`/`ShareServer` (MediaProjection + MediaCodec, 1200-byte UDP pieces
+  with XOR FEC). Receiver = `HostConnection` + `Reassembler` + `VideoDecoder`, as for the Mac. A JVM test
+  (`PeerShareEndToEndTest`) runs the real receiver connection against the real share server on loopback.
+- **New pieces.** `Peer.kt` (invite messages, invite server/client, receiver token book, touch mapper),
+  `PeerNsd.kt` (`_dexpeer._tcp` advertise + discover), `PeerActivity.kt` (the screen). Second launcher icon
+  "DexCast Phone ↔ Tablet" opens it directly; the main screen has a "Phone and tablet" button.
+- **One button.** The sender presses "Cast this screen to <device>": Android's capture prompt, then an invite;
+  the receiver shows the picture by itself (first time: type the code shown on the sender). "Reconnect" on
+  the receiver and "Send … again" on the sender are one tap.
+- **Pairing.** The receiver stores the token the sender's share server issued, per sender id. The share server
+  keeps peer and Mac tokens in separate slots (`TrustStore.PEER_PREFS`).
+- **Touch control is optional.** Off until the sender's owner turns on "Let <device> control this phone/tablet"
+  (explained in a dialog), and the DexCast input accessibility service must be on. The receiver shows
+  "Watching only" until the sender reports `peer-control` on.
+- **Limits.** The receiver must have the Phone-and-tablet screen open (no background listener). Going to the
+  background pauses watching; Reconnect resumes. One finger only (no pinch); no text typing from the receiver.
+  Not tested on real devices from the build box.

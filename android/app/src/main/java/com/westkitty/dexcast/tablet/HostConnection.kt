@@ -32,6 +32,10 @@ class HostConnection(
     /** v5: ask the Mac to turn its display on (wake-and-connect). */
     private val wake: Boolean = true,
     private val autoQuality: Boolean = true,
+    /** v6: extra hello keys (the Phone-and-tablet receiver adds "peer": true and its id). */
+    private val helloExtras: JSONObject? = null,
+    /** v6: how error messages name the other side ("the Mac" unless it's a phone or tablet). */
+    private val who: String = "the Mac",
 ) {
     interface Listener {
         fun onWelcome(w: Welcome)
@@ -45,6 +49,8 @@ class HostConnection(
         fun onAudio(p: AudioPacket) {}
         /** v5: the Mac is restarting the session (Extend toggled, window cast changed). */
         fun onRestart(reason: String) {}
+        /** v6: any control message this class doesn't handle itself (e.g. "size", "peer-control"). */
+        fun onControl(o: JSONObject) {}
     }
 
     /** What the Mac said it supports (welcome.features). Empty for v3 Macs. */
@@ -99,8 +105,8 @@ class HostConnection(
                 if (!closed) {
                     Log.w("DexCast", "$name failed", e)
                     close(when (e) {
-                        is java.net.SocketTimeoutException -> "No reply from the Mac"
-                        is java.net.ConnectException -> "Can't reach the Mac (is Cast to Tablet running?)"
+                        is java.net.SocketTimeoutException -> "No reply from $who"
+                        is java.net.ConnectException -> if (who == "the Mac") "Can't reach the Mac (is Cast to Tablet running?)" else "Can't reach $who"
                         else -> e.message ?: "Connection error"
                     })
                 }
@@ -132,6 +138,7 @@ class HostConnection(
                 put("wake", wake)
                 if (autoQuality) put("quality", "auto")
             }
+            helloExtras?.let { x -> for (k in x.keys()) put(k, x.get(k)) }
         }
         controlOut!!.write(Control.frame(hello))
         controlOut!!.flush()
@@ -140,7 +147,7 @@ class HostConnection(
         val buf = ByteArray(16 * 1024)
         while (!closed) {
             val n = input.read(buf)
-            if (n < 0) { close("The Mac closed the connection"); return }
+            if (n < 0) { close(if (who == "the Mac") "The Mac closed the connection" else "${who.replaceFirstChar { it.uppercase() }} stopped sharing"); return }
             for (m in deframer.push(buf, n)) handleControl(JSONObject(String(m, Charsets.UTF_8)))
         }
     }
@@ -170,6 +177,7 @@ class HostConnection(
                 listener.onRestart(why)
                 close(why, ReconnectPolicy.Cause.NETWORK)
             }
+            else -> listener.onControl(o)
         }
     }
 
