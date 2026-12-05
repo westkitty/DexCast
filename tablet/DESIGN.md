@@ -256,3 +256,28 @@ One APK (0.6.0) for the Galaxy S21 and the Tab S9 Ultra. Either device can cast 
 - **Limits.** The receiver must have the Phone-and-tablet screen open (no background listener). Going to the
   background pauses watching; Reconnect resumes. One finger only (no pinch); no text typing from the receiver.
   Not tested on real devices from the build box.
+
+## DexCast v7 B: notifications, clipboard/files, phone remote (protocol 1.5 B)
+
+- **Phone notifications on the tablet.** `NotifForwarder` (NotificationListenerService) sends each new notification
+  over the casting connection. The tablet shows it in its own "Phone notifications" channel with Reply (Android
+  RemoteInput) and swipe-to-dismiss; both sync back. Off by default: "Phone notifications" screen → one big button →
+  plain-words explanation → Android's Notification access page. Per-app mute list on the same screen.
+- **Clipboard and files.** Clipboard is sent when DexCast is in front or when "Send clipboard" is tapped (toolbar,
+  home screen, or the casting notification). Files go through the share sheet, "Send file", or drag-and-drop on the
+  picture, reusing the v4 file messages, into Downloads/DexCast.
+- **Phone as a remote.** `RemoteActivity` ("DexCast Remote" launcher icon): pick the tablet or Mac, type the code
+  once, then a full-screen touchpad. One finger moves, tap clicks, hold-and-lift right-clicks, two-finger tap
+  right-clicks, two fingers scroll, hold-then-move drags. Keyboard button opens a typing field. Tablet side:
+  `RemoteHost` inside the input Accessibility service shows a pointer dot and turns events into gestures.
+  Mac side: `RemoteInput` in the host posts mouse/scroll/keys with the existing Accessibility permission.
+
+**Permissions (plain words).** No new Android permissions in the manifest. New opt-ins the person grants in
+Settings: *Notification access* (to read phone notifications; only if they turn the feature on). Reused:
+the DexCast input Accessibility service on the tablet, and the Mac's existing Accessibility permission.
+
+**Limits.** Android 10+ blocks background clipboard reads, so the clipboard only syncs on focus or a tap. Right
+click on Android is a long press. Typing on the tablet goes through the focused field (set-text), so some apps
+(games, terminals) won't take it. One extras link at a time: if both devices cast to each other, the newest wins.
+The Mac remote needs the Cast to Tablet host running. Not yet tried on the real phone and tablet.
+

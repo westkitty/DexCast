@@ -47,6 +47,12 @@ public enum ControlMessage: Equatable {
     case restart(reason: String)
     /// Viewer -> sender: let the sender pick bitrate/fps/size from `stats` (preset is the fallback for 1.3 peers).
     case autoQuality(fallback: QualityPreset)
+    // Protocol 1.5 B (v7): phone as a remote. Sent only by a client whose hello had `remote: true`
+    // and proto 5, and only after the welcome listed the `remote` feature.
+    /// Remote -> host: move the pointer by (dx, dy) points from where it is now.
+    case pad(dx: Double, dy: Double)
+    /// Remote -> host: button `left` | `right`, phase `down` | `up` | `click`, at the current pointer.
+    case padClick(button: String, phase: String)
 
     /// Touch phases. Coordinates are 0...1 of the shared screen, origin top-left.
     public enum PointerAction: String, Codable, Equatable { case down, move, up, cancel }
@@ -74,12 +80,14 @@ public enum ControlMessage: Equatable {
         public var features: [String]?
         /// 1.4: wake the Mac display (honoured for trusted devices).
         public var wake: Bool?
+        /// 1.5 B: an input-only phone remote (no video). Kept in its own trust slot; never replaces the tablet.
+        public var remote: Bool?
         public init(proto: Int = 1, pairCode: String? = nil, deviceToken: String? = nil, name: String, maxWidth: Int, maxHeight: Int,
                     maxFps: Int, transport: Transport, audio: Bool? = nil, quality: String? = nil, features: [String]? = nil,
-                    wake: Bool? = nil) {
+                    wake: Bool? = nil, remote: Bool? = nil) {
             self.proto = proto; self.pairCode = pairCode; self.deviceToken = deviceToken; self.name = name
             self.maxWidth = maxWidth; self.maxHeight = maxHeight; self.maxFps = maxFps; self.transport = transport
-            self.audio = audio; self.quality = quality; self.features = features; self.wake = wake
+            self.audio = audio; self.quality = quality; self.features = features; self.wake = wake; self.remote = remote
         }
     }
 
@@ -201,6 +209,8 @@ public enum ControlMessage: Equatable {
         case .displayMode(let x): e.type = "display-mode"; e.extend = x
         case .restart(let r): e.type = "restart"; e.reason = r
         case .autoQuality(let p): e.type = "quality"; e.preset = p.rawValue; e.auto = true
+        case .pad(let dx, let dy): e.type = "pad"; e.dx = dx; e.dy = dy
+        case .padClick(let b, let ph): e.type = "pad-click"; e.button = b; e.phase = ph
         }
         let enc = JSONEncoder()
         enc.outputFormatting = [.sortedKeys]
@@ -254,6 +264,8 @@ public enum ControlMessage: Equatable {
         case "wake": return .wake
         case "display-mode": return .displayMode(extend: e.extend ?? false)
         case "restart": return .restart(reason: e.reason ?? "")
+        case "pad": return .pad(dx: e.dx ?? 0, dy: e.dy ?? 0)
+        case "pad-click": return .padClick(button: e.button ?? "left", phase: e.phase ?? "click")
         default: throw CodecError.unknownType(e.type)
         }
     }

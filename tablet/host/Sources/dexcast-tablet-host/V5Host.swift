@@ -201,6 +201,34 @@ final class MacInput {
         }
     }
 
+    // MARK: v7 phone remote (protocol 1.5 B)
+
+    /// Types text at the focused field, 20 UTF-16 units per key event (the CGEvent limit).
+    func typeText(_ s: String) {
+        queue.async { [self] in
+            guard permitted() else { return }
+            for chunk in RemotePad.textChunks(s) {
+                let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true)
+                let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false)
+                chunk.withUnsafeBufferPointer { b in
+                    down?.keyboardSetUnicodeString(stringLength: b.count, unicodeString: b.baseAddress)
+                    up?.keyboardSetUnicodeString(stringLength: b.count, unicodeString: b.baseAddress)
+                }
+                post(down); post(up)
+            }
+        }
+    }
+
+    func keyPress(_ p: MacKeys.Press) {
+        queue.async { [self] in
+            guard permitted() else { return }
+            var flags: CGEventFlags = []
+            if p.command { flags.insert(.maskCommand) }
+            if p.shift { flags.insert(.maskShift) }
+            key(p.code, flags: flags)
+        }
+    }
+
     private func key(_ code: UInt16, flags: CGEventFlags) {
         let down = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: true)
         down?.flags = flags
