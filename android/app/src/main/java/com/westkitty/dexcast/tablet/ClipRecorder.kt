@@ -7,6 +7,7 @@ import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.media.MediaMuxer
 import android.net.Uri
+import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
 import android.util.Log
@@ -47,6 +48,7 @@ class ClipRecorder(
 
     /** Opens the file. Returns false (and logs) when storage isn't available. */
     @Synchronized fun open(): Boolean = try {
+        if (Build.VERSION.SDK_INT < 29) error("recording needs Android 10+")
         val values = ContentValues().apply {
             put(MediaStore.Video.Media.DISPLAY_NAME, name)
             put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")

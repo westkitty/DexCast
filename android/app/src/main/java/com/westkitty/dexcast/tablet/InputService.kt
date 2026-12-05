@@ -37,7 +37,7 @@ class InputService : AccessibilityService() {
     override fun onDestroy() { RemoteHost.detach(this); if (instance === this) instance = null; super.onDestroy() }
 
     private fun screenSize(): Pair<Int, Int> {
-        val b = (getSystemService(WINDOW_SERVICE) as WindowManager).currentWindowMetrics.bounds
+        val b = (getSystemService(WINDOW_SERVICE) as WindowManager).screenBounds()
         return b.width() to b.height()
     }
 

@@ -148,7 +148,7 @@ class QuickOverlay(private val context: Context, private val actions: Actions) {
     }
 
     private fun move(r: View, x: Int, y: Int) {
-        val b = wm.currentWindowMetrics.bounds
+        val b = wm.screenBounds()
         val (cx, cy) = OverlayLogic.clamp(x, y, r.width, r.height, b.width(), b.height())
         lp.x = cx; lp.y = cy
         try { wm.updateViewLayout(r, lp) } catch (_: Exception) {}

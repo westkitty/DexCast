@@ -212,7 +212,8 @@ class PeerActivity : Activity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         if (wifiLock == null) {
             val wm = applicationContext.getSystemService(WIFI_SERVICE) as WifiManager
-            wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "dexcast-peer").apply { acquire() }
+            val wifiMode = if (Build.VERSION.SDK_INT >= 29) WifiManager.WIFI_MODE_FULL_LOW_LATENCY else WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            wifiLock = wm.createWifiLock(wifiMode, "dexcast-peer").apply { acquire() }
         }
         if (PeerReceiver.videoW > 0) surface.aspect = PeerReceiver.videoW.toDouble() / PeerReceiver.videoH
         ensureDecoder()

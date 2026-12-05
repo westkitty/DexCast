@@ -10,6 +10,7 @@ import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.projection.MediaProjection
 import android.net.Uri
+import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import android.util.Log
@@ -28,6 +29,7 @@ class AudioCapture(private val projection: MediaProjection, private val sink: (B
     @SuppressLint("MissingPermission")
     fun start(): Boolean {
         if (running) return true
+        if (Build.VERSION.SDK_INT < 29) { Log.w(TAG, "audio capture needs Android 10+"); return false }
         return try {
             val cfg = AudioPlaybackCaptureConfiguration.Builder(projection)
                 .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
@@ -114,6 +116,7 @@ class AudioPlayer {
 /** Saves files dropped on the Mac viewer to Downloads/DexCast via MediaStore (no storage permission needed). */
 class DownloadsIncoming(private val context: Context) : ShareServer.IncomingFiles {
     override fun open(name: String, size: Long): ShareServer.Incoming {
+        if (Build.VERSION.SDK_INT < 29) error("saving incoming files needs Android 10+")
         val cr = context.contentResolver
         val values = ContentValues().apply {
             put(MediaStore.Downloads.DISPLAY_NAME, name)

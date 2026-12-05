@@ -106,7 +106,7 @@ object RemoteHost {
     }
 
     private fun size(c: Context): Pair<Int, Int> {
-        val b = (c.getSystemService(Context.WINDOW_SERVICE) as WindowManager).currentWindowMetrics.bounds
+        val b = (c.getSystemService(Context.WINDOW_SERVICE) as WindowManager).screenBounds()
         return b.width() to b.height()
     }
 

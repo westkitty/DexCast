@@ -52,7 +52,9 @@ class ShareService : Service() {
         val resultCode = intent?.getIntExtra(EXTRA_RESULT_CODE, 0) ?: 0
         @Suppress("DEPRECATION")
         val data: Intent? = intent?.getParcelableExtra(EXTRA_DATA)
-        startForeground(NOTIFICATION_ID, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+        if (Build.VERSION.SDK_INT >= 29)
+            startForeground(NOTIFICATION_ID, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+        else startForeground(NOTIFICATION_ID, notification())
         if (data == null) { fail("No screen-capture permission"); return START_NOT_STICKY }
         try {
             begin(resultCode, data)
@@ -76,7 +78,7 @@ class ShareService : Service() {
             }
         }, main)
 
-        val bounds = getSystemService(WindowManager::class.java).currentWindowMetrics.bounds
+        val bounds = getSystemService(WindowManager::class.java).screenBounds()
         val gate = PairingGate()
         pairCode = gate.code
         val store = TrustStore()
@@ -158,7 +160,8 @@ class ShareService : Service() {
         detail = "${enc.codecName.uppercase()} ${enc.width}×${enc.height} @ ${enc.fps} fps"
 
         val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-        wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "dexcast-share").apply { acquire() }
+        val wifiMode = if (Build.VERSION.SDK_INT >= 29) WifiManager.WIFI_MODE_FULL_LOW_LATENCY else WifiManager.WIFI_MODE_FULL_HIGH_PERF
+        wifiLock = wm.createWifiLock(wifiMode, "dexcast-share").apply { acquire() }
         advertise()
         syncOverlay()
     }
@@ -206,7 +209,7 @@ class ShareService : Service() {
     }
 
     private fun ScreenEncoder.screenSizeNow(): Pair<Int, Int> {
-        val b = getSystemService(WindowManager::class.java).currentWindowMetrics.bounds
+        val b = getSystemService(WindowManager::class.java).screenBounds()
         return b.width() to b.height()
     }
 
