@@ -1,6 +1,7 @@
 #if os(macOS)
 import Foundation
 import Network
+import CoreGraphics
 import ScreenCaptureKit
 import DexMirrorProtocol
 
@@ -67,6 +68,9 @@ final class MirrorServer {
     private let trust: DeviceTrust
     /// v5: keep recording across tablet reconnects until the user stops it.
     private var recordWanted = false
+    /// v7 (1.5 B): the phone remote's control connection (input only, no video) and its own trust slot.
+    private var remoteControl: NWConnection?
+    private let remoteTrust = DeviceTrust(token: RemoteTrustFile.load()?.token)
 
     init(options: HostOptions) {
         self.options = options
@@ -180,6 +184,11 @@ final class MirrorServer {
     }
 
     private func controlClosed(_ c: NWConnection) {
+        if remoteControl === c {
+            remoteControl = nil
+            RemoteInput.forget()
+            Status.emit(["event": "remote-disconnected"])
+        }
         if let s = session, s.control === c {
             Status.emit(["event": "client-disconnected", "name": s.clientName])
             s.finishRecording()
@@ -191,9 +200,14 @@ final class MirrorServer {
     }
 
     private func handle(_ m: ControlMessage, on c: NWConnection) {
+        if let r = remoteControl, r === c { handleRemote(m, on: c); return }
         switch m {
         case .hello(let h):
-            guard (1...Proto14.helloProto).contains(h.proto) else { send(.reject(reason: "Unsupported protocol \(h.proto)"), on: c, thenClose: true); return }
+            switch Proto15B.classify(h) {
+            case .remote: acceptRemote(h, on: c); return
+            case .unsupported: send(.reject(reason: "Unsupported protocol \(h.proto)"), on: c, thenClose: true); return
+            case .viewer: break
+            }
             let issued: String
             switch trust.accept(deviceToken: h.deviceToken, pairCode: h.pairCode, gate: gate, now: ProcessInfo.processInfo.systemUptime) {
             case .accepted(let token, let isNew):
@@ -286,6 +300,52 @@ final class MirrorServer {
             }
         default:
             break
+        }
+    }
+
+    // MARK: v7 phone remote (protocol 1.5 B)
+
+    /// A phone touchpad/keyboard. Same pairing code as the tablet, its own token, no capture session,
+    /// and the tablet's session and pairing are left alone.
+    private func acceptRemote(_ h: ControlMessage.Hello, on c: NWConnection) {
+        let token: String
+        switch remoteTrust.accept(deviceToken: h.deviceToken, pairCode: h.pairCode, gate: gate, now: ProcessInfo.processInfo.systemUptime) {
+        case .accepted(let t, let isNew):
+            token = t
+            if isNew { RemoteTrustFile.save(.init(token: t, name: h.name)); Status.emit(["event": "remote-trusted", "name": h.name]) }
+        case .rejected:
+            send(.reject(reason: "Wrong pairing code"), on: c, thenClose: true); return
+        case .lockedOut:
+            send(.reject(reason: "Too many wrong codes, wait 30 seconds"), on: c, thenClose: true); return
+        case .unknownDevice:
+            send(.reject(reason: "unknown device"), on: c, thenClose: true); return
+        }
+        if let old = remoteControl, old !== c { old.cancel() }
+        remoteControl = c
+        let b = CGDisplayBounds(CGMainDisplayID())
+        let name = Host.current().localizedName ?? "Mac"
+        let w = ControlMessage.Welcome(session: "0", udpPort: 0, tcpVideoPort: 0, codec: "none", fps: 0,
+                                       displays: [.init(stream: 0, name: name, width: Int(b.width), height: Int(b.height), builtin: true)],
+                                       trust: token, features: [Proto15B.remoteFeature])
+        send(.welcome(w), on: c)
+        if !MacInput.isTrusted(prompt: false) { Status.emit(["event": "needs-permission", "permission": "accessibility"]) }
+        Status.emit(["event": "remote-connected", "name": h.name])
+    }
+
+    private func handleRemote(_ m: ControlMessage, on c: NWConnection) {
+        guard Proto15B.allowedFromRemote(m) else { return }
+        switch m {
+        case .ping(let t): send(.pong(clientUs: t, hostUs: HostClock.nowUs()), on: c)
+        case .pad(let dx, let dy): RemoteInput.pad(dx: dx, dy: dy)
+        case .padClick(let b, let ph): RemoteInput.click(button: b, phase: ph)
+        case .wheel(_, _, _, let dx, let dy): RemoteInput.wheel(dx: dx, dy: dy)
+        case .text(let t): RemoteInput.text(t)
+        case .key(let k): RemoteInput.key(k)
+        case .revoke:
+            remoteTrust.forget(); RemoteTrustFile.forget()
+            Status.emit(["event": "remote-forgotten"])
+            c.cancel()
+        default: break
         }
     }
 

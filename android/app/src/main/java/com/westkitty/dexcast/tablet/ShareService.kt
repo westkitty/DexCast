@@ -106,6 +106,7 @@ class ShareService : Service() {
                 status = if (name == null) "Waiting for the Mac (still sharing)" else "Sharing to $name"
                 peerViewer = if (name != null && srv.viewerIsPeer) name else null
                 if (peerViewer != null) sendPeerControlStatus()
+                updateNotification()
                 enc.requestKeyframe()
             }
             override fun onPairingRejected() { status = "Someone tried a wrong pairing code" }
@@ -139,7 +140,8 @@ class ShareService : Service() {
             override fun onPeerTrusted(token: String, issuedNew: Boolean) { peerStore.save(this@ShareService, token) }
             override fun onPeerForgotten() { peerStore.forget(this@ShareService) }
             override fun onFileSent(name: String, ok: Boolean, reason: String?) {
-                lastFile = if (ok) "Sent to the Mac's Downloads/DexCast" else "The Mac refused the file: ${reason ?: "error"}"
+                val to = peerViewer ?: "the Mac"   // v7: files also go to a phone/tablet viewer
+                lastFile = if (ok) "Sent to $to's Downloads/DexCast" else "$to refused the file: ${reason ?: "error"}"
             }
         }, trust, peerTrust = peerTrust)
         InputService.onClipboard = { t -> srv.sendControl(Control13.clipboard(t)) }
@@ -334,7 +336,8 @@ class ShareService : Service() {
             .addAction(Notification.Action.Builder(null, "Stop", stop).build())
             .addAction(Notification.Action.Builder(null, if (muted) "Unmute" else "Mute",
                 PendingIntent.getService(this, 3, Intent(this, ShareService::class.java).setAction(ACTION_MUTE), PendingIntent.FLAG_IMMUTABLE)).build())
-            .addAction(Notification.Action.Builder(null, "Record",
+            // v7: while a phone/tablet watches, the third slot is "Send clipboard" (a focused window must read it on Android 10+).
+            .addAction(if (peerViewer != null) PeerExtras.sendClipboardAction(this) else Notification.Action.Builder(null, "Record",
                 PendingIntent.getService(this, 4, Intent(this, ShareService::class.java).setAction(ACTION_RECORD), PendingIntent.FLAG_IMMUTABLE)).build())
             .setOngoing(true)
             .build()
