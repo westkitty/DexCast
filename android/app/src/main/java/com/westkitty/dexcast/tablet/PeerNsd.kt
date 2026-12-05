@@ -16,6 +16,8 @@ data class PeerDevice(val id: String, val name: String, val host: String, val po
  * Callbacks arrive on the main thread. Our own advertisement is filtered out by id.
  */
 class PeerNsd(context: Context, private val myId: String, private val myName: String,
+              /** v7: the receiver service advertises; the screen only looks for the other device. */
+              private val advertise: Boolean = true, private val discover: Boolean = true,
               private val onChange: (List<PeerDevice>) -> Unit) {
     private val nsd = context.getSystemService(Context.NSD_SERVICE) as NsdManager
     private val wifi = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
@@ -27,9 +29,17 @@ class PeerNsd(context: Context, private val myId: String, private val myName: St
     private var discovery: NsdManager.DiscoveryListener? = null
     private var registration: NsdManager.RegistrationListener? = null
 
+    private var started = false
+
     fun start(invitePort: Int) {
-        if (discovery != null) return
+        if (started) return
+        started = true
         multicast.acquire()
+        if (advertise) register(invitePort)
+        if (discover) discover()
+    }
+
+    private fun register(invitePort: Int) {
         val reg = object : NsdManager.RegistrationListener {
             override fun onServiceRegistered(i: NsdServiceInfo) {}
             override fun onRegistrationFailed(i: NsdServiceInfo, e: Int) { Log.w("DexPeer", "mDNS registration failed $e") }
@@ -44,6 +54,9 @@ class PeerNsd(context: Context, private val myId: String, private val myName: St
             setAttribute(PeerDefaults.ATTR_NAME, myName.take(PeerDefaults.MAX_NAME))
         }
         try { nsd.registerService(info, NsdManager.PROTOCOL_DNS_SD, reg); registration = reg } catch (e: Exception) { Log.w("DexPeer", "register", e) }
+    }
+
+    private fun discover() {
         val l = object : NsdManager.DiscoveryListener {
             override fun onDiscoveryStarted(serviceType: String) {}
             override fun onDiscoveryStopped(serviceType: String) {}
@@ -59,7 +72,7 @@ class PeerNsd(context: Context, private val myId: String, private val myName: St
     fun stop() {
         discovery?.let { try { nsd.stopServiceDiscovery(it) } catch (_: Exception) {} }
         registration?.let { try { nsd.unregisterService(it) } catch (_: Exception) {} }
-        discovery = null; registration = null
+        discovery = null; registration = null; started = false
         if (multicast.isHeld) multicast.release()
         found.clear(); toResolve.clear(); resolving = false
     }

@@ -256,3 +256,18 @@ One APK (0.6.0) for the Galaxy S21 and the Tab S9 Ultra. Either device can cast 
 - **Limits.** The receiver must have the Phone-and-tablet screen open (no background listener). Going to the
   background pauses watching; Reconnect resumes. One finger only (no pinch); no text typing from the receiver.
   Not tested on real devices from the build box.
+
+## DexCast v7 (worker A): always ready, full touch, typing
+
+- `PeerReceiverService` + `PeerReceiver`: the receiving session moved out of the screen into a foreground service
+  (type connectedDevice, small "Ready to receive" notification with Turn off / Stop). Switch: "Always ready to
+  receive" on the Phone-and-tablet screen; `PeerBootReceiver` starts it after boot or an app update.
+- Pop-up: with "Display over other apps" allowed the service opens the screen directly (Android's background
+  activity start exemption); otherwise a high-priority notification with a full-screen intent (full screen when
+  locked or off, a banner when in use; on Android 14+ only if full-screen notifications are allowed for DexCast).
+  The screen shows over the lock screen and wakes the display when opened this way.
+- Leaving the viewer (Back, Hide, Home) keeps the session; Stop (toolbar or notification) ends it.
+- `PeerGestureMapper` (receiver) / `MultiTouchPlanner` + `InputService.touch` (sender): live multi-stroke gestures.
+- `KeyCaptureView` + `TypingTranslator`: on-screen keyboard on the receiver, text into the sender's focused field.
+- Limits: battery savers (Samsung "Sleeping apps") can still stop the service, so the screen offers the
+  Unrestricted-battery setting; no raw key events through accessibility; not tested on real devices from the box.

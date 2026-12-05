@@ -71,7 +71,63 @@ class InputService : AccessibilityService() {
             is InputEvent.Scroll -> InputLogic.scrollGesture(e.x, e.y, e.dx, e.dy, w, h)?.let(::dispatch)
             is InputEvent.Text -> editFocused { cur, s, en -> TextEdit.insert(cur, s, en, e.text) }
             is InputEvent.Key -> key(e.key)
+            is InputEvent.Touch -> touch(e, w, h)
         }
+    }
+
+    // ------------------------------------------------------------ v7 multi-touch (pinch, two-finger scroll/drag)
+
+    private val multi = MultiTouchPlanner()
+    private val multiPrev = HashMap<Int, GestureDescription.StrokeDescription>()
+    /** The live chain was cancelled or rejected: replay the whole gesture when the fingers lift. */
+    private var multiBroken = false
+
+    private fun touch(e: InputEvent.Touch, w: Int, h: Int) {
+        if (e.phase == "cancel") { multi.reset(); multiPrev.clear(); multiBroken = false; return }
+        if (e.phase == "down") { stroke.cancel(); live.reset(); previous = null; multi.reset(); multiPrev.clear(); multiBroken = !liveEnabled }
+        val px = e.pointers.mapValues { (_, p) -> InputLogic.toPixels(p.first, p.second, w, h) }
+        val seg = multi.frame(px, SystemClock.uptimeMillis(), ended = e.phase == "up")
+        if (!multiBroken) seg?.let(::dispatchMulti)
+        if (e.phase == "up" && multiBroken) replayMulti()
+    }
+
+    private fun dispatchMulti(seg: MultiTouchPlanner.Segment) {
+        val b = GestureDescription.Builder()
+        val next = HashMap<Int, GestureDescription.StrokeDescription>()
+        try {
+            for (st in seg.strokes) {
+                val path = pathOf(st.points)
+                val prev = multiPrev[st.id]
+                val sd = if (st.continues && prev != null) prev.continueStroke(path, 0, st.durationMs, st.willContinue)
+                         else GestureDescription.StrokeDescription(path, 0, st.durationMs, st.willContinue)
+                b.addStroke(sd)
+                if (st.willContinue) next[st.id] = sd
+            }
+        } catch (ex: Exception) {
+            Log.w(TAG, "multi-touch segment rejected, replaying on release", ex)
+            multiBroken = true; multi.cancelled(); multiPrev.clear(); return
+        }
+        multiPrev.clear(); multiPrev.putAll(next)
+        val ok = dispatchGesture(b.build(), object : AccessibilityService.GestureResultCallback() {
+            override fun onCompleted(g: GestureDescription?) {
+                main.post { if (!multiBroken) multi.completed()?.let(::dispatchMulti); if (multi.finished()) { multi.reset(); multiPrev.clear() } }
+            }
+            override fun onCancelled(g: GestureDescription?) {
+                main.post { multiBroken = true; multi.cancelled(); multiPrev.clear() }
+            }
+        }, main)
+        if (!ok) { multiBroken = true; multi.cancelled(); multiPrev.clear() }
+    }
+
+    private fun replayMulti() {
+        val strokes = multi.takeReplay()
+        multiPrev.clear(); multiBroken = false
+        if (strokes.isEmpty()) return
+        val b = GestureDescription.Builder()
+        try {
+            strokes.forEach { b.addStroke(GestureDescription.StrokeDescription(pathOf(it.points), it.startMs, it.durationMs)) }
+            dispatchGesture(b.build(), null, null)
+        } catch (ex: Exception) { Log.w(TAG, "multi-touch replay rejected", ex) }
     }
 
     // ------------------------------------------------------------ live strokes

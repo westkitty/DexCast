@@ -248,6 +248,37 @@ The receiver sends one-finger `pointer` messages (down/move/up/cancel, 0..1 of t
 to one per 8 ms; a second finger cancels) and `key` back/home/recents. Audio is the 1.3 hello `audio` flag
 (Android playback capture: apps that opt out of capture stay silent).
 
+### 1.5 additions in DexCast v7 (worker A: always ready, full touch, typing)
+
+Still Android ↔ Android only; Mac protocol 1.4 is unchanged. The Android share server's `welcome.features` now
+also lists `multitouch` and `typing` (a Mac viewer stores the list and ignores names it doesn't know).
+
+**Multi-touch (feature `multitouch`, receiver → sender, peer viewers only).** One finger still uses 1.1 `pointer`.
+When a second finger lands the receiver sends `pointer` `cancel`, then the whole gesture as:
+
+```
+{"type":"touch","phase":"down"|"move"|"up"|"cancel","pointers":[{"id":0,"x":0.31,"y":0.52},{"id":1,"x":0.70,"y":0.49}]}
+```
+
+0..1 coordinates, at most 10 pointers, ids 0..31 unique. A pointer missing from a later frame has lifted; `up`
+lifts every remaining finger; `cancel` (empty list allowed) drops the gesture. Moves are thinned to one per 8 ms.
+The sender replays it live with `dispatchGesture`: one stroke per finger per segment, `continueStroke` for fingers
+already down, a fresh stroke for a new finger, `willContinue=false` for a lifted one, one segment in flight at a
+time. If the system cancels the chain, the whole gesture is replayed once at release (all strokes, original timing,
+under the 60 s / 10-stroke limits). Pinch, two-finger scroll and two-finger drag work this way. Malformed frames are
+dropped, and the 1.5 peer-control rule applies (dropped unless the sender's owner allowed control).
+
+**Typing (feature `typing`).** No new message: the receiver's keyboard sends 1.1 `text` and `key`
+(`backspace`, `enter`, `delete`, `tab`). Keyboards that compose a word send only the difference (backspaces back to
+the common prefix, then the new text). The sender writes text with `ACTION_SET_TEXT` on the focused field at the
+cursor; Enter is `ACTION_IME_ENTER`. Accessibility services can't inject raw key events, so apps that ignore both
+(some games, terminals) won't get typing.
+
+**Always ready (no wire change).** A small foreground service (`connectedDevice`) answers invites on 47120 and
+advertises `_dexpeer._tcp` whenever "Always ready" is on (also after boot), the Phone-and-tablet screen is open, or
+a receiving session is active. The session lives in the service, so leaving the viewer only detaches the picture
+(sound and the connection continue); a keyframe is requested when the picture comes back.
+
 ### Host stdin commands (DexCast.app → dexcast-tablet-host)
 
 One per line: `window <CGWindowID>`, `display`, `extend on|off`, `record on|off`, `forget`.
