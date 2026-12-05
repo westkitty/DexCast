@@ -133,6 +133,7 @@ class PeerReceiverService : Service() {
         when (s) {
             PeerReceiver.State.VIEWING -> b.setContentTitle("Showing $who").setContentText("Tap to see it")
                 .addAction(Notification.Action.Builder(null, "Stop", service(ACTION_STOP_SESSION, 13)).build())
+                .addAction(PeerExtras.sendClipboardAction(this))   // v7 B extras over the same peer link
             PeerReceiver.State.CONNECTING -> b.setContentTitle("Connecting to $who…")
                 .addAction(Notification.Action.Builder(null, "Stop", service(ACTION_STOP_SESSION, 13)).build())
             PeerReceiver.State.NEED_CODE -> b.setContentTitle("$who wants to cast").setContentText("Tap to type the code")
