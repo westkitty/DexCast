@@ -21,7 +21,16 @@
     <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
+    <!-- v7: see launcher apps' names and icons for the notification mute list (no permission prompt). -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+    </queries>
+
     <application
+        android:name=".DexApp"
         android:label="@string/app_name"
         android:icon="@mipmap/ic_launcher"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
@@ -78,6 +87,65 @@
                 <data android:mimeType="*/*" />
             </intent-filter>
         </activity>
+        <!-- v7 B (protocol 1.5 B): phone notifications on the tablet, clipboard/files, phone remote. -->
+        <activity
+            android:name=".RemoteActivity"
+            android:exported="false"
+            android:label="DexCast Remote"
+            android:screenOrientation="fullUser"
+            android:windowSoftInputMode="adjustResize"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|smallestScreenSize" />
+        <activity-alias
+            android:name=".RemoteLauncher"
+            android:targetActivity=".RemoteActivity"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher"
+            android:label="DexCast Remote">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+        <activity
+            android:name=".NotifySettingsActivity"
+            android:exported="false"
+            android:label="Phone notifications" />
+        <activity
+            android:name=".SendClipboardActivity"
+            android:exported="false"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:excludeFromRecents="true"
+            android:taskAffinity=""
+            android:noHistory="true" />
+        <activity
+            android:name=".SendToPeerActivity"
+            android:exported="true"
+            android:label="Send to my phone/tablet"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:excludeFromRecents="true">
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
+        </activity>
+        <receiver
+            android:name=".NotifActionReceiver"
+            android:exported="false" />
+        <service
+            android:name=".NotifForwarder"
+            android:exported="false"
+            android:label="DexCast: show phone notifications on the tablet"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
         <service
             android:name=".PeerReceiverService"
             android:exported="false"

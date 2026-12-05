@@ -31,10 +31,10 @@ class InputService : AccessibilityService() {
     private var liveBroken = false
     private var lastLiveDown = 0L
 
-    override fun onServiceConnected() { instance = this }
+    override fun onServiceConnected() { instance = this; RemoteHost.attach(this) }   // v7: phone remote listener
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
     override fun onInterrupt() {}
-    override fun onDestroy() { if (instance === this) instance = null; super.onDestroy() }
+    override fun onDestroy() { RemoteHost.detach(this); if (instance === this) instance = null; super.onDestroy() }
 
     private fun screenSize(): Pair<Int, Int> {
         val b = (getSystemService(WINDOW_SERVICE) as WindowManager).currentWindowMetrics.bounds

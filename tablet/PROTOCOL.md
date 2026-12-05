@@ -279,6 +279,49 @@ advertises `_dexpeer._tcp` whenever "Always ready" is on (also after boot), the 
 a receiving session is active. The session lives in the service, so leaving the viewer only detaches the picture
 (sound and the connection continue); a keyframe is requested when the picture comes back.
 
+### B: DexCast v7 extras (notifications, clipboard/files, remote)
+
+All on the existing authenticated 1.5 control channel unless noted. Nothing here changes 1.4 (Mac) traffic.
+
+**Feature flags.** The peer `hello` may carry `peerFeatures: ["notify","clip-sync","peer-files","remote"]`; the
+peer `welcome` adds the same names to `features`. A side only sends a message family the other side listed.
+
+**Notifications (phone → tablet; tablet → phone for replies and dismissals).**
+
+| type | fields | direction |
+|---|---|---|
+| `notif-post` | `key` (≤256, no control chars), `pkg`, `app` (≤80), `title` (≤200), `text` (≤1000), `canReply`, `when` (ms), optional `icon` (PNG base64 ≤24 000 chars) | phone → tablet |
+| `notif-remove` | `key` | phone → tablet (cleared on the phone) |
+| `notif-dismiss` | `key` | tablet → phone (swiped away on the tablet) |
+| `notif-reply` | `key`, `text` (≤2000) | tablet → phone; sent with the notification's RemoteInput |
+
+Only sent when the phone owner turned on "Phone notifications" in DexCast *and* granted Android Notification access.
+Muted apps, DexCast's own, ongoing and group-summary notifications are never sent. On connect the phone sends
+its newest 20.
+
+**Clipboard.** 1.3 `clipboard {text}` both ways. Android 10+ only lets the focused app read the clipboard, so
+the sender reads it when a DexCast window gains focus or when "Send clipboard" is tapped (toolbar or notification
+action). The receiver writes it to its own clipboard. Echo of the text just received is suppressed.
+
+**Files.** 1.3 `file-begin` / `file-chunk` / `file-end` / `file-result`, unchanged (32 KiB chunks, SHA-256),
+now in both peer directions. Sources: share sheet ("Send to my phone/tablet"), the "Send file" button, or a drop
+onto the viewer. Saved to Downloads/DexCast.
+
+**Remote (phone as touchpad and keyboard).** A *separate* TCP connection, not the casting channel.
+
+- Tablet: listens on TCP **47121**, advertised as **`_dexremote._tcp`**, only while "Let a phone control this
+  tablet" is on and the DexCast input Accessibility service is running.
+- Mac: the existing host port (`_dexmirror._tcp`); the Mac keeps the remote in its own trust slot
+  (`remote-trust.json`) and never replaces the tablet's session or `host-trust.json`.
+- Hello: `{"type":"hello","hello":{"proto":5,"remote":true,"name","peerId","pairCode"|"deviceToken",...}}`.
+  Pairing is the same 6-digit code then a lasting token. A host without this update answers
+  `Unsupported protocol 5`; the phone then says the device needs the DexCast update.
+- Welcome: the normal welcome with `session 0`, `codec "none"`, the screen size and `features: ["remote"]`.
+- Messages after welcome (phone → host): `pad {dx,dy}` (pixels, each clamped to ±2000), `pad-click {button:
+  "left"|"right", phase: "click"|"down"|"up"}`, 1.0 `wheel {x,y,dx,dy,stream:0}`, 1.3 `text {text}`,
+  1.3 `key {key}` (adds `escape`, `space`, `undo`), `ping`, `revoke`. Anything else is ignored.
+- One remote at a time; a new one replaces the old.
+
 ### Host stdin commands (DexCast.app → dexcast-tablet-host)
 
 One per line: `window <CGWindowID>`, `display`, `extend on|off`, `record on|off`, `forget`.

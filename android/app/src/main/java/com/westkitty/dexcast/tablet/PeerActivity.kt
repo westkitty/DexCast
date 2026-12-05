@@ -153,6 +153,27 @@ class PeerActivity : Activity() {
         render()
     }
 
+    /** v7 B: clipboard sync happens when DexCast is in front (Android 10+ blocks background clipboard reads). */
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) PeerExtras.syncOnFocus(this)
+    }
+
+    /** v7 B: the extra features, as small buttons under the main one. */
+    private fun addExtrasButtons() {
+        val other = PeerExtras.connectedTo
+        if (other != null) {
+            form.addView(smallButton("📋 Send clipboard to $other") {
+                android.widget.Toast.makeText(this, PeerExtras.sendClipboardNow(this), android.widget.Toast.LENGTH_SHORT).show()
+            }, full())
+            form.addView(smallButton("📎 Send a file to $other") { pickFileToSend() }, full())
+        }
+        form.addView(smallButton("🔔 Phone notifications on the other device") { startActivity(Intent(this, NotifySettingsActivity::class.java)) }, full())
+        form.addView(smallButton("🖱 Remote: touchpad and keyboard") { startActivity(Intent(this, RemoteActivity::class.java)) }, full())
+    }
+
+    private fun pickFileToSend() = startActivity(Intent(this, SendToPeerActivity::class.java).setAction(SendToPeerActivity.ACTION_PICK_FILE))
+
     override fun onStop() {
         // Leaving the viewer does not end the session (v7): only the picture is detached. Stop is a button.
         main.removeCallbacks(tick)
@@ -302,6 +323,7 @@ class PeerActivity : Activity() {
         form.addView(label(if (ready) "This $kind shows the other device's screen by itself when it casts, even when DexCast is closed."
             else "To watch the other device here: keep this screen open (or turn on Always ready) and press Cast on the other one.", 18f, SOFT)
             .apply { setPadding(0, dp(24), 0, 0) })
+        addExtrasButtons()
     }
 
     /** What still stops the picture from popping up by itself, each with a one-tap fix. */
@@ -477,6 +499,9 @@ class PeerActivity : Activity() {
             prefs.edit().putBoolean("sound", Control.macAudio).apply()
             refreshToolbar()
         }
+        // v7 B: clipboard and files to the device being watched (drop files on the picture works too).
+        tool("📋 Send clipboard") { android.widget.Toast.makeText(this, PeerExtras.sendClipboardNow(this), android.widget.Toast.LENGTH_SHORT).show() }
+        tool("📎 Send file") { pickFileToSend() }
         toolbarNote = TextView(this).apply { setTextColor(NOTE); setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f); setPadding(dp(8), 0, dp(8), 0) }
         bar.addView(toolbarNote)
         videoBox.addView(HorizontalScrollView(this).apply { addView(bar) },
@@ -489,6 +514,7 @@ class PeerActivity : Activity() {
             override fun surfaceDestroyed(h: SurfaceHolder) { surfaceReady = false; releaseDecoder() }
         })
         surface.setOnTouchListener { v, ev -> onVideoTouch(v, ev); true }
+        surface.setOnDragListener(PeerExtras.dropListener(this))   // v7 B
         frame.addView(surface, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER))
         keys = KeyCaptureView(this) { msgs -> msgs.forEach { PeerReceiver.send(it) } }
         frame.addView(keys, FrameLayout.LayoutParams(1, 1))
