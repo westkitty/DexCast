@@ -3,6 +3,8 @@ package com.westkitty.dexcast.tablet
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.NotificationManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
@@ -15,15 +17,21 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.provider.Settings
 import android.text.InputType
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.view.inputmethod.BaseInputConnection
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputConnection
+import android.view.inputmethod.InputMethodManager
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
@@ -34,13 +42,12 @@ import android.widget.TextView
 import org.json.JSONObject
 
 /**
- * DexCast v6 "Phone and tablet": cast this screen to the other Android device, or watch it.
- * Sender = the existing ShareService/ShareServer. Receiver = the existing HostConnection + VideoDecoder.
- * One big button per screen; big text.
+ * DexCast "Phone and tablet": cast this screen to the other Android device, or watch it.
+ * Sender = the existing ShareService/ShareServer. Receiver = PeerReceiver (in PeerReceiverService), which
+ * keeps running when this screen closes (v7). One big button per screen; big text.
  */
 class PeerActivity : Activity() {
     private enum class Screen { HOME, CODE, VIEWING, LOST }
-    private data class Source(val id: String, val name: String, val host: String, val port: Int)
 
     private val main = Handler(Looper.getMainLooper())
     private val prefs by lazy { getSharedPreferences(PREFS, MODE_PRIVATE) }
@@ -55,11 +62,12 @@ class PeerActivity : Activity() {
     private lateinit var videoBox: LinearLayout
     private lateinit var surface: AspectSurfaceView
     private lateinit var toolbarNote: TextView
+    private lateinit var keys: KeyCaptureView
     private var touchButton: Button? = null
     private var soundButton: Button? = null
+    private var keyboardButton: Button? = null
     private val keyButtons = ArrayList<Button>()
     private var screen = Screen.HOME
-    private var codeField: EditText? = null
 
     // ---- sender state
     private var nsd: PeerNsd? = null
@@ -70,29 +78,13 @@ class PeerActivity : Activity() {
     private var lastReply: PeerReply? = null
     private var senderNote = ""
 
-    // ---- receiver state
-    private var link: PeerLinkServer? = null
-    private var linkNote = ""
-    @Volatile private var source: Source? = null
-    private var conn: HostConnection? = null
-    @Volatile private var connGen = 0
-    private var welcome: Welcome? = null
-    private var videoW = 0
-    private var videoH = 0
-    private val reassembler = Reassembler(0)
+    // ---- receiver view state (the session itself lives in PeerReceiver)
     @Volatile private var decoder: VideoDecoder? = null
     private var surfaceReady = false
-    private val reconnect = ReconnectPolicy()
-    private var lostReason = ""
-    private var codeNote = ""
-    private val touch = PeerTouchMapper()
-    @Volatile private var remoteControlOn = false
+    private val gestures = PeerGestureMapper()
     private var localTouch = true
-    private var lastKeyframeAsk = 0L
-    @Volatile private var framesDelivered = 0
-    private var lastLost = 0
     private var wifiLock: WifiManager.WifiLock? = null
-    private var savedMacAudio = true
+    private val receiverObserver: () -> Unit = { syncFromReceiver() }
 
     private val tick = object : Runnable {
         override fun run() {
@@ -102,31 +94,57 @@ class PeerActivity : Activity() {
         }
     }
 
+    private val sink = object : PeerReceiver.VideoSink {
+        override fun onFrame(f: Reassembler.Frame) {
+            val dec = decoder
+            if (dec != null && !dec.submit(f)) main.post { releaseDecoder(); ensureDecoder() }
+        }
+        override fun onFormat(codec: String, width: Int, height: Int) {
+            main.post {
+                surface.aspect = width.toDouble() / height
+                releaseDecoder(); ensureDecoder()
+            }
+        }
+    }
+
     // ------------------------------------------------------------------ lifecycle
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        myId = prefs.getString("myId", null)?.takeIf { PeerId.isValid(it) } ?: PeerId.generate().also { prefs.edit().putString("myId", it).apply() }
+        PeerReceiver.init(this)
+        myId = PeerReceiver.myId()
         localTouch = prefs.getBoolean("touch", true)
-        savedMacAudio = Control.macAudio
         Control.macAudio = prefs.getBoolean("sound", true)
         root = FrameLayout(this).apply { setBackgroundColor(BG) }
-        panel = ScrollView(this)
+        // v7.2: stay awake while this screen is open, so this device keeps answering while you set up the other one.
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        panel = ScrollView(this).apply { fitsSystemWindows = true }   // Android 15 draws edge to edge
         form = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(28), dp(28), dp(28), dp(28)) }
         panel.addView(form, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         root.addView(panel, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         buildVideo()
         setContentView(root)
-        render()
+        handleIncoming(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); setIntent(intent); handleIncoming(intent) }
+
+    /** Opened by the receiver service for an incoming cast: show over the lock screen and wake the display. */
+    private fun handleIncoming(i: Intent?) {
+        if (i?.getBooleanExtra(EXTRA_INCOMING, false) != true) return
+        setShowWhenLocked(true)
+        setTurnScreenOn(true)
     }
 
     override fun onStart() {
         super.onStart()
-        val l = PeerLinkServer({ inv, addr -> onInvite(inv, addr.hostAddress ?: "") })
-        linkNote = try { l.start(); link = l; "" } catch (e: Exception) {
-            "This $kind can't receive right now (port ${PeerDefaults.INVITE_PORT} is busy). Close other DexCast windows and reopen this one."
-        }
-        nsd = PeerNsd(this, myId, myName) { list -> peers = list; if (screen == Screen.HOME) render() }.also { it.start(PeerDefaults.INVITE_PORT) }
+        visible = true
+        PeerReceiverService.refresh(this)     // the service answers invites while this screen is open
+        nsd = PeerNsd(this, myId, myName, advertise = false, discover = true) { list -> peers = list; if (screen == Screen.HOME) render() }
+            .also { it.start(PeerDefaults.INVITE_PORT) }
+        PeerReceiver.observe(receiverObserver)
+        PeerReceiver.attach(sink)
+        syncFromReceiver()
         main.post(tick)
     }
 
@@ -137,30 +155,77 @@ class PeerActivity : Activity() {
         render()
     }
 
-    override fun onStop() {
-        main.removeCallbacks(tick)
-        nsd?.stop(); nsd = null
-        link?.stop(); link = null
-        if (conn != null || screen == Screen.VIEWING) {
-            stopViewing()
-            lostReason = "Paused because DexCast went to the background."
-            show(Screen.LOST)
-        }
-        super.onStop()
+    /** v7 B: clipboard sync happens when DexCast is in front (Android 10+ blocks background clipboard reads). */
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) PeerExtras.syncOnFocus(this)
     }
 
-    override fun onDestroy() {
-        Control.macAudio = savedMacAudio
-        super.onDestroy()
+    /** v7 B: the extra features, as small buttons under the main one. */
+    private fun addExtrasButtons() {
+        val other = PeerExtras.connectedTo
+        if (other != null) {
+            form.addView(smallButton("📋 Send clipboard to $other") {
+                android.widget.Toast.makeText(this, PeerExtras.sendClipboardNow(this), android.widget.Toast.LENGTH_SHORT).show()
+            }, full())
+            form.addView(smallButton("📎 Send a file to $other") { pickFileToSend() }, full())
+        }
+        form.addView(smallButton("🔔 Phone notifications on the other device") { startActivity(Intent(this, NotifySettingsActivity::class.java)) }, full())
+        form.addView(smallButton("🖱 Remote: touchpad and keyboard") { startActivity(Intent(this, RemoteActivity::class.java)) }, full())
+    }
+
+    private fun pickFileToSend() = startActivity(Intent(this, SendToPeerActivity::class.java).setAction(SendToPeerActivity.ACTION_PICK_FILE))
+
+    override fun onStop() {
+        // Leaving the viewer does not end the session (v7): only the picture is detached. Stop is a button.
+        main.removeCallbacks(tick)
+        nsd?.stop(); nsd = null
+        PeerReceiver.detach(sink)
+        PeerReceiver.unobserve(receiverObserver)
+        releaseDecoder()
+        visible = false
+        closedAt = android.os.SystemClock.elapsedRealtime()
+        PeerReceiverService.refresh(this)
+        super.onStop()
     }
 
     @Deprecated("Back press is handled per screen")
     override fun onBackPressed() {
         when (screen) {
-            Screen.VIEWING -> { stopViewing(); show(Screen.HOME) }
-            Screen.CODE, Screen.LOST -> { source = null; show(Screen.HOME) }
+            // Back from the picture leaves it running in the background (notification has Stop).
+            Screen.VIEWING -> moveTaskToBack(true)
+            Screen.CODE, Screen.LOST -> PeerReceiver.stop()
             Screen.HOME -> @Suppress("DEPRECATION") super.onBackPressed()
         }
+    }
+
+    /** Main thread: mirror the receiver's state into the visible screen. */
+    private fun syncFromReceiver() {
+        val want = when (PeerReceiver.state) {
+            PeerReceiver.State.IDLE -> Screen.HOME
+            PeerReceiver.State.NEED_CODE -> Screen.CODE
+            PeerReceiver.State.CONNECTING, PeerReceiver.State.LOST -> Screen.LOST
+            PeerReceiver.State.VIEWING -> Screen.VIEWING
+        }
+        if (want == Screen.VIEWING) enterViewing() else leaveViewing()
+        if (want != screen || want != Screen.VIEWING) { screen = want; render() } else refreshToolbar()
+    }
+
+    private fun enterViewing() {
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        if (wifiLock == null) {
+            val wm = applicationContext.getSystemService(WIFI_SERVICE) as WifiManager
+            val wifiMode = if (Build.VERSION.SDK_INT >= 29) WifiManager.WIFI_MODE_FULL_LOW_LATENCY else WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            wifiLock = wm.createWifiLock(wifiMode, "dexcast-peer").apply { acquire() }
+        }
+        if (PeerReceiver.videoW > 0) surface.aspect = PeerReceiver.videoW.toDouble() / PeerReceiver.videoH
+        ensureDecoder()
+    }
+
+    private fun leaveViewing() {
+        wifiLock?.let { if (it.isHeld) it.release() }; wifiLock = null
+        gestures.reset()
+        hideKeyboard()
     }
 
     // ------------------------------------------------------------------ small UI helpers
@@ -184,9 +249,38 @@ class PeerActivity : Activity() {
     }
     private fun full() = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(14) }
 
-    private fun show(s: Screen) { screen = s; render() }
+    private fun target(): PeerDevice? = peers.firstOrNull { it.id == targetId } ?: manualPeer?.takeIf { it.id == targetId }
+        ?: peers.firstOrNull() ?: manualPeer
 
-    private fun target(): PeerDevice? = peers.firstOrNull { it.id == targetId } ?: peers.firstOrNull()
+    /** v7.2: typed-in address when Wi-Fi search can't see the other device (mDNS blocked on some routers). */
+    private var manualPeer: PeerDevice? = null
+
+    private fun askAddress() {
+        val f = EditText(this).apply {
+            hint = "e.g. 192.168.1.23"; inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            setText(prefs.getString("manualHost", "")); setTextSize(TypedValue.COMPLEX_UNIT_SP, 24f)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Other device's address")
+            .setMessage("On the other device open DexCast → Phone ↔ Tablet. Its address is shown at the bottom (\"This device's address\").")
+            .setView(f)
+            .setPositiveButton("Use it") { _, _ ->
+                val hp = HostAddress.parse(f.text.toString(), PeerDefaults.INVITE_PORT)
+                if (hp == null) { senderNote = "That address doesn't look right."; render(); return@setPositiveButton }
+                prefs.edit().putString("manualHost", f.text.toString().trim()).apply()
+                manualPeer = PeerDevice("manual-" + hp.first.filter { it.isLetterOrDigit() }.lowercase(), hp.first, hp.first, hp.second)
+                targetId = manualPeer!!.id; senderNote = ""; render()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun localAddresses(): List<String> = try {
+        java.net.NetworkInterface.getNetworkInterfaces().toList().filter { it.isUp && !it.isLoopback }
+            .flatMap { it.inetAddresses.toList() }
+            .filter { it is java.net.Inet4Address && isLanAddress(it) }
+            .mapNotNull { it.hostAddress }
+    } catch (_: Exception) { emptyList() }
 
     // ------------------------------------------------------------------ screens
 
@@ -214,7 +308,7 @@ class PeerActivity : Activity() {
             casting && lastReply?.accepted == true && lastReply?.paired == false -> "On ${t?.name ?: "the other device"}, type this code:"
             casting -> "Sharing is on. Waiting for ${t?.name ?: "the other device"} to show it."
             t != null -> "Found ${t.name}."
-            else -> "Looking for your other device…\nOn it, open DexCast Phone ↔ Tablet.\nBoth must be on the same Wi-Fi."
+            else -> "Looking for your other device…\nOn it, open DexCast Phone ↔ Tablet (or turn on Always ready there).\nBoth must be on the same Wi-Fi."
         }
         form.addView(label(status, 24f, if (t != null || casting) GOOD else NOTE))
         if (casting && watching == null && lastReply?.paired == false && ShareService.pairCode.isNotEmpty())
@@ -234,7 +328,7 @@ class PeerActivity : Activity() {
         }
         form.addView(primary, full())
         if (senderNote.isNotEmpty()) form.addView(label(senderNote, 20f, NOTE))
-        if (linkNote.isNotEmpty()) form.addView(label(linkNote, 20f, NOTE))
+        if (PeerReceiverService.note.isNotEmpty()) form.addView(label(PeerReceiverService.note, 20f, NOTE))
 
         // Secondary, smaller.
         if (casting && watching == null) form.addView(smallButton("Send to ${t?.name ?: "the other device"} again") { sendInvite() }, full())
@@ -252,39 +346,92 @@ class PeerActivity : Activity() {
         form.addView(smallButton(controlText) { onControlButton() }, full())
         if (allowed && !InputService.enabled)
             form.addView(label("Turn on \"DexCast input\" in Accessibility. If the switch is grey, open App info → ⋮ → Allow restricted settings first.", 18f, SOFT))
-        form.addView(label("To watch the other device here: keep this screen open and press Cast on the other one.", 18f, SOFT).apply { setPadding(0, dp(24), 0, 0) })
+
+        // v7: always ready to receive.
+        val ready = PeerReceiverService.alwaysReady(this)
+        form.addView(smallButton(if (ready) "Always ready to receive: On" else "Always ready to receive: Off") { toggleAlwaysReady() }, full())
+        if (ready) readyHints().forEach { (text, action) ->
+            form.addView(label(text, 18f, NOTE))
+            form.addView(smallButton("Fix this") { action() }, full())
+        }
+        if (!casting) form.addView(smallButton(if (t == null) "Can't find it? Type its address" else "Use a different address") { askAddress() }, full())
+        NsdProblems.text().takeIf { it.isNotEmpty() }?.let { form.addView(label(it, 18f, NOTE)) }
+        form.addView(label("This $kind's address: " + localAddresses().joinToString(", ").ifEmpty { "not on Wi-Fi?" }, 20f, CODE_COLOR))
+        form.addView(label(if (ready) "This $kind shows the other device's screen by itself when it casts, even when DexCast is closed."
+            else "To watch the other device here: keep this screen open (or turn on Always ready) and press Cast on the other one.", 18f, SOFT)
+            .apply { setPadding(0, dp(24), 0, 0) })
+        addExtrasButtons()
+    }
+
+    /** What still stops the picture from popping up by itself, each with a one-tap fix. */
+    private fun readyHints(): List<Pair<String, () -> Unit>> {
+        val out = ArrayList<Pair<String, () -> Unit>>()
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
+            out += "Allow notifications so DexCast can show the other screen." to { requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_PERMS) }
+        val nm = getSystemService(NotificationManager::class.java)
+        if (!Settings.canDrawOverlays(this) && Build.VERSION.SDK_INT >= 34 && !nm.canUseFullScreenIntent())
+            out += "Allow full-screen notifications (or \"Display over other apps\") so the picture can pop up." to {
+                try { startActivity(Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT, Uri.parse("package:$packageName"))) }
+                catch (_: Exception) { openOverlaySettings() }
+            }
+        val pm = getSystemService(PowerManager::class.java)
+        if (!pm.isIgnoringBatteryOptimizations(packageName))
+            out += "Let DexCast run in the background so Android doesn't put it to sleep (Battery → Unrestricted)." to {
+                try {
+                    @Suppress("BatteryLife")
+                    startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName")))
+                } catch (_: Exception) { startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))) }
+            }
+        return out
+    }
+
+    private fun toggleAlwaysReady() {
+        val on = !PeerReceiverService.alwaysReady(this)
+        if (on && Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_PERMS)
+        PeerReceiverService.setAlwaysReady(this, on)
+        render()
+    }
+
+    private fun openOverlaySettings() {
+        try { startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))) }
+        catch (_: Exception) { startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))) }
     }
 
     private fun renderCode() {
-        val s = source
+        val s = PeerReceiver.source
         val name = s?.name ?: "The other device"
         form.addView(label("$name wants to show its screen", 32f).apply { typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL) })
-        form.addView(label(codeNote.ifEmpty { "Type the 6-digit code shown on $name. You only do this once." }, 22f, if (codeNote.isEmpty()) SOFT else NOTE))
+        val note = PeerReceiver.codeNote
+        form.addView(label(note.ifEmpty { "Type the 6-digit code shown on $name. You only do this once." }, 22f, if (note.isEmpty()) SOFT else NOTE))
         val f = EditText(this).apply {
             hint = "6-digit code"; inputType = InputType.TYPE_CLASS_NUMBER; setTextSize(TypedValue.COMPLEX_UNIT_SP, 40f)
             setTextColor(Color.WHITE); setHintTextColor(Color.GRAY); typeface = Typeface.MONOSPACE; gravity = Gravity.CENTER
             minHeight = dp(88); background = rounded(FIELD)
         }
-        codeField = f
         form.addView(f, full())
+        val err = label("", 20f, NOTE)
         form.addView(bigButton("Connect") {
             val code = f.text.toString().trim()
-            if (!HostAddress.validPairCode(code)) { codeNote = "The code is 6 numbers. Try again."; render(); return@bigButton }
-            codeNote = ""
-            startViewing(code)
+            if (!HostAddress.validPairCode(code)) { err.text = "The code is 6 numbers. Try again."; return@bigButton }
+            PeerReceiver.connectWithCode(code)
         }, full())
-        form.addView(smallButton("Not now") { source = null; show(Screen.HOME) }, full())
+        form.addView(err)
+        form.addView(smallButton("Not now") { PeerReceiver.stop() }, full())
     }
 
     private fun renderLost() {
-        val name = source?.name ?: "the other device"
-        form.addView(label("Lost $name", 32f).apply { typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL) })
-        if (lostReason.isNotEmpty()) form.addView(label(lostReason, 22f, NOTE))
-        form.addView(bigButton("Reconnect") { reconnect.reset(); startViewing(null) }.apply {
-            isEnabled = source != null; alpha = if (isEnabled) 1f else 0.5f
-        }, full())
-        form.addView(label("If that doesn't work, press Cast again on $name.", 18f, SOFT))
-        form.addView(smallButton("Back") { source = null; show(Screen.HOME) }, full())
+        val name = PeerReceiver.source?.name ?: "the other device"
+        val connecting = PeerReceiver.state == PeerReceiver.State.CONNECTING
+        form.addView(label(if (connecting) "Connecting to $name…" else "Lost $name", 32f).apply { typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL) })
+        if (PeerReceiver.lostReason.isNotEmpty() && !connecting) form.addView(label(PeerReceiver.lostReason, 22f, NOTE))
+        if (!connecting) {
+            form.addView(bigButton("Reconnect") { PeerReceiver.reconnectNow() }.apply {
+                isEnabled = PeerReceiver.source != null; alpha = if (isEnabled) 1f else 0.5f
+            }, full())
+            form.addView(label("If that doesn't work, press Cast again on $name.", 18f, SOFT))
+        }
+        form.addView(smallButton(if (connecting) "Cancel" else "Back") { PeerReceiver.stop() }, full())
     }
 
     // ------------------------------------------------------------------ sender
@@ -299,10 +446,23 @@ class PeerActivity : Activity() {
         // Audio: Android's playback capture needs this permission. It records what this device plays, never the microphone.
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
             wanted += Manifest.permission.RECORD_AUDIO
-        if (wanted.isNotEmpty()) requestPermissions(wanted.toTypedArray(), REQ_PERMS)
+        // v7.2: one system dialog at a time (permission prompt, then the capture prompt).
+        if (wanted.isNotEmpty()) { castAfterPermissions = true; requestPermissions(wanted.toTypedArray(), REQ_PERMS); return }
+        askCapture()
+    }
+
+    private var castAfterPermissions = false
+
+    private fun askCapture() {
         val mpm = getSystemService(MediaProjectionManager::class.java)
         @Suppress("DEPRECATION")
         startActivityForResult(mpm.createScreenCaptureIntent(), REQ_CAPTURE)
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_PERMS && castAfterPermissions) { castAfterPermissions = false; if (!ShareService.running) askCapture() }
+        render()
     }
 
     @Deprecated("Activity result API is not used in this dependency-free app")
@@ -313,7 +473,8 @@ class PeerActivity : Activity() {
         if (resultCode != RESULT_OK || data == null) { senderNote = "Screen capture wasn't allowed. Press Cast and choose Start."; render(); return }
         startForegroundService(Intent(this, ShareService::class.java)
             .putExtra(ShareService.EXTRA_RESULT_CODE, resultCode)
-            .putExtra(ShareService.EXTRA_DATA, data))
+            .putExtra(ShareService.EXTRA_DATA, data)
+            .putExtra(ShareService.EXTRA_FOR_PEER, true))
         senderNote = "Starting…"
         pendingInvite = true
         render()
@@ -328,14 +489,14 @@ class PeerActivity : Activity() {
         render()
         val invite = PeerInvite(myId, cleanPeerName(myName) ?: "Android", ShareDefaults.CONTROL_PORT)
         Thread {
-            val r = try { PeerLinkClient.invite(t.host, t.port, invite) } catch (e: Exception) { null }
+            var err: String? = null
+            val r = try { PeerLinkClient.invite(t.host, t.port, invite) } catch (e: Exception) { err = e.message ?: e.javaClass.simpleName; null }
             main.post {
                 inviting = false
                 lastReply = r
                 senderNote = when {
-                    r == null -> "${t.name} didn't answer. Open DexCast Phone ↔ Tablet on it, then press \"Send again\"."
+                    r == null -> "${t.name} (${t.host}) didn't answer: $err.\nOn it, open DexCast → Phone ↔ Tablet and keep that screen on, then press \"Send again\"."
                     !r.accepted -> "${t.name} said: ${r.reason ?: "not now"}"
-                    r.paired -> ""
                     else -> ""
                 }
                 render()
@@ -351,8 +512,8 @@ class PeerActivity : Activity() {
         }
         AlertDialog.Builder(this)
             .setTitle("Let $other control this $kind?")
-            .setMessage("While you cast, taps and swipes on $other will work here too.\n\n" +
-                "Android calls this an Accessibility permission. DexCast only uses it to do the taps the other screen sends, " +
+            .setMessage("While you cast, taps, swipes, pinches and typing on $other will work here too.\n\n" +
+                "Android calls this an Accessibility permission. DexCast only uses it to do the taps and typing the other screen sends, " +
                 "and only while you are casting.\n\nYou can turn it off here any time. This is optional: casting works without it.")
             .setPositiveButton("Allow") { _, _ ->
                 ShareService.setPeerControlAllowed(this, true)
@@ -368,139 +529,7 @@ class PeerActivity : Activity() {
         catch (_: Exception) { startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))) }
     }
 
-    // ------------------------------------------------------------------ receiver
-
-    /** Invite-server thread. Accept unless we're already watching a different device. */
-    private fun onInvite(inv: PeerInvite, fromHost: String): PeerReply {
-        val cur = source
-        if (conn != null && cur != null && cur.id != inv.id) return PeerReply.busy(myName, "already showing ${cur.name}")
-        if (fromHost.isEmpty()) return PeerReply(false, reason = "no address")
-        val paired = tokens().get(inv.id) != null
-        main.post {
-            // Connect back to the address the invite came from, never to an address it names.
-            source = Source(inv.id, inv.name, fromHost, inv.port)
-            reconnect.reset()
-            if (paired) startViewing(null) else { codeNote = ""; show(Screen.CODE) }
-        }
-        return PeerReply(true, paired, cleanPeerName(myName) ?: "Android")
-    }
-
-    private fun tokens() = PeerTokens(prefs.getString("tokens", null))
-    private fun saveToken(id: String, token: String) {
-        val t = tokens(); t.put(id, token); prefs.edit().putString("tokens", t.serialize()).apply()
-    }
-    private fun dropToken(id: String) {
-        val t = tokens(); t.remove(id); prefs.edit().putString("tokens", t.serialize()).apply()
-    }
-
-    private fun startViewing(code: String?) {
-        val s = source ?: return
-        val token = tokens().get(s.id)
-        if (token == null && code == null) { codeNote = ""; show(Screen.CODE); return }
-        conn?.close("Replaced", ReconnectPolicy.Cause.USER)
-        val gen = ++connGen
-        reassembler.reset()
-        remoteControlOn = false
-        val c = HostConnection(s.host, s.port, code ?: "", myName, 4096, 4096, 120, false, Listener(gen, s.id),
-            token = token, proto = Proto14.HELLO_PROTO, wake = false, autoQuality = true,
-            helloExtras = JSONObject().put(PeerDefaults.HELLO_PEER, true).put(PeerDefaults.HELLO_PEER_ID, myId),
-            who = s.name)
-        conn = c
-        lostReason = "Connecting to ${s.name}…"
-        if (screen != Screen.VIEWING) show(Screen.LOST)
-        c.start()
-    }
-
-    private fun stopViewing() {
-        connGen++
-        conn?.close("Closed", ReconnectPolicy.Cause.USER)
-        conn = null
-        main.removeCallbacks(reconnectRun)
-        main.removeCallbacks(statsTick)
-        releaseDecoder()
-        welcome = null
-        touch.reset()
-        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        wifiLock?.let { if (it.isHeld) it.release() }; wifiLock = null
-    }
-
-    private val reconnectRun = Runnable { startViewing(null) }
-
-    private inner class Listener(private val gen: Int, private val peerId: String) : HostConnection.Listener {
-        private fun current() = gen == connGen
-        override fun onWelcome(w: Welcome) { if (current()) main.post { if (current()) handleWelcome(w) } }
-        override fun onState(both: Boolean, stream: Int) {}
-        override fun onPacket(data: ByteArray, len: Int, arrivalUs: Long) { if (current()) handlePacket(data, len) }
-        override fun onClosed(reason: String, cause: ReconnectPolicy.Cause) {
-            if (current()) main.post { if (current()) handleClosed(reason, cause) }
-        }
-        override fun onTrust(token: String?, mac: String?, mode: String?, features: Set<String>) {
-            if (current() && token != null) saveToken(peerId, token)
-        }
-        override fun onControl(o: JSONObject) {
-            if (!current()) return
-            PeerControl.parse(o)?.let { on -> remoteControlOn = on; main.post { if (current()) refreshToolbar() } }
-            if (o.optString("type") == "size") {
-                val w = o.optInt("width", 0); val h = o.optInt("height", 0)
-                if (w > 0 && h > 0) main.post { if (current()) onSize(w, h) }
-            }
-        }
-    }
-
-    private fun handleWelcome(w: Welcome) {
-        welcome = w
-        reconnect.onConnected()
-        val d = w.displays.firstOrNull()
-        videoW = d?.width ?: 1080; videoH = d?.height ?: 1920
-        surface.aspect = videoW.toDouble() / videoH
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        if (wifiLock == null) {
-            val wm = applicationContext.getSystemService(WIFI_SERVICE) as WifiManager
-            wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "dexcast-peer").apply { acquire() }
-        }
-        show(Screen.VIEWING)
-        ensureDecoder()
-        main.removeCallbacks(statsTick); main.post(statsTick)
-    }
-
-    /** The sender rotated or changed quality: new picture size, so a new decoder. */
-    private fun onSize(w: Int, h: Int) {
-        if (w == videoW && h == videoH) return
-        videoW = w; videoH = h
-        surface.aspect = w.toDouble() / h
-        releaseDecoder()
-        ensureDecoder()
-    }
-
-    private fun handleClosed(reason: String, cause: ReconnectPolicy.Cause) {
-        conn = null
-        val s = source
-        main.removeCallbacks(statsTick)
-        releaseDecoder()
-        welcome = null
-        if (cause == ReconnectPolicy.Cause.USER) return
-        if (cause == ReconnectPolicy.Cause.REJECTED && s != null) {
-            when {
-                reason == "unknown device" -> { dropToken(s.id); codeNote = "${s.name} doesn't know this $kind any more. Type the code shown on it." }
-                reason.startsWith("wrong pairing code") -> codeNote = "That code didn't match. Look at ${s.name} and try again."
-                reason.startsWith("too many") -> codeNote = "Too many wrong codes. Wait 30 seconds, then try again."
-                else -> { lostReason = "${s.name} said: $reason"; show(Screen.LOST); return }
-            }
-            show(Screen.CODE); return
-        }
-        val delay = reconnect.nextDelayMs(cause)
-        if (delay != null && s != null && tokens().get(s.id) != null) {
-            lostReason = "$reason. Trying again…"
-            if (screen != Screen.VIEWING) show(Screen.LOST) else refreshToolbar()
-            main.postDelayed(reconnectRun, delay)
-            return
-        }
-        lostReason = reason
-        stopViewing()
-        show(Screen.LOST)
-    }
-
-    // ------------------------------------------------------------------ video + touch
+    // ------------------------------------------------------------------ video, touch, keyboard
 
     private fun buildVideo() {
         videoBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(Color.BLACK); visibility = View.GONE }
@@ -510,12 +539,21 @@ class PeerActivity : Activity() {
             background = rounded(BUTTON); minHeight = dp(52); setPadding(dp(14), 0, dp(14), 0)
             setOnClickListener { onClick() }
         }.also { bar.addView(it, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(8) }) }
-        tool("✕ Close") { stopViewing(); source = null; show(Screen.HOME) }
+        tool("✕ Stop") { PeerReceiver.stop() }
+        tool("⤓ Hide") { moveTaskToBack(true) }
         keyButtons += tool("◀ Back") { sendKey("back") }
         keyButtons += tool("● Home") { sendKey("home") }
         keyButtons += tool("▤ Apps") { sendKey("recents") }
+        keyboardButton = tool("⌨ Keyboard") { toggleKeyboard() }.also { keyButtons += it }
         touchButton = tool("Touch") { localTouch = !localTouch; prefs.edit().putBoolean("touch", localTouch).apply(); refreshToolbar() }
-        soundButton = tool("Sound") { toggleSound() }
+        soundButton = tool("Sound") {
+            PeerReceiver.setSound(!Control.macAudio)
+            prefs.edit().putBoolean("sound", Control.macAudio).apply()
+            refreshToolbar()
+        }
+        // v7 B: clipboard and files to the device being watched (drop files on the picture works too).
+        tool("📋 Send clipboard") { android.widget.Toast.makeText(this, PeerExtras.sendClipboardNow(this), android.widget.Toast.LENGTH_SHORT).show() }
+        tool("📎 Send file") { pickFileToSend() }
         toolbarNote = TextView(this).apply { setTextColor(NOTE); setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f); setPadding(dp(8), 0, dp(8), 0) }
         bar.addView(toolbarNote)
         videoBox.addView(HorizontalScrollView(this).apply { addView(bar) },
@@ -528,56 +566,70 @@ class PeerActivity : Activity() {
             override fun surfaceDestroyed(h: SurfaceHolder) { surfaceReady = false; releaseDecoder() }
         })
         surface.setOnTouchListener { v, ev -> onVideoTouch(v, ev); true }
+        surface.setOnDragListener(PeerExtras.dropListener(this))   // v7 B
         frame.addView(surface, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER))
+        keys = KeyCaptureView(this) { msgs -> msgs.forEach { PeerReceiver.send(it) } }
+        frame.addView(keys, FrameLayout.LayoutParams(1, 1))
         videoBox.addView(frame, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         root.addView(videoBox, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
     }
 
+    private fun canControl() = PeerReceiver.remoteControlOn && localTouch
+
     private fun refreshToolbar() {
-        val name = source?.name ?: "the other device"
-        val canControl = remoteControlOn && localTouch
+        val name = PeerReceiver.source?.name ?: "the other device"
         touchButton?.text = if (localTouch) "Touch: On" else "Touch: Off"
         soundButton?.text = if (Control.macAudio) "Sound: On" else "Sound: Off"
-        keyButtons.forEach { it.visibility = if (canControl) View.VISIBLE else View.GONE }
+        keyButtons.forEach { it.visibility = if (canControl()) View.VISIBLE else View.GONE }
+        keyboardButton?.visibility = if (canControl() && PeerReceiver.has(MultiTouch.TYPING)) View.VISIBLE else View.GONE
+        if (!canControl()) hideKeyboard()
         toolbarNote.text = when {
-            lostReason.endsWith("Trying again…") && conn != null && welcome == null -> lostReason
-            localTouch && !remoteControlOn -> "Watching only. To control $name, turn it on there."
+            PeerReceiver.lostReason.endsWith("Trying again…") -> PeerReceiver.lostReason
+            localTouch && !PeerReceiver.remoteControlOn -> "Watching only. To control $name, turn it on there."
             else -> ""
         }
     }
 
-    private fun sendKey(k: String) { if (remoteControlOn) conn?.sendRaw(ShareControl.key(k)) }
+    private fun sendKey(k: String) { if (PeerReceiver.remoteControlOn) PeerReceiver.send(ShareControl.key(k)) }
 
-    private fun toggleSound() {
-        Control.macAudio = !Control.macAudio
-        prefs.edit().putBoolean("sound", Control.macAudio).apply()
-        conn?.sendRaw(Control13.audio(Control.macAudio))
-        refreshToolbar()
+    private fun toggleKeyboard() {
+        val imm = getSystemService(InputMethodManager::class.java)
+        if (keys.showing) hideKeyboard()
+        else { keys.requestFocus(); imm.showSoftInput(keys, 0); keys.showing = true }
+        keyboardButton?.text = if (keys.showing) "⌨ Hide keyboard" else "⌨ Keyboard"
+    }
+
+    private fun hideKeyboard() {
+        if (!::keys.isInitialized || !keys.showing) return
+        getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(keys.windowToken, 0)
+        keys.showing = false; keys.reset()
+        keyboardButton?.text = "⌨ Keyboard"
     }
 
     private fun onVideoTouch(v: View, ev: MotionEvent) {
-        val c = conn ?: return
-        if (!localTouch || !remoteControlOn) return
+        if (!canControl()) return
         val action = when (ev.actionMasked) {
             MotionEvent.ACTION_DOWN -> "down"
             MotionEvent.ACTION_MOVE -> "move"
             MotionEvent.ACTION_UP -> "up"
             MotionEvent.ACTION_CANCEL -> "cancel"
-            MotionEvent.ACTION_POINTER_DOWN -> "second-down"
+            MotionEvent.ACTION_POINTER_DOWN -> "pointer-down"
+            MotionEvent.ACTION_POINTER_UP -> "pointer-up"
             else -> return
         }
-        touch.map(action, ev.getX(0), ev.getY(0), v.width, v.height, ev.eventTime)?.let { c.sendRaw(it) }
+        val pts = LinkedHashMap<Int, Pair<Float, Float>>()
+        for (i in 0 until ev.pointerCount) pts[ev.getPointerId(i)] = ev.getX(i) to ev.getY(i)
+        val lift = if (ev.actionMasked == MotionEvent.ACTION_POINTER_UP || ev.actionMasked == MotionEvent.ACTION_UP) ev.getPointerId(ev.actionIndex) else null
+        gestures.map(action, pts, lift, v.width, v.height, ev.eventTime, PeerReceiver.has(MultiTouch.FEATURE)).forEach { PeerReceiver.send(it) }
     }
 
     private fun ensureDecoder() {
-        val w = welcome ?: return
-        if (!surfaceReady || decoder != null) return
-        val dec = VideoDecoder(surface.holder.surface, w.codec, videoW.coerceAtLeast(64), videoH.coerceAtLeast(64)) { _, _, _, _ -> }
+        if (!surfaceReady || decoder != null || PeerReceiver.state != PeerReceiver.State.VIEWING || PeerReceiver.videoW <= 0) return
+        val dec = VideoDecoder(surface.holder.surface, PeerReceiver.codec, PeerReceiver.videoW.coerceAtLeast(64), PeerReceiver.videoH.coerceAtLeast(64)) { _, _, _, _ -> }
         try {
             dec.start()
             decoder = dec
-            reassembler.reset()
-            conn?.requestKeyframe(0)
+            PeerReceiver.wantKeyframe()
         } catch (e: Exception) {
             toolbarNote.text = "Video decoder failed: ${e.message}"
         }
@@ -585,37 +637,13 @@ class PeerActivity : Activity() {
 
     private fun releaseDecoder() { decoder?.release(); decoder = null }
 
-    /** Network thread. */
-    private fun handlePacket(data: ByteArray, len: Int) {
-        if (len < Wire.HEADER_SIZE || (data[4].toInt() and 0xFF) != 0) return
-        for (ev in reassembler.push(data, len)) when (ev) {
-            is Reassembler.Event.Delivered -> {
-                framesDelivered++
-                val dec = decoder
-                if (dec != null && !dec.submit(ev.frame)) main.post { releaseDecoder(); ensureDecoder() }
-            }
-            is Reassembler.Event.NeedKeyframe -> {
-                val now = System.nanoTime()
-                if (now - lastKeyframeAsk > 150_000_000L) { lastKeyframeAsk = now; conn?.requestKeyframe(0) }
-            }
-        }
-    }
-
-    /** Feeds the sender's auto quality with what actually arrives here. */
-    private val statsTick = object : Runnable {
-        override fun run() {
-            val c = conn ?: return
-            val frames = framesDelivered; framesDelivered = 0
-            val lost = reassembler.framesLost
-            val newLost = (lost - lastLost).coerceAtLeast(0); lastLost = lost
-            val lossPct = if (frames + newLost > 0) 100.0 * newLost / (frames + newLost) else 0.0
-            c.sendIf("stats", Control13.stats(frames * 2.0, c.clock.lastRttUs?.let { it / 2000.0 }, lossPct))
-            main.postDelayed(this, 500)
-        }
-    }
-
     companion object {
         const val PREFS = "dexcast-peer"
+        const val EXTRA_INCOMING = "incoming"
+        /** True while this screen is on screen (the receiver service uses it). */
+        @Volatile var visible = false
+        /** v7.2: elapsedRealtime when this screen last closed (0 = never), for the receiver's grace period. */
+        @Volatile var closedAt = 0L
         private const val REQ_CAPTURE = 61
         private const val REQ_PERMS = 62
         private val BG = Color.rgb(16, 18, 24)
@@ -627,5 +655,49 @@ class PeerActivity : Activity() {
         private val NOTE = Color.rgb(255, 200, 110)
         private val SOFT = Color.rgb(190, 190, 190)
         private val CODE_COLOR = Color.rgb(0, 220, 255)
+    }
+}
+
+/**
+ * v7: an invisible view that owns the soft keyboard while watching. Whatever the keyboard types is
+ * turned into `text` / `key` messages (TypingTranslator) and sent to the other device, where the
+ * accessibility service writes it into the focused field.
+ */
+class KeyCaptureView(context: Context, private val out: (List<JSONObject>) -> Unit) : View(context) {
+    private val t = TypingTranslator()
+    var showing = false
+
+    init { isFocusable = true; isFocusableInTouchMode = true }
+
+    fun reset() = t.reset()
+    override fun onCheckIsTextEditor() = true
+
+    override fun onCreateInputConnection(info: EditorInfo): InputConnection {
+        info.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+        info.imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_FULLSCREEN or EditorInfo.IME_ACTION_NONE
+        return object : BaseInputConnection(this, false) {
+            override fun commitText(text: CharSequence, newCursorPosition: Int): Boolean {
+                val s = text.toString()
+                out(if (s == "\n") t.enter() else t.commit(s)); return true
+            }
+            override fun setComposingText(text: CharSequence, newCursorPosition: Int): Boolean { out(t.setComposing(text.toString())); return true }
+            override fun finishComposingText(): Boolean { t.finishComposing(); return true }
+            override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean { out(t.deleteBefore(beforeLength)); return true }
+            override fun performEditorAction(actionCode: Int): Boolean { out(t.enter()); return true }
+            override fun sendKeyEvent(event: KeyEvent): Boolean {
+                if (event.action != KeyEvent.ACTION_DOWN) return true
+                when (event.keyCode) {
+                    KeyEvent.KEYCODE_DEL -> out(t.deleteBefore(1))
+                    KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> out(t.enter())
+                    KeyEvent.KEYCODE_FORWARD_DEL -> out(listOf(ShareControl.key("delete")))
+                    KeyEvent.KEYCODE_TAB -> out(listOf(ShareControl.key("tab")))
+                    else -> {
+                        val c = event.unicodeChar
+                        if (c != 0) out(t.commit(String(Character.toChars(c))))
+                    }
+                }
+                return true
+            }
+        }
     }
 }

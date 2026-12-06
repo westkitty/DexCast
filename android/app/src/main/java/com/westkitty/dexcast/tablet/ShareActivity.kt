@@ -139,10 +139,21 @@ class ShareActivity : Activity() {
         // v4 audio: AudioPlaybackCapture needs RECORD_AUDIO (it captures what the tablet plays, not the microphone).
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
             wanted += Manifest.permission.RECORD_AUDIO
-        if (wanted.isNotEmpty()) requestPermissions(wanted.toTypedArray(), REQ_NOTIFY)
+        // v7.2: one system dialog at a time. Launching the capture prompt while the permission prompt is
+        // opening made one of them get dropped/cancelled on a fresh install.
+        if (wanted.isNotEmpty()) { requestPermissions(wanted.toTypedArray(), REQ_NOTIFY); return }
+        askCapture()
+    }
+
+    private fun askCapture() {
         val mpm = getSystemService(MediaProjectionManager::class.java)
         @Suppress("DEPRECATION")
         startActivityForResult(mpm.createScreenCaptureIntent(), REQ_CAPTURE)
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_NOTIFY && !ShareService.running) askCapture()   // capture works either way
     }
 
     @Deprecated("Activity result API is not used in this dependency-free app")

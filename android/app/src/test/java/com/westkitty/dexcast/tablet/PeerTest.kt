@@ -183,6 +183,13 @@ class PeerShareEndToEndTest {
         helloExtras = JSONObject().put(PeerDefaults.HELLO_PEER, true).put(PeerDefaults.HELLO_PEER_ID, PeerId.generate()),
         who = "SM-X910")
 
+    /** The server sends welcome before it calls its trust listener, so wait briefly for the listener. */
+    private fun <T> settle(get: () -> T?): T? {
+        val end = System.currentTimeMillis() + 3000
+        while (get() == null && System.currentTimeMillis() < end) Thread.sleep(10)
+        return get()
+    }
+
     private fun keyframe(n: Int): ByteArray {
         // Annex B: SPS-ish start (HEVC VPS type 32) then filler bytes.
         val b = ByteArray(n) { (it * 31 + 7).toByte() }
@@ -203,7 +210,7 @@ class PeerShareEndToEndTest {
                 val d = DataInputStream(c.getInputStream()); val b = ByteArray(d.readInt()); d.readFully(b)
                 Control.parseWelcome(JSONObject(String(b))).trust!!
             }
-            assertEquals(macToken, sender.macTrusted)
+            assertEquals(macToken, settle { sender.macTrusted })
 
             // The phone pairs with the code.
             val rx = Receiver()
@@ -212,7 +219,7 @@ class PeerShareEndToEndTest {
             assertTrue("welcome", rx.welcome.await(5, TimeUnit.SECONDS))
             assertEquals(2960, rx.w!!.displays.single().width)
             assertNotNull(rx.token)
-            assertEquals(rx.token, sender.peerTrusted)
+            assertEquals(rx.token, settle { sender.peerTrusted })
             // (The Mac's earlier visit is in the queue first.)
             var named: String? = null
             while (named != "SM-G991U") named = sender.viewers.poll(3, TimeUnit.SECONDS) ?: break

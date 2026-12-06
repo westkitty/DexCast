@@ -53,6 +53,16 @@ class HostConnection(
         fun onControl(o: JSONObject) {}
     }
 
+    /** v7 B: this is a phone<->tablet viewer (hello has peer:true), so notifications/clipboard/files ride on it. */
+    private val isPeer = helloExtras?.optBoolean(PeerDefaults.HELLO_PEER, false) == true
+    private val peerLink = object : PeerLink {
+        override val peerName get() = who
+        override val peerFeatures get() = features
+        override fun send(o: JSONObject): Boolean { if (closed) return false; this@HostConnection.send(o); return true }
+        override fun sendFile(name: String, size: Long, open: () -> InputStream): Boolean =
+            FileSend.send(name, size, open, ::sendAndWait) != null
+    }
+
     /** What the Mac said it supports (welcome.features). Empty for v3 Macs. */
     @Volatile var features: Set<String> = emptySet(); private set
     fun has(f: String) = f in features
@@ -79,6 +89,7 @@ class HostConnection(
         try { tcpVideo?.close() } catch (_: Exception) {}
         try { audio.close() } catch (_: Exception) {}
         sender.shutdown()
+        if (isPeer) PeerBus.detach(peerLink)
         listener.onClosed(reason, cause)
     }
 
@@ -90,6 +101,14 @@ class HostConnection(
     fun requestKeyframe(stream: Int) = send(Control.keyframe(stream))
 
     private val sender = java.util.concurrent.Executors.newSingleThreadExecutor()
+
+    /** v7 B: write one message and wait until it's on the socket (file chunks: back-pressure, no queue build-up). */
+    fun sendAndWait(o: JSONObject): Boolean {
+        val out = controlOut ?: return false
+        if (closed) return false
+        val bytes = Control.frame(o)
+        return try { sender.submit { out.write(bytes); out.flush() }.get(); true } catch (e: Exception) { close("Connection lost"); false }
+    }
 
     private fun send(o: JSONObject) {
         val out = controlOut ?: return
@@ -139,6 +158,7 @@ class HostConnection(
                 if (autoQuality) put("quality", "auto")
             }
             helloExtras?.let { x -> for (k in x.keys()) put(k, x.get(k)) }
+            if (isPeer && !has(ProtoB.HELLO_PEER_FEATURES)) put(ProtoB.HELLO_PEER_FEATURES, org.json.JSONArray(ProtoB.PEER_FEATURES))
         }
         controlOut!!.write(Control.frame(hello))
         controlOut!!.flush()
@@ -161,6 +181,7 @@ class HostConnection(
                 listener.onTrust(w.trust, inner.optString("mac", "").ifEmpty { null }, inner.optString("mode", "").ifEmpty { null }, features)
                 control?.soTimeout = 3_000
                 listener.onWelcome(w)
+                if (isPeer) PeerBus.attach(peerLink)
                 if (usb) thread("dexcast-tcp-video") { runTcpVideo(w) } else thread("dexcast-udp-video") { runUdp(w) }
                 thread("dexcast-ping") {
                     while (!closed) {
@@ -177,7 +198,7 @@ class HostConnection(
                 listener.onRestart(why)
                 close(why, ReconnectPolicy.Cause.NETWORK)
             }
-            else -> listener.onControl(o)
+            else -> if (!(isPeer && o.optString("type") in ProtoB.PEER_BUS_TYPES && PeerBus.incoming(o, peerLink))) listener.onControl(o)
         }
     }
 

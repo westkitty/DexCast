@@ -4,6 +4,7 @@ import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.media.MediaFormat
+import android.os.Build
 import android.util.Log
 import android.view.Surface
 import java.util.concurrent.ConcurrentHashMap
@@ -70,7 +71,7 @@ class VideoDecoder(
 
     fun start() {
         val f = MediaFormat.createVideoFormat(mime, maxWidth, maxHeight)
-        f.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+        if (Build.VERSION.SDK_INT >= 30) f.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
         f.setInteger(MediaFormat.KEY_PRIORITY, 0)               // 0 = realtime
         f.setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
         f.setInteger(MediaFormat.KEY_MAX_WIDTH, maxWidth)       // adaptive playback: the screen
@@ -172,10 +173,11 @@ class VideoDecoder(
         fun pickDecoderName(mime: String): String? = try {
             val all = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.filter { info ->
                 !info.isEncoder && info.supportedTypes.any { it.equals(mime, ignoreCase = true) } &&
-                    info.isHardwareAccelerated && !info.isAlias
+                    (Build.VERSION.SDK_INT < 29 || (info.isHardwareAccelerated && !info.isAlias))
             }
             fun lowLatency(i: MediaCodecInfo) = try {
-                i.getCapabilitiesForType(mime).isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency)
+                Build.VERSION.SDK_INT >= 30 &&
+                    i.getCapabilitiesForType(mime).isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency)
             } catch (_: Exception) { false }
             (all.firstOrNull { it.name.contains("low_latency") }
                 ?: all.firstOrNull { lowLatency(it) }

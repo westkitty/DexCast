@@ -196,3 +196,45 @@ object PeerLinkClient {
         }
     }
 }
+
+/** v7.2: receiver -> sender "I pressed Stop": the sender ends the cast (capture, overlay, notification) right away. */
+object PeerStop {
+    const val TYPE = "cast-stop"
+    fun message(): JSONObject = JSONObject().put("type", TYPE)
+    fun isStop(o: JSONObject) = o.optString("type") == TYPE
+}
+
+/**
+ * v7.2: when a cast that was started for a phone/tablet ends by itself. The Mac share keeps waiting after a
+ * drop (the Mac can re-attach), but a phone/tablet cast must not leave capture + the floating bar running.
+ */
+object CastLifecycle {
+    /** Viewer gone this long (network blip, reconnect) and still no viewer: stop. */
+    const val DROP_GRACE_MS = 20_000L
+    /** Started for a phone/tablet but nobody connected at all: stop. */
+    const val NO_VIEWER_MS = 180_000L
+
+    sealed class Action {
+        object None : Action()
+        object CancelPendingStop : Action()
+        data class StopAfter(val ms: Long) : Action()
+        object StopNow : Action()
+    }
+
+    /** A viewer joined or left. [forPeer]: this share was started from the Phone-and-tablet screen. */
+    fun onViewerChanged(forPeer: Boolean, viewerName: String?, viewerIsPeer: Boolean): Action = when {
+        viewerName != null -> Action.CancelPendingStop
+        forPeer -> Action.StopAfter(DROP_GRACE_MS)
+        else -> Action.None
+    }
+
+    fun onStarted(forPeer: Boolean): Action = if (forPeer) Action.StopAfter(NO_VIEWER_MS) else Action.None
+    fun onCastStop(viewerIsPeer: Boolean): Action = if (viewerIsPeer) Action.StopNow else Action.None
+}
+
+/** v7.2: prefer an IPv4 LAN address (Android 14+ mDNS can list IPv6 link-local first). */
+fun preferredLanAddress(addresses: List<InetAddress>): InetAddress? =
+    addresses.firstOrNull { it is java.net.Inet4Address && isLanAddress(it) }
+        ?: addresses.firstOrNull { it is java.net.Inet4Address }
+        ?: addresses.firstOrNull { isLanAddress(it) }
+        ?: addresses.firstOrNull()

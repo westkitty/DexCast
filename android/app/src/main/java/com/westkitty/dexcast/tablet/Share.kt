@@ -57,6 +57,8 @@ sealed class InputEvent {
     data class Scroll(val x: Float, val y: Float, val dx: Float, val dy: Float) : InputEvent()
     data class Text(val text: String) : InputEvent()
     data class Key(val key: String) : InputEvent()
+    /** v7 (1.5, Android viewers only): several fingers at once, 0..1 coordinates keyed by pointer id. */
+    data class Touch(val phase: String, val pointers: Map<Int, Pair<Float, Float>>) : InputEvent()
 }
 
 object ShareControl {
@@ -124,6 +126,7 @@ object ShareControl {
         }
         "text" -> o.optString("text", "").takeIf { it.isNotEmpty() && o.has("text") }?.let { InputEvent.Text(it.take(MAX_TEXT)) }
         "key" -> o.optString("key").takeIf { it in KEYS }?.let { InputEvent.Key(it) }
+        "touch" -> MultiTouch.parse(o)
         else -> null
     }
 }

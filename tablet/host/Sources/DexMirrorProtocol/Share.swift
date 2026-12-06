@@ -240,3 +240,43 @@ public enum ViewerTrustFile {
         try? save(TrustedTablet(token: tok, host: ip, bonjour: b, name: n))
     }
 }
+
+
+/// What a person typed in the Mac's "Tablet IP" box. Pure so it is unit tested.
+/// The tablet's share server is on 47110; 47100-47102 are the Mac's own "Cast to Tablet" ports, so a pasted
+/// "10.0.0.5:47100" (the address the tablet's Mac box wants) must not send the viewer to the wrong port.
+public enum ViewerHostInput {
+    public enum Result: Equatable {
+        case automatic
+        case host(String, port: UInt16?)
+        case ownAddress(String)
+        case invalid
+    }
+    public static let macHostPorts: Set<UInt16> = [47100, 47101, 47102]
+
+    public static func parse(_ raw: String, ownAddresses: Set<String>) -> Result {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.isEmpty { return .automatic }
+        var host = s
+        var port: UInt16?
+        if s.hasPrefix("[") {
+            guard let end = s.firstIndex(of: "]") else { return .invalid }
+            host = String(s[s.index(after: s.startIndex)..<end])
+            let rest = s[s.index(after: end)...]
+            if !rest.isEmpty {
+                guard rest.hasPrefix(":"), let p = UInt16(rest.dropFirst()) else { return .invalid }
+                port = p
+            }
+        } else if s.filter({ $0 == ":" }).count == 1 {
+            let parts = s.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+            host = String(parts[0])
+            guard let p = UInt16(parts[1]) else { return .invalid }
+            port = p
+        }
+        host = host.trimmingCharacters(in: .whitespaces)
+        if host.isEmpty { return .invalid }
+        if ownAddresses.contains(host.lowercased()) { return .ownAddress(host) }
+        if let p = port, macHostPorts.contains(p) || p == 0 { port = nil }
+        return .host(host, port: port)
+    }
+}

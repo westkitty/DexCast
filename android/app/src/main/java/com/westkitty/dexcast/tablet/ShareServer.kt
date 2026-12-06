@@ -51,6 +51,8 @@ class ShareServer(
         // v6 (protocol 1.5): an Android receiver paired / revoked (the Mac uses onTrusted / onForgotten).
         fun onPeerTrusted(token: String, issuedNew: Boolean) {}
         fun onPeerForgotten() {}
+        /** v7.2: the phone/tablet viewer pressed Stop. */
+        fun onCastStop() {}
     }
 
     /** Storage for files from the Mac (MediaStore Downloads/DexCast on the device, a temp dir in tests). */
@@ -73,6 +75,15 @@ class ShareServer(
         @Volatile var videoTarget: SocketAddress? = null
         @Volatile var wantsAudio = false
         val files = HashMap<String, Pair<FileReceiver, Incoming>>()
+        /** v7 B: this viewer as a PeerLink (Android viewers only), so notifications/clipboard/files can use it. */
+        var link: PeerLink? = null
+    }
+
+    /** v7 B: the share server's end of a phone<->tablet link. */
+    private inner class ServerLink(private val v: Viewer, override val peerFeatures: Set<String>) : PeerLink {
+        override val peerName get() = v.name
+        override fun send(o: JSONObject): Boolean = if (viewer !== v) false else try { this@ShareServer.send(v.out, o); true } catch (_: Exception) { false }
+        override fun sendFile(name: String, size: Long, open: () -> InputStream): Boolean = viewer === v && this@ShareServer.sendFile(name, size, open)
     }
 
     private val rng = SecureRandom()
@@ -181,7 +192,10 @@ class ShareServer(
                     listener.onFileFailed(entry.first.name, e.message ?: "failed")
                 }
             }
-            "file-result" -> listener.onFileSent(o.optString("name", id), o.optBoolean("ok"), o.optString("reason").ifEmpty { null })
+            "file-result" -> {
+                v.link?.let { PeerBus.incoming(o, it) }   // v7 B: tell the phone/tablet UI how the send went
+                listener.onFileSent(o.optString("name", id), o.optBoolean("ok"), o.optString("reason").ifEmpty { null })
+            }
         }
     }
 
@@ -264,7 +278,9 @@ class ShareServer(
                                     val old = viewer
                                     viewer = v; me = v
                                     if (old != null && old.socket !== s) try { old.socket.close() } catch (_: Exception) {}
-                                    send(out, ShareControl.welcome(v.token, boundUdpPort, codec, fps, screenName, width, height, r.token, Proto14.SHARE_FEATURES))
+                                    send(out, ShareControl.welcome(v.token, boundUdpPort, codec, fps, screenName, width, height, r.token,
+                                        if (isPeer) Proto14.SHARE_FEATURES + ProtoB.PEER_FEATURES else Proto14.SHARE_FEATURES))
+                                    if (isPeer) ServerLink(v, ProtoB.features(h.optJSONArray(ProtoB.HELLO_PEER_FEATURES))).let { l -> v.link = l; PeerBus.attach(l) }
                                     if (isPeer) listener.onPeerTrusted(r.token, r.issuedNew) else listener.onTrusted(r.token, r.issuedNew)
                                     listener.onViewerChanged(v.name)
                                     listener.onAudioWanted(v.wantsAudio)
@@ -289,14 +305,20 @@ class ShareServer(
                             else { trust.forget(); listener.onForgotten() }
                             return
                         }
+                        PeerStop.TYPE -> if (me != null && viewer === me && me!!.isPeer) { listener.onCastStop(); return }
                         "ping" -> send(out, ShareControl.pong(o.optLong("t"), System.nanoTime() / 1000))
                         "keyframe" -> if (me != null) listener.onKeyframeRequested()
                         "quality" -> if (me != null && viewer === me) {
                             if (Control14.isAuto(o)) listener.onAutoQuality(true)
                             else { listener.onAutoQuality(false); QualityPreset.parse(o.optString("preset"))?.let(listener::onQuality) }
                         }
-                        "clipboard" -> if (me != null && viewer === me) o.optString("text").takeIf { o.has("text") }
-                            ?.let { listener.onClipboard(it.take(Control13.MAX_CLIPBOARD)) }
+                        "clipboard" -> if (me != null && viewer === me) {
+                            // v7 B: a phone/tablet's clipboard goes through the peer bus (echo-free sync); the Mac's as before.
+                            val l = me!!.link
+                            if (l == null || !PeerBus.incoming(o, l))
+                                o.optString("text").takeIf { o.has("text") }?.let { listener.onClipboard(it.take(Control13.MAX_CLIPBOARD)) }
+                        }
+                        "notif-post", "notif-remove", "notif-reply", "notif-dismiss" -> if (me != null && viewer === me) me!!.link?.let { PeerBus.incoming(o, it) }
                         "stats" -> if (me != null && viewer === me) listener.onViewerStats(Control13.parseStats(o))
                         "audio" -> if (me != null && viewer === me) { me!!.wantsAudio = o.optBoolean("on", true); listener.onAudioWanted(me!!.wantsAudio) }
                         "file-begin", "file-chunk", "file-end", "file-result" -> if (me != null && viewer === me) handleFile(me!!, o)
@@ -315,6 +337,7 @@ class ShareServer(
         val cur = viewer ?: return
         if (v != null && cur !== v) return
         viewer = null
+        cur.link?.let { PeerBus.detach(it) }
         synchronized(cur.files) { cur.files.values.forEach { try { it.second.abort() } catch (_: Exception) {} }; cur.files.clear() }
         try { cur.socket.close() } catch (_: Exception) {}
         listener.onViewerChanged(null)

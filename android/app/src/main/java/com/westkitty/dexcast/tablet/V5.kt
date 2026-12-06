@@ -14,7 +14,9 @@ import kotlin.math.sin
 object Proto14 {
     const val HELLO_PROTO = 4
     /** What this app, as the screen *sender* (tablet -> Mac), offers in its welcome. */
-    val SHARE_FEATURES = Proto13.FEATURES + listOf("autotune", "record")
+    val SHARE_FEATURES = Proto13.FEATURES + listOf("autotune", "record") +
+        // v7 (1.5): Android receivers may send multi-finger `touch` and use the keyboard. Macs ignore unknown features.
+        listOf(MultiTouch.FEATURE, MultiTouch.TYPING)
     /** What this app, as the *viewer* of the Mac, can use. */
     val VIEWER_FEATURES = Proto13.FEATURES + listOf("input", "pen", "gestures", "wake", "extend", "window", "autotune", "record")
 }

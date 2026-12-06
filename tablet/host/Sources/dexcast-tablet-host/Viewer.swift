@@ -129,56 +129,91 @@ final class ViewerSession {
     init(opts: ViewerOptions, decoder: ViewerDecoder) {
         self.opts = opts
         self.decoder = decoder
-        self.lastKnownIP = opts.host
+        self.lastKnownIP = nil
+        switch ViewerHostInput.parse(opts.host ?? "", ownAddresses: Self.localAddresses()) {
+        case .host(let h, let p):
+            hostTarget = (h, p ?? opts.port); lastKnownIP = h
+        case .ownAddress(let a):
+            Status.emit(["event": "error", "message": "\(a) is this Mac's own address. Leave the Tablet IP blank (DexCast finds the tablet itself) or type the address shown on the tablet."])
+        case .invalid:
+            Status.emit(["event": "error", "message": "That Tablet IP doesn't look right. Leave it blank, or type something like 192.168.1.23."])
+        case .automatic:
+            break
+        }
         decoder.onNeedKeyframe = { [weak self] in self?.queue.async { self?.askKeyframe() } }
     }
 
     func start() { queue.async { self.begin() } }
 
+    /// What to connect to when a tablet address was typed (or remembered). Nil = find it with Bonjour.
+    private var hostTarget: (host: String, port: UInt16)?
+    private var triedBonjour = false
+    private var gotReady = false
+
     private func begin() {
         guard !stopped else { return }
         generation += 1
-        if let h = opts.host {
-            connect(to: .hostPort(host: NWEndpoint.Host(h), port: NWEndpoint.Port(rawValue: opts.port)!))
-        } else {
-            title("looking for the tablet on this Wi-Fi…")
-            Status.emit(["event": "viewer-browsing"])
-            let b = NWBrowser(for: .bonjour(type: ShareDefaults.serviceType, domain: nil), using: .tcp)
-            browser = b
+        gotReady = false
+        if !triedBonjour, let t = hostTarget {
+            connect(to: .hostPort(host: NWEndpoint.Host(t.host), port: NWEndpoint.Port(rawValue: t.port)!))
+            // A stale or wrong address must not leave the Mac on "Connecting" forever: after 6 s look for the
+            // tablet with Bonjour instead (it follows the tablet if its address changed).
             let gen = generation
-            b.browseResultsChangedHandler = { [weak self] results, _ in
-                guard let self = self, gen == self.generation, self.control == nil else { return }
-                let want = self.opts.bonjourName
-                let chosen: NWBrowser.Result? = {
-                    if !want.isEmpty {
-                        if let m = results.first(where: {
-                            if case .service(let name, _, _, _) = $0.endpoint { return name == want || name.contains(want) }
-                            return false
-                        }) { return m }
-                    }
-                    return results.first
-                }()
-                guard let r = chosen else { return }
-                self.browser?.cancel(); self.browser = nil
-                if case .service(let name, _, _, _) = r.endpoint {
-                    self.tabletName = name
-                    ViewerTrustFile.remember(bonjour: name)
-                    Status.emit(["event": "viewer-resolved", "bonjour": name])
-                }
-                self.connect(to: r.endpoint)
+            queue.asyncAfter(deadline: .now() + 6) { [weak self] in
+                guard let self = self, gen == self.generation, !self.gotReady, !self.stopped else { return }
+                Status.emit(["event": "viewer-fallback", "host": t.host, "reason": "no answer from \(t.host):\(t.port) in 6 s; searching with Bonjour"])
+                self.triedBonjour = true
+                self.control?.cancel(); self.control = nil
+                self.begin()
             }
-            b.start(queue: queue)
-            queue.asyncAfter(deadline: .now() + 8) { [weak self] in
-                guard let self = self, gen == self.generation, self.control == nil else { return }
-                self.browser?.cancel(); self.browser = nil
-                switch ViewerPolicy.afterBrowseTimeout(lastKnownIP: self.lastKnownIP) {
-                case .fallback(let ip):
-                    Status.emit(["event": "viewer-fallback", "host": ip, "reason": "bonjour-timeout"])
-                    self.title("Bonjour timed out — trying last address \(ip)")
-                    self.connect(to: .hostPort(host: NWEndpoint.Host(ip), port: NWEndpoint.Port(rawValue: self.opts.port)!))
-                default:
-                    self.title("no tablet found — type its IP address in DexCast")
-                    Status.emit(["event": "error", "message": "No sharing tablet found on this Wi-Fi. Type the tablet's IP address (shown on the tablet)."])
+        } else {
+            browse()
+        }
+    }
+
+    private func browse() {
+        title("looking for the tablet on this Wi-Fi…")
+        Status.emit(["event": "viewer-browsing"])
+        let b = NWBrowser(for: .bonjour(type: ShareDefaults.serviceType, domain: nil), using: .tcp)
+        browser = b
+        let gen = generation
+        b.browseResultsChangedHandler = { [weak self] results, _ in
+            guard let self = self, gen == self.generation, self.control == nil else { return }
+            let want = self.opts.bonjourName
+            let chosen: NWBrowser.Result? = {
+                if !want.isEmpty {
+                    if let m = results.first(where: {
+                        if case .service(let name, _, _, _) = $0.endpoint { return name == want || name.contains(want) }
+                        return false
+                    }) { return m }
+                }
+                return results.first
+            }()
+            guard let r = chosen else { return }
+            self.browser?.cancel(); self.browser = nil
+            if case .service(let name, _, _, _) = r.endpoint {
+                self.tabletName = name
+                ViewerTrustFile.remember(bonjour: name)
+                Status.emit(["event": "viewer-resolved", "bonjour": name])
+            }
+            self.connect(to: r.endpoint)
+        }
+        b.start(queue: queue)
+        queue.asyncAfter(deadline: .now() + 8) { [weak self] in
+            guard let self = self, gen == self.generation, self.control == nil else { return }
+            self.browser?.cancel(); self.browser = nil
+            switch ViewerPolicy.afterBrowseTimeout(lastKnownIP: self.lastKnownIP) {
+            case .fallback(let ip):
+                Status.emit(["event": "viewer-fallback", "host": ip, "reason": "bonjour-timeout"])
+                self.title("Bonjour timed out — trying last address \(ip)")
+                self.connect(to: .hostPort(host: NWEndpoint.Host(ip), port: NWEndpoint.Port(rawValue: self.opts.port)!))
+            default:
+                self.title("no tablet found — start sharing on the tablet")
+                Status.emit(["event": "error", "message": "No sharing tablet found on this Wi-Fi. On the tablet open DexCast → \"Share this screen to my Mac\" → Start. Or type the tablet's IP address (shown on the tablet)."])
+                // Keep looking: the tablet may start sharing a moment later.
+                self.queue.asyncAfter(deadline: .now() + 2) { [weak self] in
+                    guard let self = self, gen == self.generation, self.control == nil, !self.stopped else { return }
+                    self.begin()
                 }
             }
         }
@@ -199,13 +234,45 @@ final class ViewerSession {
             case .ready: self.controlReady(c)
             case .failed(let e): self.failedToConnect(e)
             case .waiting(let e):
-                self.title("waiting for the tablet (\(e))")
-                Status.emit(["event": "viewer-waiting", "message": "\(e)"])
+                let msg = Self.friendlyWait(e)
+                self.title(msg)
+                Status.emit(["event": "viewer-waiting", "message": msg])
             case .cancelled: break
             default: break
             }
         }
         c.start(queue: queue)
+    }
+
+    /// "Connection refused" etc. in words a person can act on.
+    static func friendlyWait(_ e: NWError) -> String {
+        let s = "\(e)"
+        if s.contains("61") || s.lowercased().contains("refused") {
+            return "Nothing is sharing at that address. On the tablet open DexCast → \"Share this screen to my Mac\" → Start."
+        }
+        if s.contains("65") || s.contains("64") || s.lowercased().contains("route") || s.lowercased().contains("host is down") {
+            return "Can't reach the tablet. Is it on the same Wi-Fi as this Mac?"
+        }
+        return "Waiting for the tablet (\(s))"
+    }
+
+    /// This Mac's own IP addresses (typed by mistake for the tablet's).
+    static func localAddresses() -> Set<String> {
+        var out: Set<String> = ["127.0.0.1", "::1", "localhost"]
+        var ifap: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifap) == 0, let first = ifap else { return out }
+        defer { freeifaddrs(ifap) }
+        var p: UnsafeMutablePointer<ifaddrs>? = first
+        while let cur = p {
+            if let sa = cur.pointee.ifa_addr, sa.pointee.sa_family == UInt8(AF_INET) || sa.pointee.sa_family == UInt8(AF_INET6) {
+                var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                if getnameinfo(sa, socklen_t(sa.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 {
+                    out.insert(String(cString: host).split(separator: "%").first.map(String.init)?.lowercased() ?? "")
+                }
+            }
+            p = cur.pointee.ifa_next
+        }
+        return out
     }
 
     private func remoteHost(_ c: NWConnection) -> NWEndpoint.Host? {
@@ -215,6 +282,7 @@ final class ViewerSession {
     }
 
     private func controlReady(_ c: NWConnection) {
+        gotReady = true
         guard let host = remoteHost(c) else { lost("couldn't resolve the tablet's address"); return }
         let hs = describeHost(host)
         if case .name = host {} else if !LANGuard.isLocal(hs) {

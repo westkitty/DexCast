@@ -41,6 +41,18 @@ class ShareService : Service() {
         override fun run() { overlay?.refresh(); if (overlay != null) main.postDelayed(this, 1000) }
     }
 
+    /** v7.2: ends a phone/tablet cast that nobody is watching any more (see CastLifecycle). */
+    private val autoStop = Runnable { status = "Stopped: nobody was watching"; stopSelf() }
+
+    private fun applyCast(a: CastLifecycle.Action) = main.post {
+        when (a) {
+            CastLifecycle.Action.None -> {}
+            CastLifecycle.Action.CancelPendingStop -> main.removeCallbacks(autoStop)
+            is CastLifecycle.Action.StopAfter -> { main.removeCallbacks(autoStop); main.postDelayed(autoStop, a.ms) }
+            CastLifecycle.Action.StopNow -> { main.removeCallbacks(autoStop); status = "Stopped by the other device"; stopSelf() }
+        }
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -50,12 +62,16 @@ class ShareService : Service() {
         if (intent?.action == ACTION_OVERLAY) { syncOverlay(); return START_NOT_STICKY }
         if (projection != null) return START_NOT_STICKY
         val resultCode = intent?.getIntExtra(EXTRA_RESULT_CODE, 0) ?: 0
+        forPeer = intent?.getBooleanExtra(EXTRA_FOR_PEER, false) == true
         @Suppress("DEPRECATION")
         val data: Intent? = intent?.getParcelableExtra(EXTRA_DATA)
-        startForeground(NOTIFICATION_ID, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+        if (Build.VERSION.SDK_INT >= 29)
+            startForeground(NOTIFICATION_ID, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+        else startForeground(NOTIFICATION_ID, notification())
         if (data == null) { fail("No screen-capture permission"); return START_NOT_STICKY }
         try {
             begin(resultCode, data)
+            applyCast(CastLifecycle.onStarted(forPeer))
         } catch (e: Exception) {
             Log.e(TAG, "share failed", e)
             fail("Couldn't start sharing: ${e.message}")
@@ -76,7 +92,7 @@ class ShareService : Service() {
             }
         }, main)
 
-        val bounds = getSystemService(WindowManager::class.java).currentWindowMetrics.bounds
+        val bounds = getSystemService(WindowManager::class.java).screenBounds()
         val gate = PairingGate()
         pairCode = gate.code
         val store = TrustStore()
@@ -106,6 +122,8 @@ class ShareService : Service() {
                 status = if (name == null) "Waiting for the Mac (still sharing)" else "Sharing to $name"
                 peerViewer = if (name != null && srv.viewerIsPeer) name else null
                 if (peerViewer != null) sendPeerControlStatus()
+                applyCast(CastLifecycle.onViewerChanged(forPeer, name, srv.viewerIsPeer))
+                updateNotification()
                 enc.requestKeyframe()
             }
             override fun onPairingRejected() { status = "Someone tried a wrong pairing code" }
@@ -138,8 +156,10 @@ class ShareService : Service() {
             override fun onFileFailed(name: String, reason: String) { lastFile = "Couldn't receive $name: $reason" }
             override fun onPeerTrusted(token: String, issuedNew: Boolean) { peerStore.save(this@ShareService, token) }
             override fun onPeerForgotten() { peerStore.forget(this@ShareService) }
+            override fun onCastStop() { applyCast(CastLifecycle.onCastStop(true)) }
             override fun onFileSent(name: String, ok: Boolean, reason: String?) {
-                lastFile = if (ok) "Sent to the Mac's Downloads/DexCast" else "The Mac refused the file: ${reason ?: "error"}"
+                val to = peerViewer ?: "the Mac"   // v7: files also go to a phone/tablet viewer
+                lastFile = if (ok) "Sent to $to's Downloads/DexCast" else "$to refused the file: ${reason ?: "error"}"
             }
         }, trust, peerTrust = peerTrust)
         InputService.onClipboard = { t -> srv.sendControl(Control13.clipboard(t)) }
@@ -156,7 +176,8 @@ class ShareService : Service() {
         detail = "${enc.codecName.uppercase()} ${enc.width}×${enc.height} @ ${enc.fps} fps"
 
         val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-        wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "dexcast-share").apply { acquire() }
+        val wifiMode = if (Build.VERSION.SDK_INT >= 29) WifiManager.WIFI_MODE_FULL_LOW_LATENCY else WifiManager.WIFI_MODE_FULL_HIGH_PERF
+        wifiLock = wm.createWifiLock(wifiMode, "dexcast-share").apply { acquire() }
         advertise()
         syncOverlay()
     }
@@ -204,7 +225,7 @@ class ShareService : Service() {
     }
 
     private fun ScreenEncoder.screenSizeNow(): Pair<Int, Int> {
-        val b = getSystemService(WindowManager::class.java).currentWindowMetrics.bounds
+        val b = getSystemService(WindowManager::class.java).screenBounds()
         return b.width() to b.height()
     }
 
@@ -300,6 +321,8 @@ class ShareService : Service() {
 
     override fun onDestroy() {
         running = false
+        forPeer = false
+        main.removeCallbacks(autoStop)
         viewerName = null
         peerViewer = null
         main.removeCallbacks(overlayTick)
@@ -317,6 +340,7 @@ class ShareService : Service() {
         try { projection?.stop() } catch (_: Exception) {}
         projection = null
         try { wifiLock?.release() } catch (_: Exception) {}
+        try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (_: Exception) {}
         super.onDestroy()
     }
 
@@ -325,16 +349,18 @@ class ShareService : Service() {
         nm.createNotificationChannel(NotificationChannel(CHANNEL, "Screen sharing", NotificationManager.IMPORTANCE_LOW))
         val stop = PendingIntent.getService(this, 1, Intent(this, ShareService::class.java).setAction(ACTION_STOP),
             PendingIntent.FLAG_IMMUTABLE)
-        val open = PendingIntent.getActivity(this, 2, Intent(this, ShareActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+        val screen = if (forPeer) PeerActivity::class.java else ShareActivity::class.java
+        val open = PendingIntent.getActivity(this, 2, Intent(this, screen), PendingIntent.FLAG_IMMUTABLE)
         return Notification.Builder(this, CHANNEL)
             .setSmallIcon(android.R.drawable.ic_menu_share)
-            .setContentTitle("DexCast is sharing this screen")
-            .setContentText("Tap to see the pairing code")
+            .setContentTitle(if (peerViewer != null) "DexCast: showing this screen on $peerViewer" else "DexCast is sharing this screen")
+            .setContentText(if (forPeer) "Press Stop to end casting" else "Tap to see the pairing code")
             .setContentIntent(open)
             .addAction(Notification.Action.Builder(null, "Stop", stop).build())
             .addAction(Notification.Action.Builder(null, if (muted) "Unmute" else "Mute",
                 PendingIntent.getService(this, 3, Intent(this, ShareService::class.java).setAction(ACTION_MUTE), PendingIntent.FLAG_IMMUTABLE)).build())
-            .addAction(Notification.Action.Builder(null, "Record",
+            // v7: while a phone/tablet watches, the third slot is "Send clipboard" (a focused window must read it on Android 10+).
+            .addAction(if (peerViewer != null) PeerExtras.sendClipboardAction(this) else Notification.Action.Builder(null, "Record",
                 PendingIntent.getService(this, 4, Intent(this, ShareService::class.java).setAction(ACTION_RECORD), PendingIntent.FLAG_IMMUTABLE)).build())
             .setOngoing(true)
             .build()
@@ -343,6 +369,9 @@ class ShareService : Service() {
     companion object {
         const val EXTRA_RESULT_CODE = "resultCode"
         const val EXTRA_DATA = "data"
+        /** v7.2: started from the Phone-and-tablet screen (stops by itself when the viewer leaves). */
+        const val EXTRA_FOR_PEER = "forPeer"
+        @Volatile var forPeer = false
         const val ACTION_STOP = "com.westkitty.dexcast.tablet.STOP_SHARE"
         const val ACTION_RECORD = "com.westkitty.dexcast.tablet.TOGGLE_RECORD"
         const val ACTION_MUTE = "com.westkitty.dexcast.tablet.TOGGLE_MUTE"
