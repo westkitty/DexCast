@@ -22,6 +22,11 @@ class HomeActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         PeerReceiver.init(this)
+        // First run: allow the notification that keeps casting alive and lets you stop it (Android 13+).
+        if (android.os.Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 71)
+        }
         form = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(ui.dp(28), ui.dp(28), ui.dp(28), ui.dp(28)) }
         val scroll = ScrollView(this).apply { setBackgroundColor(BigUi.BG); fitsSystemWindows = true }
         scroll.addView(form, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
@@ -34,6 +39,8 @@ class HomeActivity : Activity() {
     private fun render() {
         form.removeAllViews()
         form.addView(ui.title("DexCast"))
+        val ips = lanAddresses()
+        if (ips.isNotEmpty()) form.addView(ui.label("This device: ${ips.joinToString("  ·  ")}", 18f, BigUi.SOFT))
         for (item in HomeMenu.items(ShareService.running, PeerReceiver.active)) {
             val b = if (item.danger) ui.bigButton(item.label, BigUi.DANGER) { act(item.action) }
                     else if (item.primary) ui.bigButton(item.label) { act(item.action) }
@@ -42,6 +49,13 @@ class HomeActivity : Activity() {
             if (item.hint.isNotEmpty()) form.addView(ui.label(item.hint, 18f, BigUi.SOFT))
         }
     }
+
+    private fun lanAddresses(): List<String> = try {
+        java.net.NetworkInterface.getNetworkInterfaces().toList().filter { it.isUp && !it.isLoopback }
+            .flatMap { it.inetAddresses.toList() }
+            .filter { it is java.net.Inet4Address && isLanAddress(it) }
+            .mapNotNull { it.hostAddress }
+    } catch (_: Exception) { emptyList() }
 
     private fun act(a: HomeMenu.Action) {
         when (a) {
@@ -70,8 +84,10 @@ object HomeMenu {
         out += Item("Phone ↔ Tablet", Action.PHONE_TABLET,
             "Cast this screen to your other phone/tablet, or watch it here. Open this on BOTH devices.", primary = true)
         out += Item("Remote: use this as a touchpad", Action.REMOTE)
-        out += Item("Show my Mac's screen here", Action.MAC_VIEWER)
-        out += Item("Share this screen to my Mac", Action.SHARE_TO_MAC)
+        out += Item("Show my Mac's screen here", Action.MAC_VIEWER,
+            "On the Mac: DexCast → Mac → Tablet → Start casting. Then tap this and enter the 6-digit code the Mac shows (first time only).")
+        out += Item("Share this screen to my Mac", Action.SHARE_TO_MAC,
+            "On the Mac: DexCast → Tablet → Mac → View Tablet (leave Tablet IP blank).")
         return out
     }
 }

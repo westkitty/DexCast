@@ -199,4 +199,22 @@ final class ShareTests: XCTestCase {
         XCTAssertFalse(DeviceToken.isWellFormed(String(repeating: "GG", count: 32)))
     }
 
+
+    // v7.3: what the Mac's "Tablet IP" box accepts.
+    func testViewerHostInput() {
+        let own: Set<String> = ["10.0.0.219", "127.0.0.1", "fe80::1"]
+        XCTAssertEqual(ViewerHostInput.parse("", ownAddresses: own), .automatic)
+        XCTAssertEqual(ViewerHostInput.parse("  ", ownAddresses: own), .automatic)
+        XCTAssertEqual(ViewerHostInput.parse("10.0.0.195", ownAddresses: own), .host("10.0.0.195", port: nil))
+        XCTAssertEqual(ViewerHostInput.parse("10.0.0.195:47110", ownAddresses: own), .host("10.0.0.195", port: 47110))
+        // The Mac's own ports are never the tablet's: ignore them (this exact string left the viewer on "Connecting").
+        XCTAssertEqual(ViewerHostInput.parse("10.0.0.195:47100", ownAddresses: own), .host("10.0.0.195", port: nil))
+        XCTAssertEqual(ViewerHostInput.parse("10.0.0.219:47100", ownAddresses: own), .ownAddress("10.0.0.219"))
+        XCTAssertEqual(ViewerHostInput.parse("[fe80::1]:47110", ownAddresses: own), .ownAddress("fe80::1"))
+        XCTAssertEqual(ViewerHostInput.parse("[fe80::2]:47110", ownAddresses: own), .host("fe80::2", port: 47110))
+        XCTAssertEqual(ViewerHostInput.parse("fe80::2", ownAddresses: own), .host("fe80::2", port: nil))
+        XCTAssertEqual(ViewerHostInput.parse("10.0.0.5:abc", ownAddresses: own), .invalid)
+        XCTAssertEqual(ViewerHostInput.parse("[fe80::2", ownAddresses: own), .invalid)
+        XCTAssertEqual(ViewerHostInput.parse(":47110", ownAddresses: own), .invalid)
+    }
 }

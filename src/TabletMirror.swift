@@ -772,7 +772,7 @@ struct TabletViewerPanel: View {
                         .textFieldStyle(.roundedBorder)
                         .frame(width: 260)
                         .disabled(viewer.running)
-                    TextField("Tablet IP (optional)", text: $viewer.host)
+                    TextField("Tablet IP (leave blank: found automatically)", text: $viewer.host)
                         .textFieldStyle(.roundedBorder)
                         .frame(width: 220)
                         .disabled(viewer.running)
@@ -815,7 +815,7 @@ struct TabletViewerPanel: View {
                     .frame(maxHeight: 120)
                 }
             }
-            Text("On the tablet, tap Start sharing (first time, turn on DexCast input and approve Entire screen). After one pairing, each side is just one button. Android may still ask for screen capture after the tablet app is killed — that's an Android 14+ rule we can't skip. If the window doesn't appear, look at the log. Esc or right-click = Back, ⌘⇧H = Home, ⌘⇧R = Recents.")
+            Text("Tablet → Mac, step by step: 1) On the tablet open DexCast → \"Share this screen to my Mac\" → Start sharing (approve Entire screen). 2) Here, type the 6-digit code shown on the tablet (first time only), leave Tablet IP blank, press View Tablet. Do NOT type this Mac's own address. Want the Mac's screen on the tablet instead? Switch the picker above to Mac → Tablet. Esc or right-click = Back, ⌘⇧H = Home, ⌘⇧R = Recents.")
                 .font(.system(size: 11))
                 .foregroundColor(.secondary)
         }
