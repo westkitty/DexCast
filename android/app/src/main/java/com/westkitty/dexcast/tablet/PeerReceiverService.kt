@@ -27,6 +27,7 @@ class PeerReceiverService : Service() {
     private var nsd: PeerNsd? = null
     private val observer: () -> Unit = { onState() }
     private var lastState: PeerReceiver.State? = null
+    private val handler = android.os.Handler(android.os.Looper.getMainLooper())
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -55,6 +56,7 @@ class PeerReceiverService : Service() {
     }
 
     override fun onDestroy() {
+        handler.removeCallbacks(graceCheck)
         PeerReceiver.unobserve(observer)
         if (PeerReceiver.onIncoming != null) PeerReceiver.onIncoming = null
         link?.stop(); link = null
@@ -74,7 +76,11 @@ class PeerReceiverService : Service() {
         }
     }
 
+    private val graceCheck = Runnable { onState() }
+
     fun onState() {
+        handler.removeCallbacks(graceCheck)
+        if (!PeerActivity.visible && PeerActivity.closedAt != 0L) handler.postDelayed(graceCheck, ReceiverPolicy.SCREEN_GRACE_MS + 1000)
         val s = PeerReceiver.state
         if (s != lastState) {
             lastState = s
@@ -166,7 +172,8 @@ class PeerReceiverService : Service() {
             c.getSharedPreferences(PeerActivity.PREFS, Context.MODE_PRIVATE).edit().putBoolean("alwaysReady", on).apply()
             refresh(c)
         }
-        fun wanted(c: Context) = ReceiverPolicy.shouldRun(alwaysReady(c), PeerActivity.visible, PeerReceiver.active)
+        fun wanted(c: Context) = ReceiverPolicy.shouldRun(alwaysReady(c), PeerActivity.visible, PeerReceiver.active,
+            if (PeerActivity.closedAt == 0L) Long.MAX_VALUE else android.os.SystemClock.elapsedRealtime() - PeerActivity.closedAt)
 
         /** Start or stop the service to match [wanted]. Safe to call from the screen at any time. */
         fun refresh(c: Context) {
@@ -182,7 +189,10 @@ class PeerReceiverService : Service() {
 
 /** Pure rule for when the receiver service runs (unit-tested). */
 object ReceiverPolicy {
-    fun shouldRun(alwaysReady: Boolean, screenOpen: Boolean, sessionActive: Boolean) = alwaysReady || screenOpen || sessionActive
+    /** v7.2: keep answering invites a while after the screen closes (screen timeout while setting up the other device). */
+    const val SCREEN_GRACE_MS = 180_000L
+    fun shouldRun(alwaysReady: Boolean, screenOpen: Boolean, sessionActive: Boolean, msSinceScreenClosed: Long = Long.MAX_VALUE) =
+        alwaysReady || screenOpen || sessionActive || msSinceScreenClosed in 0 until SCREEN_GRACE_MS
 }
 
 /** Starts the receiver after a reboot or an app update when "Always ready" is on. */

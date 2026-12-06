@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
@@ -41,8 +42,10 @@ class PeerNsd(context: Context, private val myId: String, private val myName: St
 
     private fun register(invitePort: Int) {
         val reg = object : NsdManager.RegistrationListener {
-            override fun onServiceRegistered(i: NsdServiceInfo) {}
-            override fun onRegistrationFailed(i: NsdServiceInfo, e: Int) { Log.w("DexPeer", "mDNS registration failed $e") }
+            override fun onServiceRegistered(i: NsdServiceInfo) { advertiseProblem = "" }
+            override fun onRegistrationFailed(i: NsdServiceInfo, e: Int) {
+                Log.w("DexPeer", "mDNS registration failed $e"); advertiseProblem = "Couldn't announce this device on Wi-Fi (error $e)."
+            }
             override fun onServiceUnregistered(i: NsdServiceInfo) {}
             override fun onUnregistrationFailed(i: NsdServiceInfo, e: Int) {}
         }
@@ -53,20 +56,24 @@ class PeerNsd(context: Context, private val myId: String, private val myName: St
             setAttribute(PeerDefaults.ATTR_ID, myId)
             setAttribute(PeerDefaults.ATTR_NAME, myName.take(PeerDefaults.MAX_NAME))
         }
-        try { nsd.registerService(info, NsdManager.PROTOCOL_DNS_SD, reg); registration = reg } catch (e: Exception) { Log.w("DexPeer", "register", e) }
+        try { nsd.registerService(info, NsdManager.PROTOCOL_DNS_SD, reg); registration = reg }
+        catch (e: Exception) { Log.w("DexPeer", "register", e); advertiseProblem = "Couldn't announce this device: ${e.message}" }
     }
 
     private fun discover() {
         val l = object : NsdManager.DiscoveryListener {
-            override fun onDiscoveryStarted(serviceType: String) {}
+            override fun onDiscoveryStarted(serviceType: String) { discoverProblem = "" }
             override fun onDiscoveryStopped(serviceType: String) {}
-            override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {}
+            override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
+                discoverProblem = "Wi-Fi search failed (error $errorCode). Type the other device's address instead."
+            }
             override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {}
             override fun onServiceFound(info: NsdServiceInfo) { main.post { toResolve.addLast(info); resolveNext() } }
             override fun onServiceLost(info: NsdServiceInfo) { main.post { if (found.remove(info.serviceName) != null) publish() } }
         }
         discovery = l
-        try { nsd.discoverServices(PeerDefaults.SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, l) } catch (e: Exception) { Log.w("DexPeer", "discover", e) }
+        try { nsd.discoverServices(PeerDefaults.SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, l) }
+        catch (e: Exception) { Log.w("DexPeer", "discover", e); discoverProblem = "Wi-Fi search failed: ${e.message}" }
     }
 
     fun stop() {
@@ -86,7 +93,9 @@ class PeerNsd(context: Context, private val myId: String, private val myName: St
         nsd.resolveService(next, object : NsdManager.ResolveListener {
             override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) { main.post { resolving = false; resolveNext() } }
             override fun onServiceResolved(info: NsdServiceInfo) {
-                val ip = info.host?.hostAddress
+                // v7.2: Android 14+ can list several addresses (IPv6 link-local first); prefer IPv4 on the LAN.
+                val all = if (Build.VERSION.SDK_INT >= 34) info.hostAddresses else listOfNotNull(info.host)
+                val ip = preferredLanAddress(all.ifEmpty { listOfNotNull(info.host) })?.hostAddress
                 val attrs = info.attributes ?: emptyMap()
                 val id = attrs[PeerDefaults.ATTR_ID]?.toString(Charsets.UTF_8)
                 val name = cleanPeerName(attrs[PeerDefaults.ATTR_NAME]?.toString(Charsets.UTF_8))
@@ -101,4 +110,15 @@ class PeerNsd(context: Context, private val myId: String, private val myName: St
     }
 
     private fun publish() = onChange(found.values.distinctBy { it.id })
+
+    companion object {
+        /** v7.2: shown on screen (no logs on the phone): why this device may be invisible / blind on Wi-Fi. */
+        @Volatile var advertiseProblem = ""
+        @Volatile var discoverProblem = ""
+    }
+}
+
+/** v7.2: what to show on screen when discovery or announcing failed. */
+object NsdProblems {
+    fun text(): String = listOf(PeerNsd.advertiseProblem, PeerNsd.discoverProblem).filter { it.isNotEmpty() }.joinToString("\n")
 }

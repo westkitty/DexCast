@@ -116,7 +116,9 @@ class PeerActivity : Activity() {
         localTouch = prefs.getBoolean("touch", true)
         Control.macAudio = prefs.getBoolean("sound", true)
         root = FrameLayout(this).apply { setBackgroundColor(BG) }
-        panel = ScrollView(this)
+        // v7.2: stay awake while this screen is open, so this device keeps answering while you set up the other one.
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        panel = ScrollView(this).apply { fitsSystemWindows = true }   // Android 15 draws edge to edge
         form = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(28), dp(28), dp(28), dp(28)) }
         panel.addView(form, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         root.addView(panel, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
@@ -182,6 +184,7 @@ class PeerActivity : Activity() {
         PeerReceiver.unobserve(receiverObserver)
         releaseDecoder()
         visible = false
+        closedAt = android.os.SystemClock.elapsedRealtime()
         PeerReceiverService.refresh(this)
         super.onStop()
     }
@@ -220,7 +223,6 @@ class PeerActivity : Activity() {
     }
 
     private fun leaveViewing() {
-        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         wifiLock?.let { if (it.isHeld) it.release() }; wifiLock = null
         gestures.reset()
         hideKeyboard()
@@ -247,7 +249,38 @@ class PeerActivity : Activity() {
     }
     private fun full() = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(14) }
 
-    private fun target(): PeerDevice? = peers.firstOrNull { it.id == targetId } ?: peers.firstOrNull()
+    private fun target(): PeerDevice? = peers.firstOrNull { it.id == targetId } ?: manualPeer?.takeIf { it.id == targetId }
+        ?: peers.firstOrNull() ?: manualPeer
+
+    /** v7.2: typed-in address when Wi-Fi search can't see the other device (mDNS blocked on some routers). */
+    private var manualPeer: PeerDevice? = null
+
+    private fun askAddress() {
+        val f = EditText(this).apply {
+            hint = "e.g. 192.168.1.23"; inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            setText(prefs.getString("manualHost", "")); setTextSize(TypedValue.COMPLEX_UNIT_SP, 24f)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Other device's address")
+            .setMessage("On the other device open DexCast → Phone ↔ Tablet. Its address is shown at the bottom (\"This device's address\").")
+            .setView(f)
+            .setPositiveButton("Use it") { _, _ ->
+                val hp = HostAddress.parse(f.text.toString(), PeerDefaults.INVITE_PORT)
+                if (hp == null) { senderNote = "That address doesn't look right."; render(); return@setPositiveButton }
+                prefs.edit().putString("manualHost", f.text.toString().trim()).apply()
+                manualPeer = PeerDevice("manual-" + hp.first.filter { it.isLetterOrDigit() }.lowercase(), hp.first, hp.first, hp.second)
+                targetId = manualPeer!!.id; senderNote = ""; render()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun localAddresses(): List<String> = try {
+        java.net.NetworkInterface.getNetworkInterfaces().toList().filter { it.isUp && !it.isLoopback }
+            .flatMap { it.inetAddresses.toList() }
+            .filter { it is java.net.Inet4Address && isLanAddress(it) }
+            .mapNotNull { it.hostAddress }
+    } catch (_: Exception) { emptyList() }
 
     // ------------------------------------------------------------------ screens
 
@@ -321,6 +354,9 @@ class PeerActivity : Activity() {
             form.addView(label(text, 18f, NOTE))
             form.addView(smallButton("Fix this") { action() }, full())
         }
+        if (!casting) form.addView(smallButton(if (t == null) "Can't find it? Type its address" else "Use a different address") { askAddress() }, full())
+        NsdProblems.text().takeIf { it.isNotEmpty() }?.let { form.addView(label(it, 18f, NOTE)) }
+        form.addView(label("This $kind's address: " + localAddresses().joinToString(", ").ifEmpty { "not on Wi-Fi?" }, 20f, CODE_COLOR))
         form.addView(label(if (ready) "This $kind shows the other device's screen by itself when it casts, even when DexCast is closed."
             else "To watch the other device here: keep this screen open (or turn on Always ready) and press Cast on the other one.", 18f, SOFT)
             .apply { setPadding(0, dp(24), 0, 0) })
@@ -410,10 +446,23 @@ class PeerActivity : Activity() {
         // Audio: Android's playback capture needs this permission. It records what this device plays, never the microphone.
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
             wanted += Manifest.permission.RECORD_AUDIO
-        if (wanted.isNotEmpty()) requestPermissions(wanted.toTypedArray(), REQ_PERMS)
+        // v7.2: one system dialog at a time (permission prompt, then the capture prompt).
+        if (wanted.isNotEmpty()) { castAfterPermissions = true; requestPermissions(wanted.toTypedArray(), REQ_PERMS); return }
+        askCapture()
+    }
+
+    private var castAfterPermissions = false
+
+    private fun askCapture() {
         val mpm = getSystemService(MediaProjectionManager::class.java)
         @Suppress("DEPRECATION")
         startActivityForResult(mpm.createScreenCaptureIntent(), REQ_CAPTURE)
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_PERMS && castAfterPermissions) { castAfterPermissions = false; if (!ShareService.running) askCapture() }
+        render()
     }
 
     @Deprecated("Activity result API is not used in this dependency-free app")
@@ -424,7 +473,8 @@ class PeerActivity : Activity() {
         if (resultCode != RESULT_OK || data == null) { senderNote = "Screen capture wasn't allowed. Press Cast and choose Start."; render(); return }
         startForegroundService(Intent(this, ShareService::class.java)
             .putExtra(ShareService.EXTRA_RESULT_CODE, resultCode)
-            .putExtra(ShareService.EXTRA_DATA, data))
+            .putExtra(ShareService.EXTRA_DATA, data)
+            .putExtra(ShareService.EXTRA_FOR_PEER, true))
         senderNote = "Starting…"
         pendingInvite = true
         render()
@@ -439,12 +489,13 @@ class PeerActivity : Activity() {
         render()
         val invite = PeerInvite(myId, cleanPeerName(myName) ?: "Android", ShareDefaults.CONTROL_PORT)
         Thread {
-            val r = try { PeerLinkClient.invite(t.host, t.port, invite) } catch (e: Exception) { null }
+            var err: String? = null
+            val r = try { PeerLinkClient.invite(t.host, t.port, invite) } catch (e: Exception) { err = e.message ?: e.javaClass.simpleName; null }
             main.post {
                 inviting = false
                 lastReply = r
                 senderNote = when {
-                    r == null -> "${t.name} didn't answer. Open DexCast Phone ↔ Tablet on it (or turn on Always ready), then press \"Send again\"."
+                    r == null -> "${t.name} (${t.host}) didn't answer: $err.\nOn it, open DexCast → Phone ↔ Tablet and keep that screen on, then press \"Send again\"."
                     !r.accepted -> "${t.name} said: ${r.reason ?: "not now"}"
                     else -> ""
                 }
@@ -591,6 +642,8 @@ class PeerActivity : Activity() {
         const val EXTRA_INCOMING = "incoming"
         /** True while this screen is on screen (the receiver service uses it). */
         @Volatile var visible = false
+        /** v7.2: elapsedRealtime when this screen last closed (0 = never), for the receiver's grace period. */
+        @Volatile var closedAt = 0L
         private const val REQ_CAPTURE = 61
         private const val REQ_PERMS = 62
         private val BG = Color.rgb(16, 18, 24)

@@ -93,17 +93,19 @@ class QuickOverlay(private val context: Context, private val actions: Actions) {
         muteButton = button("Mute") { actions.toggleMute() }
         qualityButton = button("Quality: Auto") { actions.setQuality(OverlayLogic.nextQuality(actions.quality())) }
         recButton = button("● Record") { actions.toggleRecording() }
-        val stop = button("Stop sharing", Color.argb(230, 200, 50, 50)) { actions.stop() }
+        // v7.2: Stop is always visible next to the handle (it used to hide until the handle was tapped).
+        val stop = button("■ Stop", Color.argb(235, 200, 50, 50)) { actions.stop() }
         buttons = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             visibility = View.GONE
-            for (b in listOf(muteButton, qualityButton, recButton, stop))
+            for (b in listOf(muteButton, qualityButton, recButton))
                 addView(b, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { setMargins(dp(6), 0, 0, 0) })
         }
         val r = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             addView(handle)
+            addView(stop, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { setMargins(dp(6), 0, 0, 0) })
             addView(buttons)
         }
         lp = WindowManager.LayoutParams(

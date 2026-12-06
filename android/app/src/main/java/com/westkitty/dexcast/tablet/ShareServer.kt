@@ -51,6 +51,8 @@ class ShareServer(
         // v6 (protocol 1.5): an Android receiver paired / revoked (the Mac uses onTrusted / onForgotten).
         fun onPeerTrusted(token: String, issuedNew: Boolean) {}
         fun onPeerForgotten() {}
+        /** v7.2: the phone/tablet viewer pressed Stop. */
+        fun onCastStop() {}
     }
 
     /** Storage for files from the Mac (MediaStore Downloads/DexCast on the device, a temp dir in tests). */
@@ -303,6 +305,7 @@ class ShareServer(
                             else { trust.forget(); listener.onForgotten() }
                             return
                         }
+                        PeerStop.TYPE -> if (me != null && viewer === me && me!!.isPeer) { listener.onCastStop(); return }
                         "ping" -> send(out, ShareControl.pong(o.optLong("t"), System.nanoTime() / 1000))
                         "keyframe" -> if (me != null) listener.onKeyframeRequested()
                         "quality" -> if (me != null && viewer === me) {

@@ -92,7 +92,15 @@ object PeerReceiver {
 
     /** User pressed Stop / Close / Not now: end everything. */
     fun stop() = main.post {
-        endConnection()
+        // v7.2: tell the sender first so it ends capture and its floating bar too (not just "viewer gone").
+        val c = conn
+        if (c != null) {
+            try { c.sendRaw(PeerStop.message()) } catch (_: Exception) {}
+            connGen++                      // ignore this connection's callbacks from now on
+            conn = null
+            main.removeCallbacks(reconnectRun); main.removeCallbacks(statsTick)
+            main.postDelayed({ c.close("Closed", ReconnectPolicy.Cause.USER) }, 400)
+        } else endConnection()
         source = null; lostReason = ""; codeNote = ""
         set(State.IDLE)
     }
