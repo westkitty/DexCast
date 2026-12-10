@@ -57,10 +57,16 @@ final class MixerEngine {
     func compose(now: CFTimeInterval, frames: (String) -> (CVPixelBuffer, Bool)?) -> CIImage {
         let canvas = CGRect(x: 0, y: 0, width: width, height: height)
         var img = CIImage(color: CIColor(red: 0, green: 0, blue: 0)).cropped(to: canvas)
-        let rects = MixGeometry.rects(scene.layout, width: Double(width), height: Double(height))
-        for (i, src) in scene.visible().enumerated() where i < rects.count {
-            guard let id = src, let entry = frames(id) else { continue }
-            img = place(CIImage(cvPixelBuffer: entry.0), fills: entry.1, in: rects[i]).composited(over: img)
+        let order = scene.visibleSlots()
+        let tiles = scene.tiles(width: Double(width), height: Double(height))
+        for (i, slot) in order.enumerated() where i < tiles.count {
+            guard let id = scene.slots[slot], let entry = frames(id) else { continue }
+            let tile = tiles[i]
+            let placed = place(CIImage(cvPixelBuffer: entry.0), fills: scene.fills(slot: slot, sourcePrefersFill: entry.1), in: tile.rect)
+            switch tile.clip {
+            case .rect: img = placed.composited(over: img)
+            case .diagonalA, .diagonalB: img = blendDiagonal(placed, over: img, sideA: tile.clip == .diagonalA)
+            }
         }
         if let from = fadeFrom {
             let p = MixGeometry.fadeProgress(elapsed: now - fadeStart)
@@ -74,6 +80,31 @@ final class MixerEngine {
             }
         }
         return img
+    }
+
+    /// v8.4: keeps `image` only on one side of the slanted split line (a hard-edged gradient mask).
+    private lazy var diagonalMask: CIImage = {
+        let W = Double(width), H = Double(height)
+        // Line from (top W*0.6) to (bottom W*0.4) in top-left coords = CI (0.6W, H) -> (0.4W, 0).
+        let dx = (MixGeometry.diagonalBottom - MixGeometry.diagonalTop) * W, dy = -H
+        let len = (dx * dx + dy * dy).squareRoot()
+        let nx = -dy / len, ny = dx / len          // normal pointing to the right side
+        let cx = W * (MixGeometry.diagonalTop + MixGeometry.diagonalBottom) / 2, cy = H / 2
+        let f = CIFilter(name: "CILinearGradient")!
+        f.setValue(CIVector(x: cx - nx * 0.75, y: cy - ny * 0.75), forKey: "inputPoint0")
+        f.setValue(CIVector(x: cx + nx * 0.75, y: cy + ny * 0.75), forKey: "inputPoint1")
+        f.setValue(CIColor(red: 1, green: 1, blue: 1), forKey: "inputColor0")   // left = side A
+        f.setValue(CIColor(red: 0, green: 0, blue: 0), forKey: "inputColor1")
+        return f.outputImage!.cropped(to: CGRect(x: 0, y: 0, width: width, height: height))
+    }()
+
+    private func blendDiagonal(_ image: CIImage, over base: CIImage, sideA: Bool) -> CIImage {
+        let mask = sideA ? diagonalMask : diagonalMask.applyingFilter("CIColorInvert")
+        let f = CIFilter(name: "CIBlendWithMask")!
+        f.setValue(image, forKey: kCIInputImageKey)
+        f.setValue(base, forKey: kCIInputBackgroundImageKey)
+        f.setValue(mask, forKey: kCIInputMaskImageKey)
+        return (f.outputImage ?? base).cropped(to: base.extent)
     }
 
     /// Scales `image` into `r` (top-left coordinates) and crops to it. CoreImage's origin is bottom-left.

@@ -33,19 +33,91 @@ final class MixerTests: XCTestCase {
         XCTAssertEqual(sbs[1].x, sbs[0].w)
         let grid = MixGeometry.rects(.grid)
         XCTAssertEqual(grid.count, 4)
-        XCTAssertEqual(grid.reduce(0) { $0 + $1.w * $1.h }, W * H)      // tiles the frame exactly
         XCTAssertEqual(grid[3], MixRect(x: 960, y: 540, w: 960, h: 540))
-        for l in MixLayout.allCases { XCTAssertEqual(MixGeometry.rects(l).count, l.slots) }
+        for l in MixLayout.allCases { XCTAssertEqual(MixGeometry.rects(l).count, l.slots, l.rawValue) }
+        // Tiling layouts cover the frame exactly, at every source count.
+        for l in [MixLayout.sideBySide, .stacked, .grid, .grid3, .bigStrip, .sidebar] {
+            for n in 1...l.slots {
+                let tiles = MixGeometry.tiles(l, count: n)
+                XCTAssertEqual(tiles.count, n, "\(l.rawValue) n=\(n)")
+                let area = tiles.reduce(0) { $0 + $1.rect.w * $1.rect.h }
+                let fullRows = l == .grid || l == .grid3 ? (n == 1 || n == 4 || n == 9 || n == 2 || n == 6) : true
+                if fullRows { XCTAssertEqual(area, W * H, accuracy: 1, "\(l.rawValue) n=\(n)") }
+                else { XCTAssertLessThanOrEqual(area, W * H) }   // a short last row is centred, gaps at its sides
+                for t in tiles {
+                    XCTAssertGreaterThanOrEqual(t.rect.x, 0); XCTAssertGreaterThanOrEqual(t.rect.y, 0)
+                    XCTAssertLessThanOrEqual(t.rect.x + t.rect.w, W + 0.5); XCTAssertLessThanOrEqual(t.rect.y + t.rect.h, H + 0.5)
+                }
+            }
+        }
     }
 
-    func testPipInsetSitsBottomRightInsideTheFrame() {
-        let r = MixGeometry.rects(.pip)
-        XCTAssertEqual(r[0], MixRect(x: 0, y: 0, w: 1920, h: 1080))
-        let inset = r[1]
-        XCTAssertEqual(inset.w, 576); XCTAssertEqual(inset.h, 324)
-        XCTAssertLessThan(inset.x + inset.w, 1920); XCTAssertLessThan(inset.y + inset.h, 1080)
-        XCTAssertGreaterThan(inset.midX, 960); XCTAssertGreaterThan(inset.midY, 540)
-        XCTAssertEqual(inset.w / inset.h, 1920.0 / 1080.0, accuracy: 0.01)
+    func testTenLayoutsEachShowTwoCamerasAtOnce() {
+        XCTAssertEqual(MixLayout.allCases.count, 10)
+        for l in MixLayout.allCases where l != .single {
+            var s = MixScene(); s.layout = l
+            s.add("android:SM-X910"); s.add("android:SM-G996U")
+            XCTAssertEqual(s.visible(), ["android:SM-X910", "android:SM-G996U"], l.rawValue)
+            let tiles = s.tiles()
+            XCTAssertEqual(tiles.count, 2, l.rawValue)
+            let a = MixGeometry.probe(tiles, 0), b = MixGeometry.probe(tiles, 1)
+            XCTAssertNotNil(a, l.rawValue); XCTAssertNotNil(b, l.rawValue)
+            XCTAssertFalse(a! == b!, l.rawValue)
+        }
+    }
+
+    func testLayoutsAdaptToTheNumberOfSources() {
+        XCTAssertEqual(MixGeometry.tiles(.grid3, count: 5).count, 5)
+        XCTAssertEqual(MixGeometry.tiles(.grid3, count: 12).count, 9)          // capped
+        XCTAssertEqual(MixGeometry.tiles(.sideBySide, count: 1), [MixTile(MixRect(x: 0, y: 0, w: 1920, h: 1080))])
+        XCTAssertEqual(MixGeometry.tiles(.spotlight, count: 4).count, 4)
+        XCTAssertEqual(MixGeometry.tiles(.grid, count: 0), [])
+        var s = MixScene(); s.layout = .grid
+        s.slots[0] = "a"; s.slots[5] = "b"                                       // gaps between slots don't leave holes
+        XCTAssertEqual(s.visible(), ["a", "b"])
+        XCTAssertEqual(s.tiles().count, 2)
+    }
+
+    func testPipCornerAndDiagonal() {
+        for c in PipCorner.allCases {
+            let t = MixGeometry.tiles(.pip, count: 2, corner: c)
+            let inset = t[1].rect
+            let left = c == .topLeft || c == .bottomLeft, top = c == .topLeft || c == .topRight
+            XCTAssertEqual(inset.midX < 960, left, c.rawValue)
+            XCTAssertEqual(inset.midY < 540, top, c.rawValue)
+        }
+        let d = MixGeometry.tiles(.diagonal, count: 2)
+        XCTAssertEqual(d.map { $0.clip }, [.diagonalA, .diagonalB])
+        XCTAssertTrue(MixGeometry.onDiagonalA(x: 384, y: 540))
+        XCTAssertFalse(MixGeometry.onDiagonalA(x: 1536, y: 540))
+    }
+
+    /// The 0.8.3.2 bug: adding the second Android camera replaced the first in slot A (and the scene
+    /// stayed on Single), so Zoom showed only one camera.
+    func testAddingASecondCameraKeepsTheFirstAndShowsBoth() {
+        var s = MixScene()
+        XCTAssertEqual(s.add("android:DexCast SM-G996U"), 0)
+        XCTAssertEqual(s.layout, .single)
+        XCTAssertEqual(s.add("android:DexCast SM-X910"), 1)
+        XCTAssertEqual(s.slots[0], "android:DexCast SM-G996U")
+        XCTAssertEqual(s.layout, .sideBySide)
+        XCTAssertEqual(s.visible().count, 2)
+        XCTAssertEqual(s.add("android:DexCast SM-X910"), 1)                  // adding again is a no-op
+        s.layout = .grid; XCTAssertEqual(s.add("mac-cam:1"), 2); XCTAssertEqual(s.layout, .grid)   // chosen layout kept
+    }
+
+    func testOldSavedScenesStillLoadAndNewOnesRoundTrip() throws {
+        let old = #"{"layout":"2x2","slots":["android:S21",null,"screen",null],"program":0,"transition":"cut"}"#
+        let s = try JSONDecoder().decode(MixScene.self, from: Data(old.utf8))
+        XCTAssertEqual(s.layout, .grid); XCTAssertEqual(s.slots.count, 9); XCTAssertEqual(s.slots[2], "screen")
+        XCTAssertEqual(s.corner, .bottomRight)
+        var n = s; n.layout = .spotlight; n.corner = .topLeft; n.framing = [0: .fit]
+        let back = try JSONDecoder().decode(MixScene.self, from: JSONEncoder().encode(n))
+        XCTAssertEqual(back, n)
+        XCTAssertFalse(back.fills(slot: 0, sourcePrefersFill: true))
+        XCTAssertTrue(back.fills(slot: 2, sourcePrefersFill: true))
+        let junk = try JSONDecoder().decode(MixScene.self, from: Data(#"{"layout":"hexagon"}"#.utf8))
+        XCTAssertEqual(junk.layout, .single)
     }
 
     func testFitAndFill() {
@@ -78,13 +150,13 @@ final class MixerTests: XCTestCase {
         XCTAssertFalse(s.shouldFade(to: next))                     // the new scene's setting decides
         XCTAssertFalse(s.shouldFade(to: s))                         // nothing changed: no fade
         s.layout = .grid
-        XCTAssertEqual(s.visible(), ["android:S21", "mac-cam:1", "screen", nil])
-        s.layout = .pip
-        XCTAssertEqual(s.visible().count, 2)
+        XCTAssertEqual(s.visible(), ["android:S21", "mac-cam:1", "screen"])
+        s.layout = .pip; s.program = 1
+        XCTAssertEqual(s.visible(), ["mac-cam:1", "android:S21", "screen"])   // main first
         XCTAssertEqual(s.usedSources, ["android:S21", "mac-cam:1", "screen"])
         s.program = 7
         s.layout = .single
-        XCTAssertEqual(s.visible(), [nil])                           // out-of-range program shows black, no crash
+        XCTAssertEqual(s.visible(), [])                              // empty/out-of-range main shows black, no crash
     }
 
     func testVirtualCameraChoicePrefersOurOwnThenOBS() {

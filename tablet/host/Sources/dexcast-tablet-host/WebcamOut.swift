@@ -22,7 +22,7 @@ final class WebcamOut {
 
     func start() {
         var s = MixScene()
-        s.layout = .single; s.slots = ["cam", nil, nil, nil]; s.program = 0; s.transition = .cut
+        s.layout = .single; s.slots[0] = "cam"; s.program = 0; s.transition = .cut
         engine.setScene(s, now: CACurrentMediaTime())
         let t = DispatchSource.makeTimerSource(queue: q)
         t.schedule(deadline: .now(), repeating: 1.0 / Double(MixGeometry.fps), leeway: .milliseconds(2))

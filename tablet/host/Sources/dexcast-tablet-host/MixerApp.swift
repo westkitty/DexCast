@@ -116,9 +116,12 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     private let mixer = MixerController()
     private var scene = MixScene()
     private let preview = NSView()
-    private let layoutPicker = NSSegmentedControl(labels: MixLayout.allCases.map { $0.label }, trackingMode: .selectOne, target: nil, action: nil)
+    private let layoutPicker = NSPopUpButton(frame: .zero, pullsDown: false)     // v8.4: ten layouts
+    private let cornerPicker = NSSegmentedControl(labels: PipCorner.allCases.map { $0.label }, trackingMode: .selectOne, target: nil, action: nil)
+    private var framingPopups: [NSPopUpButton] = []
     private let transitionPicker = NSSegmentedControl(labels: ["Cut", "Fade"], trackingMode: .selectOne, target: nil, action: nil)
-    private let programPicker = NSSegmentedControl(labels: ["A", "B", "C", "D"], trackingMode: .selectOne, target: nil, action: nil)
+    private static let slotNames = ["A", "B", "C", "D", "E", "F", "G", "H", "I"]
+    private let programPicker = NSSegmentedControl(labels: MixerAppDelegate.slotNames, trackingMode: .selectOne, target: nil, action: nil)
     private var slotPopups: [NSPopUpButton] = []
     private let outputLabel = NSTextField(wrappingLabelWithString: "Looking for the virtual camera…")
     private let sourcesLabel = NSTextField(wrappingLabelWithString: "")
@@ -137,6 +140,12 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         browseAndroid()
         rebuildChoices()
         if scene.usedSources.isEmpty { defaultScene() }
+        // v8.4: every phone/tablet added to the mixer gets a slot (0.8.3.2 and older dropped the first one
+        // when a second was added); two or more cameras on Single switch to Side by side.
+        if !UserDefaults.standard.bool(forKey: "mixerSlotsFixed084") {
+            for ch in choices where ch.id.hasPrefix("android:") { scene.add(ch.id) }
+            UserDefaults.standard.set(true, forKey: "mixerSlotsFixed084")
+        }
         applyScene(save: false)
         mixer.onPreview = { [weak self] pb in
             guard let self = self, let surface = CVPixelBufferGetIOSurface(pb)?.takeUnretainedValue() else { return }
@@ -172,21 +181,32 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         preview.heightAnchor.constraint(equalToConstant: 540).isActive = true
         root.addArrangedSubview(preview)
 
+        layoutPicker.addItems(withTitles: MixLayout.allCases.map { $0.label })
         layoutPicker.target = self; layoutPicker.action = #selector(layoutChanged)
+        cornerPicker.target = self; cornerPicker.action = #selector(cornerChanged)
         transitionPicker.target = self; transitionPicker.action = #selector(transitionChanged)
         programPicker.target = self; programPicker.action = #selector(programChanged)
-        root.addArrangedSubview(row([label("Layout"), layoutPicker, label("Switch"), transitionPicker, label("On air (Single)"), programPicker]))
+        root.addArrangedSubview(row([label("Layout"), layoutPicker, label("Corner (PiP)"), cornerPicker, label("Switch"), transitionPicker]))
+        root.addArrangedSubview(row([label("Main / on air"), programPicker]))
 
-        var slotViews: [NSView] = []
-        for i in 0..<4 {
-            let p = NSPopUpButton(frame: .zero, pullsDown: false)
-            p.tag = i
-            p.target = self; p.action = #selector(slotChanged(_:))
-            p.widthAnchor.constraint(equalToConstant: 200).isActive = true
-            slotPopups.append(p)
-            slotViews += [label(["A", "B", "C", "D"][i]), p]
+        // Nine slots (A–I) in three rows; each has Auto / Fill / Fit framing (Fit = whole picture, bars if needed).
+        for rowStart in stride(from: 0, to: MixScene.slotCount, by: 3) {
+            var slotViews: [NSView] = []
+            for i in rowStart..<(rowStart + 3) {
+                let p = NSPopUpButton(frame: .zero, pullsDown: false)
+                p.tag = i
+                p.target = self; p.action = #selector(slotChanged(_:))
+                p.widthAnchor.constraint(equalToConstant: 190).isActive = true
+                slotPopups.append(p)
+                let f = NSPopUpButton(frame: .zero, pullsDown: false)
+                f.addItems(withTitles: ["Auto", "Fill", "Fit"])
+                f.tag = i
+                f.target = self; f.action = #selector(framingChanged(_:))
+                framingPopups.append(f)
+                slotViews += [label(Self.slotNames[i]), p, f]
+            }
+            root.addArrangedSubview(row(slotViews))
         }
-        root.addArrangedSubview(row(slotViews))
 
         let add = NSButton(title: "Add Android camera…", target: self, action: #selector(addAndroid(_:)))
         let flip = NSButton(title: "Flip Android camera (front/back)", target: self, action: #selector(flipAndroid(_:)))
@@ -254,19 +274,21 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
 
     private func defaultScene() {
         var s = MixScene()
-        let a = choices.first { $0.id.hasPrefix("android:") }?.id
-        let m = choices.first { $0.id.hasPrefix("mac-cam:") }?.id
-        s.slots = [a ?? m, a == nil ? nil : m, "screen", nil]
+        for ch in choices where ch.id.hasPrefix("android:") { s.add(ch.id) }
+        if s.usedSources.isEmpty, let m = choices.first(where: { $0.id.hasPrefix("mac-cam:") })?.id { s.add(m) }
         scene = s
     }
 
     private func syncControls() {
-        layoutPicker.selectedSegment = MixLayout.allCases.firstIndex(of: scene.layout) ?? 0
+        layoutPicker.selectItem(at: MixLayout.allCases.firstIndex(of: scene.layout) ?? 0)
+        cornerPicker.selectedSegment = PipCorner.allCases.firstIndex(of: scene.corner) ?? 3
+        cornerPicker.isEnabled = scene.layout == .pip
+        for (i, f) in framingPopups.enumerated() { f.selectItem(at: MixFraming.allCases.firstIndex(of: scene.framing[i] ?? .auto) ?? 0) }
         transitionPicker.selectedSegment = scene.transition == .cut ? 0 : 1
         programPicker.selectedSegment = scene.program
-        programPicker.isEnabled = scene.layout == .single
+        programPicker.isEnabled = scene.layout.hasMain
         for (i, p) in slotPopups.enumerated() {
-            let want = scene.slots[i]
+            let want = i < scene.slots.count ? scene.slots[i] : nil
             let idx = p.itemArray.firstIndex { ($0.representedObject as? String) == want } ?? 0
             p.selectItem(at: idx)
         }
@@ -287,7 +309,18 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     }
 
     @objc private func layoutChanged() {
-        scene.layout = MixLayout.allCases[max(0, layoutPicker.selectedSegment)]
+        scene.layout = MixLayout.allCases[max(0, layoutPicker.indexOfSelectedItem)]
+        applyScene()
+    }
+
+    @objc private func cornerChanged() {
+        scene.corner = PipCorner.allCases[max(0, cornerPicker.selectedSegment)]
+        applyScene()
+    }
+
+    @objc private func framingChanged(_ sender: NSPopUpButton) {
+        let f = MixFraming.allCases[max(0, sender.indexOfSelectedItem)]
+        scene.framing[sender.tag] = f == .auto ? nil : f
         applyScene()
     }
 
@@ -347,8 +380,9 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         var list = savedAndroid()
         if !list.contains(bonjour) { list.append(bonjour); UserDefaults.standard.set(list, forKey: Self.androidKey) }
         rebuildChoices()
-        // Put the new camera on air in slot A unless it's already in a slot.
-        if !scene.slots.contains(src.id) { scene.slots[0] = src.id }
+        // v8.4: the new camera takes the first EMPTY slot (it used to replace slot A, so adding the tablet
+        // after the phone dropped the phone), and two cameras on Single switch to Side by side.
+        if scene.add(src.id) == nil { scene.slots[scene.slots.count - 1] = src.id }
         mixer.drop(src.id)   // restart with the code if it was waiting
         applyScene()
     }
@@ -514,7 +548,18 @@ enum MixerSelfTest {
         // Quadrant C holds a 4:3 screen fitted into 960x540: bars left and right, blue in the middle.
         expect("2x2", frame(s), [(480, 270, red), (1440, 270, green), (480, 810, blue), (1440, 810, yellow), (20, 810, black)])
         var empty = s; empty.slots = ["a", nil, nil, nil]
-        expect("2x2 empty slots stay black", frame(empty), [(480, 270, red), (1440, 810, black)])
+        expect("2x2 with one camera adapts to full screen", frame(empty), [(480, 270, red), (1440, 810, red)])
+
+        // v8.4: all ten layouts with two cameras (the phone + tablet case): both must be on screen.
+        for l in MixLayout.allCases {
+            var two = MixScene(); two.transition = .cut; two.layout = l
+            two.slots[0] = "a"; two.slots[1] = "b"
+            let tiles = two.tiles()
+            let want = l == .single ? [red] : [red, green]
+            let pts = want.indices.compactMap { i in MixGeometry.probe(tiles, i).map { ($0.x, $0.y, want[i]) } }
+            check("layout \(l.label): \(want.count) camera(s) placed", pts.count == want.count)
+            expect("layout \(l.label)", frame(two), pts)
+        }
 
         // Fade A -> B
         var f = MixScene(); f.slots = ["a", "b", nil, nil]; f.layout = .single; f.program = 0; f.transition = .cut
@@ -579,6 +624,7 @@ enum MixerSelfTest {
             // v8.3.2: read back what apps (Zoom) receive: it must be OUR picture, not the OBS placeholder.
             let rb = sink.readBack(seconds: 2) { sink.send(pb) }
             let ours = rb.centers.filter { near(RGB(r: Int($0.2), g: Int($0.1), b: Int($0.0)), blue) }.count
+            layoutReadBack(sink: sink, check: check)
             check("Zoom's view of the camera shows DexCast's picture", rb.frames >= 20 && ours * 10 >= rb.centers.count * 9 && !rb.centers.isEmpty,
                   rb.error.isEmpty ? "\(rb.frames) frames out, \(ours)/\(rb.centers.count) ours" : rb.error)
             sink.disconnect()
@@ -604,6 +650,33 @@ enum MixerSelfTest {
         while (onMain == nil || returnedAt == 0) && Date() < deadline { RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.02)) }
         let ms = (returnedAt == 0 ? 3000 : (returnedAt - t0) * 1000)
         return (onMain, returnedAt == 0 || ms > 1000, ms)
+    }
+
+    /// v8.4, real Mac only: every layout with two synthetic cameras, rendered, sent to the virtual camera and
+    /// read back from its app-facing stream (what Zoom gets). Both tiles must be there in every layout.
+    static func layoutReadBack(sink: VirtualCameraSink, check: (String, Bool, String) -> Void) {
+        let red = RGB(r: 255, g: 0, b: 0), green = RGB(r: 0, g: 255, b: 0)
+        let a = solid(1280, 720, red), b = solid(1080, 1920, green)     // a landscape tablet + a portrait phone
+        let e = MixerEngine()
+        for l in MixLayout.allCases {
+            var s = MixScene(); s.transition = .cut; s.layout = l; s.slots[0] = "a"; s.slots[1] = "b"
+            e.setScene(s, now: 0)
+            let rb = sink.readBack(seconds: 0.8) {
+                if let pb = e.render(e.compose(now: CACurrentMediaTime()) { id in id == "a" ? (a, true) : id == "b" ? (b, true) : nil }) { sink.send(pb) }
+            }
+            guard let last = rb.last else { check("Zoom read-back \(l.label)", false, rb.error.isEmpty ? "no frame came out" : rb.error); continue }
+            let tiles = s.tiles()
+            let want = l == .single ? [red] : [red, green]
+            var detail: [String] = []
+            var ok = true
+            for i in want.indices {
+                guard let p = MixGeometry.probe(tiles, i) else { ok = false; continue }
+                let got = pixel(last, p.x, p.y)
+                if !near(got, want[i]) { ok = false }
+                detail.append("\(i == 0 ? "A" : "B")@\(p.x),\(p.y)=\(got.r),\(got.g),\(got.b)")
+            }
+            check("Zoom read-back \(l.label): both cameras", ok, detail.joined(separator: " "))
+        }
     }
 
     enum Loop { case ok(RGB), skipped(String), failed(String) }

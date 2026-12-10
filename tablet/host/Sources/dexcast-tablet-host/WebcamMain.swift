@@ -54,7 +54,7 @@ final class CameraFeeder {
     /// Main thread.
     func start() {
         var s = MixScene()
-        s.layout = .single; s.slots = ["cam", nil, nil, nil]; s.program = 0; s.transition = .cut
+        s.layout = .single; s.slots[0] = "cam"; s.program = 0; s.transition = .cut
         engine.setScene(s, now: CACurrentMediaTime())
         source.onStatus = { [weak self] st in
             Status.emit(["event": "feed", "camera": st])

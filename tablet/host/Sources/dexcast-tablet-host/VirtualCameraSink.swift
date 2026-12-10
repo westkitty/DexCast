@@ -146,18 +146,19 @@ final class VirtualCameraSink {
 
     /// v8.3.2 self-test: reads the camera's app-facing stream (exactly what Zoom receives) while `feed` runs
     /// at ~30 fps, and returns the centre pixel (B, G, R) of every BGRA frame that came out.
-    func readBack(seconds: Double, feed: () -> Void) -> (frames: Int, centers: [(UInt8, UInt8, UInt8)], error: String) {
-        guard queue != nil else { return (0, [], "not connected") }
+    func readBack(seconds: Double, feed: () -> Void) -> (frames: Int, centers: [(UInt8, UInt8, UInt8)], error: String, last: CVPixelBuffer?) {
+        guard queue != nil else { return (0, [], "not connected", nil) }
         let streams = Self.ids(deviceID, kCMIODevicePropertyStreams)
-        guard let src = streams.first(where: { Self.direction($0) == 1 }) ?? streams.first else { return (0, [], "no output stream") }
+        guard let src = streams.first(where: { Self.direction($0) == 1 }) ?? streams.first else { return (0, [], "no output stream", nil) }
         var q: Unmanaged<CMSimpleQueue>?
         let st = CMIOStreamCopyBufferQueue(src, { _, _, _ in }, nil, &q)
-        guard st == noErr, let out = q?.takeRetainedValue() else { return (0, [], "can't open output (\(st))") }
+        guard st == noErr, let out = q?.takeRetainedValue() else { return (0, [], "can't open output (\(st))", nil) }
         let started = CMIODeviceStartStream(deviceID, src)
-        guard started == noErr else { return (0, [], "can't start output (\(started))") }
+        guard started == noErr else { return (0, [], "can't start output (\(started))", nil) }
         defer { CMIODeviceStopStream(deviceID, src) }
         var frames = 0
         var centers: [(UInt8, UInt8, UInt8)] = []
+        var last: CVPixelBuffer?
         let end = Date().addingTimeInterval(seconds)
         while Date() < end {
             feed()
@@ -165,6 +166,7 @@ final class VirtualCameraSink {
                 let sb = Unmanaged<CMSampleBuffer>.fromOpaque(e).takeRetainedValue()
                 frames += 1
                 guard let pb = CMSampleBufferGetImageBuffer(sb), CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_32BGRA else { continue }
+                last = pb
                 CVPixelBufferLockBaseAddress(pb, .readOnly)
                 if let base = CVPixelBufferGetBaseAddress(pb) {
                     let w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb)
@@ -175,7 +177,7 @@ final class VirtualCameraSink {
             }
             Thread.sleep(forTimeInterval: 1.0 / 30)
         }
-        return (frames, centers, "")
+        return (frames, centers, "", last)
     }
 
     /// Frames waiting in the camera's input queue (the extension drains it as it takes frames).
