@@ -539,7 +539,15 @@ enum MixerSelfTest {
         let ok = sink.connect()
         check("virtual camera discovery runs", true, ok ? "connected to \(sink.deviceName ?? "?")" :
               "no virtual camera here (\(sink.lastError)); devices: \(names.joined(separator: ", "))")
-        if ok { sink.send(solid(1920, 1080, blue)); sink.disconnect() }
+        if ok {
+            // Real Mac with the camera extension: feed 2 s of 30 fps frames and check it takes them.
+            let pb = solid(1920, 1080, blue)
+            for _ in 0..<60 { sink.send(pb); Thread.sleep(forTimeInterval: 1.0 / 30) }
+            Thread.sleep(forTimeInterval: 0.3)
+            check("virtual camera takes frames", sink.framesSent >= 50 && sink.queued < 8,
+                  "\(sink.framesSent) sent, \(sink.queued) still queued")
+            sink.disconnect()
+        }
 
         Status.emit(["event": "mixer-selftest", "pass": allOK, "checks": checks.count, "msPerFrame": ms,
                      "failed": checks.filter { ($0["ok"] as? Bool) == false }.map { $0["name"] as? String ?? "" }])

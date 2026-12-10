@@ -110,6 +110,9 @@ final class VirtualCameraSink {
         if st != noErr { Unmanaged.passUnretained(sample).release() } else { framesSent += 1 }
     }
 
+    /// Frames waiting in the camera's input queue (the extension drains it as it takes frames).
+    var queued: Int { queue.map { Int(CMSimpleQueueGetCount($0)) } ?? 0 }
+
     func disconnect() {
         if queue != nil { CMIODeviceStopStream(deviceID, streamID) }
         queue = nil
