@@ -15,8 +15,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // v5 menu bar mode: optionally no Dock icon, and Cast to Tablet ready at launch so the
         // tablet can wake-and-connect without anyone touching the Mac.
         MenuBarPrefs.applyDockIcon()
-        // v8.3.2: the chosen phone/tablet stays "OBS Virtual Camera" with no window open.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { _ = ZoomCameraFeeder.shared }
+        // v8.5: the Webcam Mixer keeps "OBS Virtual Camera" fed (headless) with the user's mix or preset.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { _ = WebcamMixerController.shared }
         if TabletMirrorController.shared.autoStart {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) { TabletMirrorController.shared.start() }
         }

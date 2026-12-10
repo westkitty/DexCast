@@ -80,6 +80,22 @@ public struct MixTile: Equatable {
     public init(_ rect: MixRect, clip: MixClip = .rect) { self.rect = rect; self.clip = clip }
 }
 
+/// v8.5: what the user dragged in the mixer preview, per layout (nil = the layout's default).
+/// Fractions of the frame (0…1, top-left origin).
+public struct MixParams: Codable, Equatable {
+    /// The vertical divider (side by side, main + sidebar, 2-column grids).
+    public var splitX: Double?
+    /// The horizontal divider (stacked, big + strip, 2-row grids).
+    public var splitY: Double?
+    /// Diagonal split: where the line meets the top and bottom edges. top > bottom = "/", top < bottom = "\".
+    public var diagTop: Double?
+    public var diagBottom: Double?
+    /// Picture-in-picture windows (normalized x, y, w, h), in inset order.
+    public var pip: [MixRect]?
+    public init() {}
+    public var isEmpty: Bool { self == MixParams() }
+}
+
 public enum MixTransition: String, CaseIterable, Codable {
     case cut, fade
     public static let fadeSeconds = 0.5
@@ -89,11 +105,12 @@ public enum MixGeometry {
     public static let outputWidth = 1920
     public static let outputHeight = 1080
     public static let fps = 30
-    /// Where the diagonal crosses the top and bottom edges (fraction of the width).
+    /// Where the diagonal crosses the top and bottom edges by default (fraction of the width).
     public static let diagonalTop = 0.6, diagonalBottom = 0.4
+    static func clampSplit(_ v: Double) -> Double { min(max(v, 0.1), 0.9) }
 
     /// Tiles for `count` sources (clamped to the layout's maximum). Index i = i-th source of MixScene.visible().
-    public static func tiles(_ layout: MixLayout, count: Int, corner: PipCorner = .bottomRight,
+    public static func tiles(_ layout: MixLayout, count: Int, corner: PipCorner = .bottomRight, params: MixParams = MixParams(),
                              width W: Double = Double(outputWidth), height H: Double = Double(outputHeight)) -> [MixTile] {
         let n = min(max(count, 0), layout.slots)
         if n == 0 { return [] }
@@ -103,10 +120,10 @@ public enum MixGeometry {
         case .single:
             return [MixTile(full)]
         case .sideBySide:
-            let half = (W / 2).rounded(.down)
+            let half = (W * clampSplit(params.splitX ?? 0.5)).rounded(.down)
             return [MixTile(MixRect(x: 0, y: 0, w: half, h: H)), MixTile(MixRect(x: half, y: 0, w: W - half, h: H))]
         case .stacked:
-            let half = (H / 2).rounded(.down)
+            let half = (H * clampSplit(params.splitY ?? 0.5)).rounded(.down)
             return [MixTile(MixRect(x: 0, y: 0, w: W, h: half)), MixTile(MixRect(x: 0, y: half, w: W, h: H - half))]
         case .diagonal:
             return [MixTile(full, clip: .diagonalA), MixTile(full, clip: .diagonalB)]
@@ -115,6 +132,11 @@ public enum MixGeometry {
             let iw = (W * 0.28).rounded(), ih = (H * 0.28).rounded(), m = (W * 0.02).rounded()
             var out = [MixTile(full)]
             for k in 0..<(n - 1) {
+                if let custom = params.pip?[safe: k] {
+                    out.append(MixTile(MixRect(x: (custom.x * W).rounded(), y: (custom.y * H).rounded(),
+                                               w: (custom.w * W).rounded(), h: (custom.h * H).rounded())))
+                    continue
+                }
                 let left = corner == .topLeft || corner == .bottomLeft
                 let top = corner == .topLeft || corner == .topRight
                 let x = left ? m : W - iw - m
@@ -122,17 +144,19 @@ public enum MixGeometry {
                 out.append(MixTile(MixRect(x: x, y: y, w: iw, h: ih)))
             }
             return out
-        case .grid, .grid3:
+        case .grid:
+            return grid(n, W: W, H: H, splitX: params.splitX, splitY: params.splitY)
+        case .grid3:
             return grid(n, W: W, H: H)
         case .bigStrip:
             // Main on top (80 % high), the others in a row along the bottom.
-            let mainH = (H * 0.78).rounded()
+            let mainH = (H * clampSplit(params.splitY ?? 0.78)).rounded()
             var out = [MixTile(MixRect(x: 0, y: 0, w: W, h: mainH))]
             out += row(n - 1, x: 0, y: mainH, w: W, h: H - mainH)
             return out
         case .sidebar:
             // Main on the left (75 % wide), the others stacked in a column on the right.
-            let mainW = (W * 0.75).rounded()
+            let mainW = (W * clampSplit(params.splitX ?? 0.75)).rounded()
             var out = [MixTile(MixRect(x: 0, y: 0, w: mainW, h: H))]
             let k = n - 1
             let each = (H / Double(k)).rounded(.down)
@@ -155,9 +179,18 @@ public enum MixGeometry {
     }
 
     /// Even grid for n sources: columns = ceil(sqrt(n)); a short last row is centred.
-    static func grid(_ n: Int, W: Double, H: Double) -> [MixTile] {
+    static func grid(_ n: Int, W: Double, H: Double, splitX: Double? = nil, splitY: Double? = nil) -> [MixTile] {
         let cols = Int(Double(n).squareRoot().rounded(.up))
         let rows = Int((Double(n) / Double(cols)).rounded(.up))
+        if cols == 2 && (splitX != nil || splitY != nil) {
+            // 2-column grids (2, 3 or 4 cameras) follow the dragged cross.
+            let x = (W * clampSplit(splitX ?? 0.5)).rounded(.down)
+            let y = rows == 2 ? (H * clampSplit(splitY ?? 0.5)).rounded(.down) : H
+            let cells = [MixRect(x: 0, y: 0, w: x, h: y), MixRect(x: x, y: 0, w: W - x, h: y),
+                         MixRect(x: 0, y: y, w: x, h: H - y), MixRect(x: x, y: y, w: W - x, h: H - y)]
+            if n == 3 { return [MixTile(cells[0]), MixTile(cells[1]), MixTile(MixRect(x: 0, y: y, w: W, h: H - y))] }
+            return cells.prefix(n).map { MixTile($0) }
+        }
         let cw = (W / Double(cols)).rounded(.down), rh = (H / Double(rows)).rounded(.down)
         var out: [MixTile] = []
         for i in 0..<n {
@@ -187,16 +220,19 @@ public enum MixGeometry {
     }
 
     /// True if (x, y) (top-left origin) is on the A side of the diagonal split.
-    public static func onDiagonalA(x: Double, y: Double, width W: Double = Double(outputWidth), height H: Double = Double(outputHeight)) -> Bool {
-        let edge = W * (diagonalTop + (diagonalBottom - diagonalTop) * (y / H))
+    public static func onDiagonalA(x: Double, y: Double, top: Double = diagonalTop, bottom: Double = diagonalBottom,
+                                   width W: Double = Double(outputWidth), height H: Double = Double(outputHeight)) -> Bool {
+        let edge = W * (top + (bottom - top) * (y / H))
         return x < edge
     }
 
     /// A point where tile i is visible on top (not covered by later tiles): for tests and the read-back check.
-    public static func probe(_ tiles: [MixTile], _ i: Int, width W: Double = Double(outputWidth), height H: Double = Double(outputHeight)) -> (x: Int, y: Int)? {
+    public static func probe(_ tiles: [MixTile], _ i: Int, params: MixParams = MixParams(),
+                             width W: Double = Double(outputWidth), height H: Double = Double(outputHeight)) -> (x: Int, y: Int)? {
         let t = tiles[i]
-        if t.clip == .diagonalA { return (Int(W * 0.2), Int(H / 2)) }
-        if t.clip == .diagonalB { return (Int(W * 0.8), Int(H / 2)) }
+        let mid = W * ((params.diagTop ?? diagonalTop) + (params.diagBottom ?? diagonalBottom)) / 2
+        if t.clip == .diagonalA { return (Int(mid / 2), Int(H / 2)) }
+        if t.clip == .diagonalB { return (Int((mid + W) / 2), Int(H / 2)) }
         let r = t.rect
         let fr = [0.5, 0.3, 0.7, 0.15, 0.85]
         for fy in fr { for fx in fr {
@@ -250,6 +286,15 @@ public struct MixScene: Equatable, Codable {
     public var corner: PipCorner = .bottomRight
     /// Framing override per slot index (missing = auto).
     public var framing: [Int: MixFraming] = [:]
+    /// v8.5: dragged dividers / diagonal / PiP windows, saved per layout (key = MixLayout.rawValue).
+    public var params: [String: MixParams] = [:]
+
+    public var currentParams: MixParams {
+        get { params[layout.rawValue] ?? MixParams() }
+        set { params[layout.rawValue] = newValue.isEmpty ? nil : newValue }
+    }
+    /// "Reset layout": back to the default proportions for the current layout.
+    public mutating func resetLayout() { params[layout.rawValue] = nil }
 
     public init() {}
 
@@ -262,6 +307,7 @@ public struct MixScene: Equatable, Codable {
         transition = (try? c.decodeIfPresent(MixTransition.self, forKey: .transition)) ?? .fade
         corner = (try? c.decodeIfPresent(PipCorner.self, forKey: .corner)) ?? .bottomRight
         framing = (try? c.decodeIfPresent([Int: MixFraming].self, forKey: .framing)) ?? [:]
+        params = (try? c.decodeIfPresent([String: MixParams].self, forKey: .params)) ?? [:]
     }
 
     /// Slot indexes shown, in tile order: the main first for main-based layouts, then the other filled
@@ -284,7 +330,7 @@ public struct MixScene: Equatable, Codable {
     public func visible() -> [String?] { visibleSlots().map { slots[$0] } }
 
     public func tiles(width: Double = Double(MixGeometry.outputWidth), height: Double = Double(MixGeometry.outputHeight)) -> [MixTile] {
-        MixGeometry.tiles(layout, count: visibleSlots().count, corner: corner, width: width, height: height)
+        MixGeometry.tiles(layout, count: visibleSlots().count, corner: corner, params: currentParams, width: width, height: height)
     }
 
     /// Fill (true) or fit (false) for slot i, given whether its source prefers filling (cameras do).

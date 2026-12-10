@@ -83,20 +83,27 @@ final class MixerEngine {
     }
 
     /// v8.4: keeps `image` only on one side of the slanted split line (a hard-edged gradient mask).
-    private lazy var diagonalMask: CIImage = {
+    /// v8.5: the line can be dragged/flipped, so the mask is rebuilt when it moves.
+    private var maskCache: (top: Double, bottom: Double, image: CIImage)?
+    private var diagonalMask: CIImage {
+        let p = scene.currentParams
+        let top = p.diagTop ?? MixGeometry.diagonalTop, bottom = p.diagBottom ?? MixGeometry.diagonalBottom
+        if let c = maskCache, c.top == top, c.bottom == bottom { return c.image }
         let W = Double(width), H = Double(height)
-        // Line from (top W*0.6) to (bottom W*0.4) in top-left coords = CI (0.6W, H) -> (0.4W, 0).
-        let dx = (MixGeometry.diagonalBottom - MixGeometry.diagonalTop) * W, dy = -H
+        // Line from (top·W, top edge) to (bottom·W, bottom edge) in top-left coords = CI (top·W, H) -> (bottom·W, 0).
+        let dx = (bottom - top) * W, dy = -H
         let len = (dx * dx + dy * dy).squareRoot()
         let nx = -dy / len, ny = dx / len          // normal pointing to the right side
-        let cx = W * (MixGeometry.diagonalTop + MixGeometry.diagonalBottom) / 2, cy = H / 2
+        let cx = W * (top + bottom) / 2, cy = H / 2
         let f = CIFilter(name: "CILinearGradient")!
         f.setValue(CIVector(x: cx - nx * 0.75, y: cy - ny * 0.75), forKey: "inputPoint0")
         f.setValue(CIVector(x: cx + nx * 0.75, y: cy + ny * 0.75), forKey: "inputPoint1")
         f.setValue(CIColor(red: 1, green: 1, blue: 1), forKey: "inputColor0")   // left = side A
         f.setValue(CIColor(red: 0, green: 0, blue: 0), forKey: "inputColor1")
-        return f.outputImage!.cropped(to: CGRect(x: 0, y: 0, width: width, height: height))
-    }()
+        let img = f.outputImage!.cropped(to: CGRect(x: 0, y: 0, width: width, height: height))
+        maskCache = (top, bottom, img)
+        return img
+    }
 
     private func blendDiagonal(_ image: CIImage, over base: CIImage, sideA: Bool) -> CIImage {
         let mask = sideA ? diagonalMask : diagonalMask.applyingFilter("CIColorInvert")

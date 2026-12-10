@@ -1070,8 +1070,6 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         statsLabel.stringValue = msg
     }
 
-    private var webcam: WebcamOut?
-
     init(opts: ViewerOptions) { self.opts = opts }
 
     func applicationDidFinishLaunching(_ n: Notification) {
@@ -1109,24 +1107,8 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         session.onNotice = { [weak self] text in self?.statsLabel.stringValue = text }
         session.onClipboard = { [weak self] text in self?.receiveClipboard(text) }
         session.onRecording = { [weak self] on, msg in self?.showRecording(on, msg) }
-        // v8.2: viewing a phone/tablet CAMERA also makes it the Mac's virtual camera (Zoom, Brave, Jitsi).
-        session.onRemoteName = { [weak self, weak decoder] name in
-            guard let self = self, let decoder = decoder else { return }
-            if CameraFeed.isCameraStream(name) {
-                if self.webcam == nil {
-                    let w = WebcamOut()
-                    w.owner = "the \(name) View window"
-                    w.onStatus = { [weak self] text in self?.statsLabel.stringValue = text }
-                    decoder.copyTap = { [weak w] sb in w?.feed(sb) }
-                    w.start()
-                    self.webcam = w
-                }
-            } else if let w = self.webcam {
-                decoder.copyTap = nil
-                w.stop()
-                self.webcam = nil
-            }
-        }
+        // v8.5: View windows never write to the virtual camera any more; only the Webcam Mixer does
+        // (one owner, so Zoom can't be switched to a single camera behind the mixer's back).
         buildAccessory()
         syncMenuState()
         clipboardTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.pollClipboard() }

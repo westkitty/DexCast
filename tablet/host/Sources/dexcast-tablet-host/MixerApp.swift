@@ -16,20 +16,36 @@ enum MixerMain {
     static var delegate: MixerAppDelegate?
 
     static let usage = """
-    dexcast-tablet-host mixer — DexCast Webcam Mixer.
-      (no options)   open the mixer window
-      --selftest     headless check: layouts, fade, decode loopback, output discovery (prints DEXSTATUS, exit 0 = pass)
+    dexcast-tablet-host mixer — DexCast Webcam Mixer (the ONLY thing that writes to the virtual camera).
+      (no options)          open the mixer window
+      --headless            run without a window (DexCast keeps it running so Zoom always gets the mix);
+                            SIGUSR1 opens the window, closing the window goes back to headless
+      --preset single:NAME  headless with just one Android camera full screen (the saved mix is untouched)
+      --selftest            headless check: layouts, fade, decode loopback, output discovery (prints DEXSTATUS, exit 0 = pass)
     """
+    private static var signalSources: [DispatchSourceSignal] = []
 
     static func run(_ args: [String]) {
         setvbuf(stdout, nil, _IOLBF, 0)
         if args.contains("-h") || args.contains("--help") { print(usage); exit(0) }
         if args.contains("--selftest") { exit(MixerSelfTest.run() ? 0 : 1) }
         let app = NSApplication.shared
-        app.setActivationPolicy(.regular)
+        let headless = args.contains("--headless")
+        app.setActivationPolicy(headless ? .accessory : .regular)
         let d = MixerAppDelegate()
+        d.headless = headless
+        if let i = args.firstIndex(of: "--preset"), args.indices.contains(i + 1) { d.preset = args[i + 1] }
         delegate = d
         app.delegate = d
+        // v8.5: DexCast talks to the one long-lived mixer with signals: USR1 = show the window, TERM = stop cleanly
+        // (the virtual camera is released properly instead of the process just vanishing).
+        for (sig, action) in [(SIGUSR1, { d.showWindow() }), (SIGTERM, { NSApp.terminate(nil) }), (SIGINT, { NSApp.terminate(nil) })] as [(Int32, () -> Void)] {
+            signal(sig, SIG_IGN)
+            let s = DispatchSource.makeSignalSource(signal: sig, queue: .main)
+            s.setEventHandler(handler: action)
+            s.resume()
+            signalSources.append(s)
+        }
         Status.emit(["event": "mixer-starting"])
         app.run()
     }
@@ -112,10 +128,18 @@ struct MixerChoice {
 }
 
 final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
-    private var window: NSWindow!
+    private var window: NSWindow?
     private let mixer = MixerController()
     private var scene = MixScene()
     private let preview = NSView()
+    private let overlay = MixerEditOverlay()
+    private let flipButton = NSButton(title: "Flip diagonal  / ↔ \\", target: nil, action: nil)
+    private let resetButton = NSButton(title: "Reset layout", target: nil, action: nil)
+    private let receivingLabel = NSTextField(wrappingLabelWithString: "")
+    /// v8.5: started by DexCast without a window; a preset ("single:NAME") overrides the scene until the window opens.
+    var headless = false
+    var preset: String?
+    private var presetActive = false
     private let layoutPicker = NSPopUpButton(frame: .zero, pullsDown: false)     // v8.4: ten layouts
     private let cornerPicker = NSSegmentedControl(labels: PipCorner.allCases.map { $0.label }, trackingMode: .selectOne, target: nil, action: nil)
     private var framingPopups: [NSPopUpButton] = []
@@ -136,7 +160,12 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         if let d = UserDefaults.standard.data(forKey: Self.sceneKey), let s = try? JSONDecoder().decode(MixScene.self, from: d) { scene = s }
-        buildWindow()
+        if let p = preset, p.hasPrefix("single:") {
+            let name = String(p.dropFirst("single:".count))
+            var list = savedAndroid()
+            if !list.contains(name) { list.append(name); UserDefaults.standard.set(list, forKey: Self.androidKey) }
+        }
+        if !headless { buildWindow() }
         browseAndroid()
         rebuildChoices()
         if scene.usedSources.isEmpty { defaultScene() }
@@ -146,6 +175,13 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             for ch in choices where ch.id.hasPrefix("android:") { scene.add(ch.id) }
             UserDefaults.standard.set(true, forKey: "mixerSlotsFixed084")
         }
+        if let p = preset, p.hasPrefix("single:") {
+            let name = String(p.dropFirst("single:".count))
+            var s = MixScene(); s.layout = .single; s.transition = scene.transition
+            s.slots[0] = (androids[name] ?? makeAndroid(name)).id
+            scene = s
+            presetActive = true
+        }
         applyScene(save: false)
         mixer.onPreview = { [weak self] pb in
             guard let self = self, let surface = CVPixelBufferGetIOSurface(pb)?.takeUnretainedValue() else { return }
@@ -153,18 +189,48 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         }
         mixer.onOutput = { [weak self] name, err in self?.showOutput(name, err) }
         mixer.start()
-        statusTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.refreshSources() }
-        NSApp.activate(ignoringOtherApps: true)
+        statusTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            self?.refreshSources()
+            // Started by DexCast and DexCast is gone: stop (unless the user is working in the window).
+            if self?.headless == true, getppid() == 1, self?.window?.isVisible != true { NSApp.terminate(nil) }
+        }
+        Status.emit(["event": "mixer-window", "open": !headless])
+        if !headless { NSApp.activate(ignoringOtherApps: true) }
     }
 
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+    /// v8.5: closing the window keeps the mix running for Zoom; DexCast reopens it (SIGUSR1) with "Open Webcam Mixer".
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    func windowWillClose(_ notification: Notification) {
+        NSApp.setActivationPolicy(.accessory)
+        Status.emit(["event": "mixer-window", "open": false])
+    }
+
+    /// Opens (or brings back) the window. A one-camera preset gives way to the saved mix the user arranges here.
+    func showWindow() {
+        guard UIGuard.check("showWindow") else { return }
+        if presetActive {
+            presetActive = false
+            scene = MixScene()
+            if let d = UserDefaults.standard.data(forKey: Self.sceneKey), let s = try? JSONDecoder().decode(MixScene.self, from: d) { scene = s }
+            if scene.usedSources.isEmpty { defaultScene() }
+        }
+        NSApp.setActivationPolicy(.regular)
+        if window == nil { buildWindow(); rebuildChoices() }
+        applyScene(save: false)
+        window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        Status.emit(["event": "mixer-window", "open": true])
+    }
     func applicationWillTerminate(_ notification: Notification) { mixer.stop(); browser?.cancel() }
 
     // MARK: window
 
     private func buildWindow() {
-        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1000, height: 820),
-                          styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1000, height: 860),
+                              styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+        self.window = window
+        window.isReleasedWhenClosed = false
         window.title = "DexCast Webcam Mixer"
         window.delegate = self
         let root = NSStackView()
@@ -180,6 +246,18 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         preview.widthAnchor.constraint(equalToConstant: 960).isActive = true
         preview.heightAnchor.constraint(equalToConstant: 540).isActive = true
         root.addArrangedSubview(preview)
+        // v8.5: drag the dividers, the diagonal and the PiP windows right on the preview.
+        overlay.frame = NSRect(x: 0, y: 0, width: 960, height: 540)
+        overlay.autoresizingMask = [.width, .height]
+        overlay.scene = { [weak self] in self?.scene ?? MixScene() }
+        overlay.onChange = { [weak self] s, done in self?.dragged(s, done: done) }
+        preview.addSubview(overlay)
+        flipButton.target = self; flipButton.action = #selector(flipDiagonal)
+        resetButton.target = self; resetButton.action = #selector(resetLayout)
+        let hint = NSTextField(labelWithString: "Drag the yellow lines and boxes in the preview: dividers, the diagonal (ends = angle, middle = move), PiP windows (corner = resize).")
+        hint.font = .systemFont(ofSize: 11)
+        hint.textColor = .secondaryLabelColor
+        root.addArrangedSubview(row([hint, flipButton, resetButton]))
 
         layoutPicker.addItems(withTitles: MixLayout.allCases.map { $0.label })
         layoutPicker.target = self; layoutPicker.action = #selector(layoutChanged)
@@ -218,6 +296,9 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         sourcesLabel.font = .systemFont(ofSize: 12)
         sourcesLabel.textColor = .secondaryLabelColor
         sourcesLabel.preferredMaxLayoutWidth = 960
+        receivingLabel.font = .systemFont(ofSize: 13, weight: .semibold)
+        receivingLabel.preferredMaxLayoutWidth = 960
+        root.addArrangedSubview(receivingLabel)
         root.addArrangedSubview(outputLabel)
         root.addArrangedSubview(sourcesLabel)
 
@@ -287,6 +368,10 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         transitionPicker.selectedSegment = scene.transition == .cut ? 0 : 1
         programPicker.selectedSegment = scene.program
         programPicker.isEnabled = scene.layout.hasMain
+        flipButton.isEnabled = scene.layout == .diagonal
+        resetButton.isEnabled = !scene.currentParams.isEmpty
+        overlay.needsDisplay = true
+        receivingLabel.stringValue = "📺 Zoom receives: " + receiving()
         for (i, p) in slotPopups.enumerated() {
             let want = i < scene.slots.count ? scene.slots[i] : nil
             let idx = p.itemArray.firstIndex { ($0.representedObject as? String) == want } ?? 0
@@ -304,9 +389,30 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         for id in mixer.sources.keys where !needed.contains(id) { mixer.drop(id) }
         mixer.setScene(scene)
         syncControls()
-        if save, let d = try? JSONEncoder().encode(scene) { UserDefaults.standard.set(d, forKey: Self.sceneKey) }
+        if save, !presetActive, let d = try? JSONEncoder().encode(scene) { UserDefaults.standard.set(d, forKey: Self.sceneKey) }
         Status.emit(["event": "mixer-scene", "layout": scene.layout.rawValue, "program": scene.program])
+        Status.emit(["event": "mixer-receiving", "text": receiving(), "preset": presetActive,
+                     "sources": scene.visible().compactMap { $0 }])
     }
+
+    /// v8.5: plain words for what Zoom gets right now, e.g. "Picture-in-picture — SM-G996U, SM-X910".
+    private func receiving() -> String {
+        let names = scene.visible().compactMap { $0 }.map { id -> String in
+            let l = choices.first { $0.id == id }?.label ?? id
+            return l.replacingOccurrences(of: "Android: ", with: "").replacingOccurrences(of: "Mac: ", with: "")
+        }
+        let layout = scene.layout.label.split(separator: " ", maxSplits: 1).last.map(String.init) ?? scene.layout.label
+        return names.isEmpty ? "black (no camera picked)" : "\(layout) — \(names.joined(separator: ", "))"
+    }
+
+    /// Live while dragging (no save, no fade); saved when the mouse is released.
+    private func dragged(_ s: MixScene, done: Bool) {
+        scene = s
+        if done { applyScene() } else { mixer.setScene(scene); overlay.needsDisplay = true }
+    }
+
+    @objc private func flipDiagonal() { MixEdit.flipDiagonal(&scene); applyScene() }
+    @objc private func resetLayout() { scene.resetLayout(); applyScene() }
 
     @objc private func layoutChanged() {
         scene.layout = MixLayout.allCases[max(0, layoutPicker.indexOfSelectedItem)]
@@ -315,6 +421,7 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
 
     @objc private func cornerChanged() {
         scene.corner = PipCorner.allCases[max(0, cornerPicker.selectedSegment)]
+        MixEdit.clearPip(&scene)      // dragged PiP windows go back to the picked corner
         applyScene()
     }
 
@@ -460,6 +567,69 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     }
 }
 
+/// v8.5: transparent layer over the mixer preview: draws what can be dragged and turns mouse drags into MixEdit calls.
+final class MixerEditOverlay: NSView {
+    var scene: () -> MixScene = { MixScene() }
+    var onChange: ((MixScene, Bool) -> Void)?
+    private var dragging: MixDrag?
+    private var working = MixScene()
+
+    override var isFlipped: Bool { true }      // top-left origin, like MixGeometry
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    private func norm(_ e: NSEvent) -> (Double, Double) {
+        let p = convert(e.locationInWindow, from: nil)
+        return (Double(p.x / max(bounds.width, 1)), Double(p.y / max(bounds.height, 1)))
+    }
+
+    override func mouseDown(with e: NSEvent) {
+        let (x, y) = norm(e)
+        working = scene()
+        dragging = MixEdit.hit(working, x: x, y: y)
+    }
+
+    override func mouseDragged(with e: NSEvent) {
+        guard let d = dragging else { return }
+        let (x, y) = norm(e)
+        MixEdit.drag(&working, d, x: x, y: y)
+        onChange?(working, false)
+    }
+
+    override func mouseUp(with e: NSEvent) {
+        guard dragging != nil else { return }
+        dragging = nil
+        onChange?(working, true)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let W = bounds.width, H = bounds.height
+        NSColor.systemYellow.withAlphaComponent(0.9).setStroke()
+        for h in MixEdit.handles(scene()) {
+            switch h {
+            case let .line(x1, y1, x2, y2):
+                let path = NSBezierPath()
+                path.move(to: NSPoint(x: x1 * W, y: y1 * H))
+                path.line(to: NSPoint(x: x2 * W, y: y2 * H))
+                path.lineWidth = 3
+                path.setLineDash([8, 5], count: 2, phase: 0)
+                path.stroke()
+                for (hx, hy) in [(x1, y1), (x2, y2), ((x1 + x2) / 2, (y1 + y2) / 2)] {   // grab dots
+                    let dot = NSBezierPath(ovalIn: NSRect(x: hx * W - 6, y: hy * H - 6, width: 12, height: 12))
+                    NSColor.systemYellow.setFill(); dot.fill()
+                }
+            case let .box(r):
+                let rect = NSRect(x: r.x * W, y: r.y * H, width: r.w * W, height: r.h * H)
+                let path = NSBezierPath(rect: rect.insetBy(dx: 1, dy: 1))
+                path.lineWidth = 2
+                path.setLineDash([6, 4], count: 2, phase: 0)
+                path.stroke()
+                let grip = NSBezierPath(rect: NSRect(x: rect.maxX - 12, y: rect.maxY - 12, width: 12, height: 12))
+                NSColor.systemYellow.setFill(); grip.fill()
+            }
+        }
+    }
+}
+
 // MARK: - headless self-test (CI)
 
 /// Synthetic frames through the real mixer: every layout, cut and fade, the Android decode path
@@ -561,6 +731,14 @@ enum MixerSelfTest {
             expect("layout \(l.label)", frame(two), pts)
         }
 
+        // v8.5: dragged dividers, a moved + flipped diagonal and a moved/resized PiP window render where the user put them.
+        for (name, s) in draggedScenes() {
+            let tiles = s.tiles()
+            let pts = [red, green].indices.compactMap { i in MixGeometry.probe(tiles, i, params: s.currentParams).map { ($0.x, $0.y, [red, green][i]) } }
+            check("dragged \(name): both cameras placed", pts.count == 2)
+            expect("dragged \(name)", frame(s), pts)
+        }
+
         // Fade A -> B
         var f = MixScene(); f.slots = ["a", "b", nil, nil]; f.layout = .single; f.program = 0; f.transition = .cut
         _ = frame(f)                                   // A on air (cut in)
@@ -591,12 +769,6 @@ enum MixerSelfTest {
         case .skipped(let why): check("decode loopback (H.264 Annex B -> pixels)", true, "SKIPPED: \(why)")
         case .ok(let px): check("decode loopback (H.264 Annex B -> pixels)", near(px, red, 60), "got \(px.r),\(px.g),\(px.b)")
         case .failed(let why): check("decode loopback (H.264 Annex B -> pixels)", false, why)
-        }
-
-        switch viewTabletWebcam(solid(1280, 720, red)) {
-        case .skipped(let why): check("View Tablet camera -> virtual camera", true, "SKIPPED/partial: \(why)")
-        case .ok(let n): check("View Tablet camera -> virtual camera", true, "\(n.r) frames reached the camera")
-        case .failed(let why): check("View Tablet camera -> virtual camera", false, why)
         }
 
         // v8.3.1: the pairing-code request starts on a network/session queue; the UI callback must arrive on MAIN
@@ -654,51 +826,49 @@ enum MixerSelfTest {
 
     /// v8.4, real Mac only: every layout with two synthetic cameras, rendered, sent to the virtual camera and
     /// read back from its app-facing stream (what Zoom gets). Both tiles must be there in every layout.
+    /// Scenes as if the user dragged things in the preview (two cameras "a" and "b").
+    static func draggedScenes() -> [(String, MixScene)] {
+        func two(_ l: MixLayout) -> MixScene { var s = MixScene(); s.transition = .cut; s.layout = l; s.slots[0] = "a"; s.slots[1] = "b"; return s }
+        var sbs = two(.sideBySide); MixEdit.drag(&sbs, .splitX, x: 0.3, y: 0.5)
+        var st = two(.stacked); MixEdit.drag(&st, .splitY, x: 0.5, y: 0.7)
+        var side = two(.sidebar); MixEdit.drag(&side, .splitX, x: 0.55, y: 0.5)
+        var diag = two(.diagonal); MixEdit.drag(&diag, .diagTop, x: 0.3, y: 0); MixEdit.flipDiagonal(&diag)
+        var pip = two(.pip); MixEdit.drag(&pip, .pipMove(index: 0, dx: 0, dy: 0), x: 0.05, y: 0.05)
+        MixEdit.drag(&pip, .pipResize(index: 0), x: 0.45, y: 0.45)
+        return [("side by side 30/70", sbs), ("stacked 70/30", st), ("sidebar 55/45", side),
+                ("diagonal moved + flipped", diag), ("PiP moved to top-left + resized", pip)]
+    }
+
     static func layoutReadBack(sink: VirtualCameraSink, check: (String, Bool, String) -> Void) {
         let red = RGB(r: 255, g: 0, b: 0), green = RGB(r: 0, g: 255, b: 0)
         let a = solid(1280, 720, red), b = solid(1080, 1920, green)     // a landscape tablet + a portrait phone
         let e = MixerEngine()
-        for l in MixLayout.allCases {
+        let plain = MixLayout.allCases.map { l -> (String, MixScene) in
             var s = MixScene(); s.transition = .cut; s.layout = l; s.slots[0] = "a"; s.slots[1] = "b"
+            return (l.label, s)
+        }
+        for (label, s) in plain + draggedScenes() {
+            let l = s.layout
             e.setScene(s, now: 0)
             let rb = sink.readBack(seconds: 0.8) {
                 if let pb = e.render(e.compose(now: CACurrentMediaTime()) { id in id == "a" ? (a, true) : id == "b" ? (b, true) : nil }) { sink.send(pb) }
             }
-            guard let last = rb.last else { check("Zoom read-back \(l.label)", false, rb.error.isEmpty ? "no frame came out" : rb.error); continue }
+            guard let last = rb.last else { check("Zoom read-back \(label)", false, rb.error.isEmpty ? "no frame came out" : rb.error); continue }
             let tiles = s.tiles()
             let want = l == .single ? [red] : [red, green]
             var detail: [String] = []
             var ok = true
             for i in want.indices {
-                guard let p = MixGeometry.probe(tiles, i) else { ok = false; continue }
+                guard let p = MixGeometry.probe(tiles, i, params: s.currentParams) else { ok = false; continue }
                 let got = pixel(last, p.x, p.y)
                 if !near(got, want[i]) { ok = false }
                 detail.append("\(i == 0 ? "A" : "B")@\(p.x),\(p.y)=\(got.r),\(got.g),\(got.b)")
             }
-            check("Zoom read-back \(l.label): both cameras", ok, detail.joined(separator: " "))
+            check("Zoom read-back \(label): both cameras", ok, detail.joined(separator: " "))
         }
     }
 
     enum Loop { case ok(RGB), skipped(String), failed(String) }
-
-    /// v8.2: View Tablet of a camera -> WebcamOut -> virtual camera. On CI (no virtual camera) it checks
-    /// the picture reaches WebcamOut; on a Mac with the camera extension, that frames reach the camera.
-    static func viewTabletWebcam(_ input: CVPixelBuffer) -> Loop {
-        guard case .ok = decodeLoopback(input) else { return .skipped("no H.264 encoder here") }
-        guard let annexB = lastAnnexB else { return .failed("no encoded frame") }
-        let w = WebcamOut()
-        let dec = ViewerDecoder(layer: AVSampleBufferDisplayLayer())
-        dec.codec = .h264
-        var layerStillFed = false
-        dec.copyTap = { sb in w.feed(sb); layerStillFed = true }
-        w.start()
-        for _ in 0..<45 { dec.decode(annexB); usleep(33_000) }   // ~1.5 s at 30 fps
-        let pic = w.hasPicture, sent = w.framesSent, cam = w.cameraName
-        w.stop()
-        guard layerStillFed, pic else { return .failed("camera picture didn't reach the webcam output") }
-        if let cam = cam { return sent >= 20 ? .ok(RGB(r: sent, g: 0, b: 0)) : .failed("\(cam) took only \(sent) frames") }
-        return .skipped("picture reached the webcam output; no virtual camera on this machine")
-    }
 
     static var lastAnnexB: Data?
 
