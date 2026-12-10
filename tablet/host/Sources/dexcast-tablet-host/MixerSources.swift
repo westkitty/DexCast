@@ -99,6 +99,8 @@ final class AndroidCameraSource: MixerSource {
         }
     }
     var pairCode = ""
+    /// What the phone/tablet shows as the viewer ("… is now showing on <label>").
+    var viewerLabel = "Webcam Mixer on " + (Host.current().localizedName ?? "Mac")
     private var session: ViewerSession?
     private let layer = AVSampleBufferDisplayLayer()   // unused: frames go to the pixel decoder
     private lazy var pixel = PixelDecoder(out: frame)
@@ -123,7 +125,7 @@ final class AndroidCameraSource: MixerSource {
             o.host = t.host
         }
         if !pairCode.isEmpty { o.pairCode = pairCode }
-        o.viewerLabel = "Webcam Mixer on " + (Host.current().localizedName ?? "Mac")
+        o.viewerLabel = viewerLabel
         if o.trust.isEmpty && o.pairCode.isEmpty { set("needs the pairing code shown on the phone/tablet"); needCode(); return }
         let dec = ViewerDecoder(layer: layer)
         dec.sampleTap = { [weak self] sb in self?.pixel.decode(sb) }

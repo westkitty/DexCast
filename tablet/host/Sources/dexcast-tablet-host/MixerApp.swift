@@ -38,7 +38,7 @@ enum MixerMain {
 /// Owns the inputs, the 30 fps render loop and the output.
 final class MixerController {
     let engine = MixerEngine()
-    let sink = VirtualCameraSink()
+    let sink: VirtualCameraSink = { let s = VirtualCameraSink(); s.owner = "the Webcam Mixer"; return s }()
     private let q = DispatchQueue(label: "dexcast.mixer.render", qos: .userInteractive)
     private var timer: DispatchSourceTimer?
     private(set) var sources: [String: MixerSource] = [:]           // main thread
@@ -565,6 +565,7 @@ enum MixerSelfTest {
         // Output discovery must never crash; on CI there is no camera extension.
         let names = VirtualCameraSink.deviceNames()
         let sink = VirtualCameraSink()
+        sink.owner = "the DexCast self-test"
         let ok = sink.connect()
         check("virtual camera discovery runs", true, ok ? "connected to \(sink.deviceName ?? "?")" :
               "no virtual camera here (\(sink.lastError)); devices: \(names.joined(separator: ", "))")
@@ -575,6 +576,11 @@ enum MixerSelfTest {
             Thread.sleep(forTimeInterval: 0.3)
             check("virtual camera takes frames", sink.framesSent >= 50 && sink.queued < 8,
                   "\(sink.framesSent) sent, \(sink.queued) still queued")
+            // v8.3.2: read back what apps (Zoom) receive: it must be OUR picture, not the OBS placeholder.
+            let rb = sink.readBack(seconds: 2) { sink.send(pb) }
+            let ours = rb.centers.filter { near(RGB(r: Int($0.2), g: Int($0.1), b: Int($0.0)), blue) }.count
+            check("Zoom's view of the camera shows DexCast's picture", rb.frames >= 20 && ours * 10 >= rb.centers.count * 9 && !rb.centers.isEmpty,
+                  rb.error.isEmpty ? "\(rb.frames) frames out, \(ours)/\(rb.centers.count) ours" : rb.error)
             sink.disconnect()
         }
 

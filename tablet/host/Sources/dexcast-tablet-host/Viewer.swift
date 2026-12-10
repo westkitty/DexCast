@@ -1115,6 +1115,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             if CameraFeed.isCameraStream(name) {
                 if self.webcam == nil {
                     let w = WebcamOut()
+                    w.owner = "the \(name) View window"
                     w.onStatus = { [weak self] text in self?.statsLabel.stringValue = text }
                     decoder.copyTap = { [weak w] sb in w?.feed(sb) }
                     w.start()

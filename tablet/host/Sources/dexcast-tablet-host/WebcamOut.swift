@@ -17,6 +17,8 @@ final class WebcamOut {
     private var lastTry = Date.distantPast
     private var lastReport = ""
     var onStatus: ((String) -> Void)?
+    /// Shown to other DexCast windows when this one has the camera.
+    var owner: String { get { sink.owner } set { q.async { self.sink.owner = newValue } } }
 
     func start() {
         var s = MixScene()
@@ -39,7 +41,8 @@ final class WebcamOut {
             lastTry = Date()
             let ok = sink.connect()
             report(ok ? "Also in Zoom/Brave/Jitsi as “\(sink.deviceName ?? "")”"
-                      : (sink.lastError == "no-virtual-camera" ? "No virtual camera on this Mac for Zoom (see DexCast → Webcam)" : sink.lastError))
+                      : (sink.lastError == "no-virtual-camera" ? "No virtual camera on this Mac for Zoom (see DexCast → Webcam)"
+                         : sink.lastError.hasPrefix("busy: ") ? String(sink.lastError.dropFirst(6)) : sink.lastError))
             if !ok { return }
         }
         guard let pb = frame.get() else { return }

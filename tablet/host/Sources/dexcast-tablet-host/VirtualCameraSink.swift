@@ -22,6 +22,9 @@ final class VirtualCameraSink {
     private var queue: CMSimpleQueue?
     private var format: CMVideoFormatDescription?
     private var fullSince: Double?
+    /// v8.3.2: one DexCast feeder at a time (see FeedLock); shown to the others as who has the camera.
+    private let feedLock = FeedLock()
+    var owner = "DexCast"
 
     var isConnected: Bool { queue != nil }
 
@@ -66,6 +69,23 @@ final class VirtualCameraSink {
     @discardableResult
     func connect() -> Bool {
         disconnect()
+        guard feedLock.acquire(owner: owner) else {
+            lastError = "busy: Zoom's camera is already showing \(FeedLock.currentOwner() ?? "another DexCast window")"
+            return false
+        }
+        let ok = open()
+        if !ok { feedLock.release() }
+        return ok
+    }
+
+    /// CMIO direction of a stream: 1 = input (frames go from the device to apps), 0 = output (we feed it).
+    private static func direction(_ stream: CMIOObjectID) -> UInt32? {
+        var a = address(kCMIOStreamPropertyDirection)
+        var v: UInt32 = 0, used: UInt32 = 0
+        return CMIOObjectGetPropertyData(stream, &a, 0, nil, 4, &used, &v) == noErr ? v : nil
+    }
+
+    private func open() -> Bool {
         _ = AVCaptureDevice.DiscoverySession(deviceTypes: [.builtInWideAngleCamera], mediaType: .video, position: .unspecified).devices
         let devices = Self.ids(CMIOObjectID(kCMIOObjectSystemObject), kCMIOHardwarePropertyDevices)
         let named = devices.compactMap { id in Self.name(id).map { (id, $0) } }
@@ -77,7 +97,8 @@ final class VirtualCameraSink {
         // A camera extension with a sink lists two streams: [0] what apps receive, [1] what we feed.
         let streams = Self.ids(dev, kCMIODevicePropertyStreams)
         guard streams.count >= 2 else { lastError = "\(want) has no input stream (update OBS to 30 or newer)"; return false }
-        let sink = streams[1]
+        // Measured on OBS 32.2.1: [0] "Stream Source" direction 1, [1] "Stream Sink" direction 0.
+        let sink = streams.first { Self.direction($0) == 0 } ?? streams[1]
         var q: Unmanaged<CMSimpleQueue>?
         let st = CMIOStreamCopyBufferQueue(sink, { _, _, _ in }, nil, &q)
         guard st == noErr, let queue = q?.takeRetainedValue() else { lastError = "\(want): couldn't open its input (\(st))"; return false }
@@ -123,11 +144,46 @@ final class VirtualCameraSink {
         if st != noErr { Unmanaged.passUnretained(sample).release() } else { framesSent += 1 }
     }
 
+    /// v8.3.2 self-test: reads the camera's app-facing stream (exactly what Zoom receives) while `feed` runs
+    /// at ~30 fps, and returns the centre pixel (B, G, R) of every BGRA frame that came out.
+    func readBack(seconds: Double, feed: () -> Void) -> (frames: Int, centers: [(UInt8, UInt8, UInt8)], error: String) {
+        guard queue != nil else { return (0, [], "not connected") }
+        let streams = Self.ids(deviceID, kCMIODevicePropertyStreams)
+        guard let src = streams.first(where: { Self.direction($0) == 1 }) ?? streams.first else { return (0, [], "no output stream") }
+        var q: Unmanaged<CMSimpleQueue>?
+        let st = CMIOStreamCopyBufferQueue(src, { _, _, _ in }, nil, &q)
+        guard st == noErr, let out = q?.takeRetainedValue() else { return (0, [], "can't open output (\(st))") }
+        let started = CMIODeviceStartStream(deviceID, src)
+        guard started == noErr else { return (0, [], "can't start output (\(started))") }
+        defer { CMIODeviceStopStream(deviceID, src) }
+        var frames = 0
+        var centers: [(UInt8, UInt8, UInt8)] = []
+        let end = Date().addingTimeInterval(seconds)
+        while Date() < end {
+            feed()
+            while let e = CMSimpleQueueDequeue(out) {
+                let sb = Unmanaged<CMSampleBuffer>.fromOpaque(e).takeRetainedValue()
+                frames += 1
+                guard let pb = CMSampleBufferGetImageBuffer(sb), CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_32BGRA else { continue }
+                CVPixelBufferLockBaseAddress(pb, .readOnly)
+                if let base = CVPixelBufferGetBaseAddress(pb) {
+                    let w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb)
+                    let px = base.assumingMemoryBound(to: UInt8.self) + (h / 2) * CVPixelBufferGetBytesPerRow(pb) + (w / 2) * 4
+                    centers.append((px[0], px[1], px[2]))
+                }
+                CVPixelBufferUnlockBaseAddress(pb, .readOnly)
+            }
+            Thread.sleep(forTimeInterval: 1.0 / 30)
+        }
+        return (frames, centers, "")
+    }
+
     /// Frames waiting in the camera's input queue (the extension drains it as it takes frames).
     var queued: Int { queue.map { Int(CMSimpleQueueGetCount($0)) } ?? 0 }
 
     func disconnect() {
         if queue != nil { CMIODeviceStopStream(deviceID, streamID) }
+        feedLock.release()
         queue = nil
         deviceName = nil
         format = nil

@@ -544,7 +544,8 @@ final class TabletViewerController: ObservableObject {
         if !present { suppressedUntilGone = false; return }
         // Never auto-open while the Webcam Mixer is watching this same device (v8.3: other devices are fine).
         if autoConnect, trusted != nil, process == nil, !suppressedUntilGone,
-           !(WebcamMixerController.shared.running && WebcamMixerController.mixerUses(deviceKey)) {
+           !(WebcamMixerController.shared.running && WebcamMixerController.mixerUses(deviceKey)),
+           !ZoomCameraFeeder.shared.owns(deviceKey) {   // v8.3.2: it's already the Zoom camera, no window needed
             appendLog("auto-connect: \(want ?? "tablet") is sharing")
             start()
         }
@@ -954,6 +955,9 @@ final class TabletViewers: ObservableObject {
     }
 
     var current: TabletViewerController { controller(selected) }
+
+    /// v8.3.2: models of the devices open in a View window right now.
+    var viewingModels: [String] { controllers.filter { $0.value.running }.map { $0.key } }
 
     var viewingNow: [String] {
         controllers.values.filter { $0.running }.map { $0.displayName }.sorted()

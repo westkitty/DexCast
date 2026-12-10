@@ -4,6 +4,8 @@ if CommandLine.arguments.dropFirst().first == "view" {
     ViewerMain.run(Array(CommandLine.arguments.dropFirst(2)))
 } else if CommandLine.arguments.dropFirst().first == "devices" {
     DevicesMain.run(Array(CommandLine.arguments.dropFirst(2)))
+} else if CommandLine.arguments.dropFirst().first == "webcam" {
+    WebcamMain.run(Array(CommandLine.arguments.dropFirst(2)))
 } else if CommandLine.arguments.dropFirst().first == "mixer" {
     MixerMain.run(Array(CommandLine.arguments.dropFirst(2)))
 } else {
