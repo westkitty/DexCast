@@ -1077,6 +1077,12 @@ enum MixerSelfTest {
             check("preview drag at \(Int(w))x\(Int(h))", ok, detail)
         }
 
+        // v8.7: right-click / ⋯ on a tile picks the right slot at several window sizes, and pressing the ⋯ never drags.
+        for (w, h) in [(960.0, 540.0), (1600.0, 540.0), (500.0, 400.0)] {
+            let (ok, detail) = tileMenuHit(width: w, height: h)
+            check("tile menu hit-testing at \(Int(w))x\(Int(h))", ok, detail)
+        }
+
         // Fade A -> B
         var f = MixScene(); f.slots = ["a", "b", nil, nil]; f.layout = .single; f.program = 0; f.transition = .cut
         _ = frame(f)                                   // A on air (cut in)
@@ -1164,6 +1170,28 @@ enum MixerSelfTest {
 
     /// v8.4, real Mac only: every layout with two synthetic cameras, rendered, sent to the virtual camera and
     /// read back from its app-facing stream (what Zoom gets). Both tiles must be there in every layout.
+    /// Right-click picks the tile under the pointer; the "⋯" button opens that tile's menu without dragging.
+    static func tileMenuHit(width: Double, height: Double) -> (Bool, String) {
+        var s = MixScene(); s.transition = .cut; s.layout = .sideBySide; s.slots[0] = "a"; s.slots[1] = "b"
+        let o = MixerEditOverlay(frame: NSRect(x: 0, y: 0, width: width, height: height))
+        o.scene = { s }
+        var changed = false, menuSlot: Int?
+        o.onChange = { _, _ in changed = true }
+        o.onMenu = { slot, _ in menuSlot = slot }
+        let m = o.map
+        let l = m.point(x: 0.2, y: 0.5), r = m.point(x: 0.8, y: 0.5)
+        o.pointerMenu(NSPoint(x: l.x, y: l.y)); let left = menuSlot
+        o.pointerMenu(NSPoint(x: r.x, y: r.y)); let right = menuSlot
+        // press and release on the "⋯" of the right tile
+        let ref = TileAssign.tiles(s)[1], b = TileAssign.button(ref, in: s), c = m.point(x: b.x, y: b.y)
+        menuSlot = nil
+        o.pointerDown(NSPoint(x: c.x, y: c.y))
+        o.pointerDragged(NSPoint(x: c.x + 30, y: c.y + 30))
+        o.pointerUp(NSPoint(x: c.x, y: c.y))
+        let ok = left == 0 && right == 1 && menuSlot == 1 && !changed
+        return (ok, "left=\(left ?? -1) right=\(right ?? -1) button=\(menuSlot ?? -1) dragged=\(changed)")
+    }
+
     /// Drives MixerEditOverlay like the mouse would, in view points; returns whether the PiP landed where dragged.
     static func overlayDrag(width: Double, height: Double) -> (Bool, String) {
         var s = MixScene(); s.transition = .cut; s.layout = .pip; s.slots[0] = "a"; s.slots[1] = "b"
