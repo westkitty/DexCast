@@ -3,6 +3,7 @@ import Foundation
 import AVFoundation
 import CoreMedia
 import CoreMediaIO
+import QuartzCore
 import DexMirrorProtocol
 
 /// v8: feeds the mixer's output into an installed camera extension's *sink stream* through Apple's
@@ -20,6 +21,7 @@ final class VirtualCameraSink {
     private var streamID = CMIOStreamID(0)
     private var queue: CMSimpleQueue?
     private var format: CMVideoFormatDescription?
+    private var fullSince: Double?
 
     var isConnected: Bool { queue != nil }
 
@@ -80,7 +82,8 @@ final class VirtualCameraSink {
         let st = CMIOStreamCopyBufferQueue(sink, { _, _, _ in }, nil, &q)
         guard st == noErr, let queue = q?.takeRetainedValue() else { lastError = "\(want): couldn't open its input (\(st))"; return false }
         let started = CMIODeviceStartStream(dev, sink)
-        guard started == noErr else { lastError = "\(want): couldn't start (\(started))"; return false }
+        guard started == noErr else { lastError = "\(want) is busy or off (\(started))"; return false }
+        fullSince = nil
         self.queue = queue
         deviceID = dev
         streamID = sink
@@ -105,7 +108,17 @@ final class VirtualCameraSink {
         guard CMSampleBufferCreateReadyWithImageBuffer(allocator: kCFAllocatorDefault, imageBuffer: pb, formatDescription: fd,
                                                        sampleTiming: &timing, sampleBufferOut: &sb) == noErr,
               let sample = sb else { return }
-        guard CMSimpleQueueGetCount(q) < CMSimpleQueueGetCapacity(q) else { return }
+        let full = CMSimpleQueueGetCount(q) >= CMSimpleQueueGetCapacity(q)
+        let h = SinkHealth.check(queueFull: full, fullSince: fullSince, now: CACurrentMediaTime())
+        fullSince = h.fullSince
+        if h.reconnect {
+            // The camera stopped taking frames (turned off, or another app is feeding it): let go and retry.
+            let name = deviceName ?? "the virtual camera"
+            disconnect()
+            lastError = "\(name) stopped taking frames (another app using it, or it was turned off)"
+            return
+        }
+        guard !full else { return }
         let st = CMSimpleQueueEnqueue(q, element: Unmanaged.passRetained(sample).toOpaque())
         if st != noErr { Unmanaged.passUnretained(sample).release() } else { framesSent += 1 }
     }
@@ -118,6 +131,7 @@ final class VirtualCameraSink {
         queue = nil
         deviceName = nil
         format = nil
+        fullSince = nil
     }
 }
 #endif

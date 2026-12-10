@@ -3,6 +3,19 @@ import XCTest
 
 /// v8 Webcam Mixer: layout math, scene rules, output choice, camera commands, per-device trust.
 final class MixerTests: XCTestCase {
+    func testSinkReconnectsOnlyAfterAStall() {
+        var r = SinkHealth.check(queueFull: false, fullSince: nil, now: 10)
+        XCTAssertNil(r.fullSince); XCTAssertFalse(r.reconnect)
+        r = SinkHealth.check(queueFull: true, fullSince: nil, now: 10)          // first full queue: just note it
+        XCTAssertEqual(r.fullSince, 10); XCTAssertFalse(r.reconnect)
+        r = SinkHealth.check(queueFull: true, fullSince: 10, now: 11)            // a hiccup is fine
+        XCTAssertFalse(r.reconnect)
+        r = SinkHealth.check(queueFull: true, fullSince: 10, now: 12.1)          // stuck for 2 s: reconnect
+        XCTAssertTrue(r.reconnect)
+        r = SinkHealth.check(queueFull: false, fullSince: 10, now: 12.1)         // drained again: reset
+        XCTAssertNil(r.fullSince); XCTAssertFalse(r.reconnect)
+    }
+
     func testLayoutsCoverTheFrameWithoutOverlap() {
         let W = 1920.0, H = 1080.0
         XCTAssertEqual(MixGeometry.rects(.single), [MixRect(x: 0, y: 0, w: W, h: H)])

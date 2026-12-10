@@ -2,6 +2,7 @@ package com.westkitty.dexcast.tablet
 
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -40,6 +41,30 @@ class CameraPlanTest {
         assertEquals("back", CameraPlan.apply("front", "flip"))
         assertNull(CameraPlan.apply("back", "back"))           // already there: no reopen
         assertEquals("front", CameraPlan.apply("back", "front"))
+    }
+
+    @Test fun cameraRunsOnlyWhileAViewerIsConnected() {
+        assertEquals(CameraPlan.Step.NONE, CameraPlan.onViewer(live = false, viewer = null))     // started, nobody yet: stays off
+        assertEquals(CameraPlan.Step.OPEN, CameraPlan.onViewer(live = false, viewer = "Mac"))
+        assertEquals(CameraPlan.Step.NONE, CameraPlan.onViewer(live = true, viewer = "Mac"))
+        assertEquals(CameraPlan.Step.CLOSE, CameraPlan.onViewer(live = true, viewer = null))     // viewer left: camera released
+    }
+
+    @Test fun flipSkipsACameraTheDeviceDoesNotHave() {
+        assertEquals("front", CameraPlan.next("back", "flip") { true })
+        assertNull(CameraPlan.next("back", "flip") { it == "back" })       // no front camera: stay put
+        assertNull(CameraPlan.next("back", "back") { true })               // already there
+        assertEquals("back", CameraPlan.next("front", "back") { true })
+    }
+
+    @Test fun overlayPillSaysReadyWhenTheCameraIsOff() {
+        assertEquals("○  Camera ready", OverlayLogic.handleLabel(true, live = false))
+        assertEquals("⠿  DexCast", OverlayLogic.handleLabel(false, live = false))
+    }
+
+    @Test fun homeStopLabelOnlyClaimsCameraOnWhileLive() {
+        assertTrue(HomeMenu.items(true, false, camera = true, cameraLive = true)[0].label.contains("CAMERA ON"))
+        assertFalse(HomeMenu.items(true, false, camera = true, cameraLive = false)[0].label.contains("CAMERA ON"))
     }
 
     @Test fun overlayPillSaysCameraOn() {

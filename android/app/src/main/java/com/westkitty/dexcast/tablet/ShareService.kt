@@ -112,7 +112,9 @@ class ShareService : Service() {
         val cam = if (facing != null) CameraSource(this) else null
         val camSize = cam?.let { it.planSize() ?: run { it.release(); error("this device's camera offers no usable video size") } }
         camera = cam
-        cam?.onError = { msg -> main.post { status = msg; detail = ""; updateNotification() } }
+        // v8.1: a camera that stopped (another app took it, hardware error) ends the camera share, so no
+        // indicator ever claims CAMERA ON for a camera that isn't running.
+        cam?.onError = { msg -> main.post { if (camera === cam) fail(msg) } }
 
         val screen = getSystemService(WindowManager::class.java).screenBounds()
         val bounds = if (camSize != null) android.graphics.Rect(0, 0, camSize.w, camSize.h) else screen
@@ -144,7 +146,9 @@ class ShareService : Service() {
             override fun onViewerChanged(name: String?) {
                 viewerName = name
                 // Stay sharing after a drop so the Mac can press View Tablet again without a new capture prompt.
-                status = if (name == null) "Waiting for the Mac (still sharing)" else "Sharing to $name"
+                status = if (camera != null) (if (name == null) "Camera ready — it turns on when a viewer connects" else "Camera on — streaming to $name")
+                         else if (name == null) "Waiting for the Mac (still sharing)" else "Sharing to $name"
+                if (camera != null) main.post { cameraForViewer(name) }
                 peerViewer = if (name != null && srv.viewerIsPeer) name else null
                 if (peerViewer != null) sendPeerControlStatus()
                 applyCast(CastLifecycle.onViewerChanged(forPeer, name, srv.viewerIsPeer))
@@ -194,10 +198,11 @@ class ShareService : Service() {
         srv.screenName = if (cam != null) "${Build.MODEL ?: "Android"} camera" else Build.MODEL ?: "Galaxy Tab"
         srv.start()
         if (cam != null) {
-            val s = enc.startForSurface()
-            cameraSurface = s
-            cam.open(facing!!, s)
+            // v8.1: the encoder is ready, but the camera itself only opens once a paired viewer connects.
+            cameraSurface = enc.startForSurface()
+            cam.choose(facing!!)
             cameraFacing = cam.facing
+            cameraLive = false
             val pm = getSystemService(android.os.PowerManager::class.java)
             wakeLock = pm.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "dexcast:camera").apply { acquire(4 * 60 * 60 * 1000L) }
         } else enc.start(p!!)
@@ -205,7 +210,7 @@ class ShareService : Service() {
         activeServer = srv
         running = true
         if (cam == null) watchRotation(enc, srv)
-        status = if (cam != null) "Camera on — waiting for a viewer" else "Waiting for the Mac"
+        status = if (cam != null) "Camera ready — it turns on when a viewer connects" else "Waiting for the Mac"
         detail = (if (cam != null) CameraPlan.label(cam.facing) + " · " else "") +
             "${enc.codecName.uppercase()} ${enc.width}×${enc.height} @ ${enc.fps} fps"
 
@@ -216,13 +221,33 @@ class ShareService : Service() {
         syncOverlay()
     }
 
+    /** v8.1: camera runs only while a paired viewer watches (privacy, battery). Main thread. */
+    private fun cameraForViewer(viewer: String?) {
+        val cam = camera ?: return
+        val s = cameraSurface ?: return
+        when (CameraPlan.onViewer(cameraLive, viewer)) {
+            CameraPlan.Step.OPEN -> {
+                cameraLive = true
+                cam.open(cam.facing, s)
+                cameraFacing = cam.facing
+                main.postDelayed({ encoder?.requestKeyframe() }, 400)
+                main.postDelayed({ encoder?.requestKeyframe() }, 1200)
+            }
+            CameraPlan.Step.CLOSE -> { cameraLive = false; cam.close() }
+            CameraPlan.Step.NONE -> return
+        }
+        overlay?.refresh()
+        updateNotification()
+    }
+
     /** v8: front/back/flip. Same size on both cameras (CameraPlan.pick), so the stream just continues. */
     private fun setCamera(cmd: String) {
         val cam = camera ?: return
         val s = cameraSurface ?: return
-        val next = CameraPlan.apply(cam.facing, cmd) ?: return
-        cam.open(next, s)
+        val next = CameraPlan.next(cam.facing, cmd) { cam.cameraId(it) != null } ?: return
+        if (cameraLive) cam.open(next, s) else cam.choose(next)
         cameraFacing = cam.facing
+        overlay?.refresh()
         val enc = encoder
         detail = CameraPlan.label(cam.facing) + (enc?.let { " · ${it.codecName.uppercase()} ${it.width}×${it.height} @ ${it.fps} fps" } ?: "")
         main.postDelayed({ encoder?.requestKeyframe() }, 400)
@@ -254,7 +279,7 @@ class ShareService : Service() {
         val want = running && getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean("overlay", true)
         if (!want) { overlay?.hide(); overlay = null; return }
         if (overlay?.showing == true) return
-        val o = QuickOverlay(this, camera = cameraOn, actions = object : QuickOverlay.Actions {
+        val o = QuickOverlay(this, camera = cameraOn, cameraLive = { cameraLive }, actions = object : QuickOverlay.Actions {
             override fun muted() = muted
             override fun toggleMute() { muted = !muted; updateNotification() }
             override fun quality(): QualityPreset? = if (tuner != null) null else savedPreset(this@ShareService)
@@ -385,7 +410,7 @@ class ShareService : Service() {
         worker.shutdownNow()
         server?.stop(); server = null
         camera?.release(); camera = null; cameraSurface = null
-        cameraOn = false; cameraFacing = ""
+        cameraOn = false; cameraFacing = ""; cameraLive = false
         try { wakeLock?.let { if (it.isHeld) it.release() } } catch (_: Exception) {}
         wakeLock = null
         encoder?.stop(); encoder = null
@@ -409,8 +434,9 @@ class ShareService : Service() {
             val who = peerViewer ?: viewerName
             return Notification.Builder(this, CHANNEL)
                 .setSmallIcon(android.R.drawable.ic_menu_camera)
-                .setContentTitle("● DexCast CAMERA ON — " + CameraPlan.label(cameraFacing.ifEmpty { CameraPlan.BACK }).lowercase())
-                .setContentText(if (who != null) "Streaming to $who" else "Waiting for a viewer · tap to see the code")
+                .setContentTitle(if (cameraLive) "● DexCast CAMERA ON — " + CameraPlan.label(cameraFacing.ifEmpty { CameraPlan.BACK }).lowercase()
+                                 else "DexCast camera ready (off) — " + CameraPlan.label(cameraFacing.ifEmpty { CameraPlan.BACK }).lowercase())
+                .setContentText(if (who != null) "Streaming to $who" else "Turns on when a viewer connects · tap to see the code")
                 .setContentIntent(open)
                 .addAction(Notification.Action.Builder(null, "Stop camera", stop).build())
                 .addAction(Notification.Action.Builder(null, "Flip", flip).build())
@@ -452,6 +478,8 @@ class ShareService : Service() {
         /** True while the camera (not the screen) is being shared. Drives every on-screen indicator. */
         @Volatile var cameraOn = false
         @Volatile var cameraFacing = ""
+        /** v8.1: the camera is actually capturing right now (a viewer is connected). */
+        @Volatile var cameraLive = false
         private const val CHANNEL = "share"
         private const val NOTIFICATION_ID = 7
         private const val TAG = "DexShare"

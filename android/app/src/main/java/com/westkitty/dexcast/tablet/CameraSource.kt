@@ -63,6 +63,21 @@ object CameraPlan {
     }
 
     fun label(facing: String) = if (facing == FRONT) "Front camera" else "Back camera"
+
+    /**
+     * v8.1 privacy: the camera only runs while a paired viewer is connected. [live] = camera running now,
+     * [viewer] = the connected viewer's name (null = nobody). OPEN/CLOSE/NONE is what the service does.
+     */
+    enum class Step { OPEN, CLOSE, NONE }
+    fun onViewer(live: Boolean, viewer: String?): Step = when {
+        viewer != null && !live -> Step.OPEN
+        viewer == null && live -> Step.CLOSE
+        else -> Step.NONE
+    }
+
+    /** Facing after [cmd] when this device only has some cameras ([has]); null = nothing to do. */
+    fun next(current: String, cmd: String, has: (String) -> Boolean): String? =
+        apply(current, cmd)?.takeIf(has)
 }
 
 /** Camera2 straight into the encoder's input surface: no copies, no preview, the GPU does the scaling. */
@@ -70,8 +85,11 @@ class CameraSource(context: Context) {
     private val mgr = context.getSystemService(CameraManager::class.java)
     private val thread = HandlerThread("dexcast-camera").apply { start() }
     private val handler = Handler(thread.looper)
+    private val lock = Any()
     private var device: CameraDevice? = null
     private var session: CameraCaptureSession? = null
+    /** Bumped by every open()/close(): callbacks from an older open close their camera and stay quiet. */
+    private var gen = 0
     @Volatile var facing = CameraPlan.BACK; private set
     var onError: ((String) -> Unit)? = null
 
@@ -97,28 +115,33 @@ class CameraSource(context: Context) {
         val chosen = if (cameraId(f) != null) f else CameraPlan.other(f)
         val id = cameraId(chosen) ?: run { onError?.invoke("This device has no camera DexCast can use"); return }
         facing = chosen
+        val my = synchronized(lock) { gen }
+        fun current() = synchronized(lock) { my == gen }
         try {
             mgr.openCamera(id, object : CameraDevice.StateCallback() {
-                override fun onOpened(d: CameraDevice) { device = d; startSession(d, target) }
+                override fun onOpened(d: CameraDevice) {
+                    val keep = synchronized(lock) { if (my == gen) { device = d; true } else false }
+                    if (keep) startSession(d, target, my) else d.close()   // closed/flipped meanwhile
+                }
                 override fun onDisconnected(d: CameraDevice) {
-                    d.close(); if (device === d) device = null
-                    onError?.invoke("Another app took the camera")
+                    d.close()
+                    if (current()) { synchronized(lock) { if (device === d) device = null }; onError?.invoke("Another app took the camera, so DexCast stopped it") }
                 }
                 override fun onError(d: CameraDevice, error: Int) {
-                    d.close(); if (device === d) device = null
-                    onError?.invoke("The camera stopped (error $error)")
+                    d.close()
+                    if (current()) { synchronized(lock) { if (device === d) device = null }; onError?.invoke("The camera stopped (error $error)") }
                 }
             }, handler)
         } catch (e: Exception) { onError?.invoke("Couldn't open the camera: ${e.message}") }
     }
 
-    private fun startSession(d: CameraDevice, target: Surface) {
+    private fun startSession(d: CameraDevice, target: Surface, my: Int) {
         try {
             @Suppress("DEPRECATION")
             d.createCaptureSession(listOf(target), object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(s: CameraCaptureSession) {
-                    if (device !== d) { s.close(); return }
-                    session = s
+                    val keep = synchronized(lock) { if (my == gen && device === d) { session = s; true } else false }
+                    if (!keep) { s.close(); return }
                     try {
                         val req = d.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
                             addTarget(target)
@@ -130,18 +153,24 @@ class CameraSource(context: Context) {
                             CameraPlan.fpsRange(ranges)?.let { set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(it.first, it.second)) }
                         }
                         s.setRepeatingRequest(req.build(), null, handler)
-                    } catch (e: Exception) { onError?.invoke("Camera didn't start: ${e.message}") }
+                    } catch (e: Exception) { if (synchronized(lock) { my == gen }) onError?.invoke("Camera didn't start: ${e.message}") }
                 }
-                override fun onConfigureFailed(s: CameraCaptureSession) { onError?.invoke("The camera refused this video size") }
+                override fun onConfigureFailed(s: CameraCaptureSession) {
+                    if (synchronized(lock) { my == gen }) onError?.invoke("The camera refused this video size")
+                }
             }, handler)
-        } catch (e: Exception) { onError?.invoke("Camera didn't start: ${e.message}") }
+        } catch (e: Exception) { if (synchronized(lock) { my == gen }) onError?.invoke("Camera didn't start: ${e.message}") }
     }
 
+    /** Stops capturing and frees the camera (the green privacy dot goes away). Safe to call any time. */
     fun close() {
-        try { session?.close() } catch (_: Exception) {}
-        try { device?.close() } catch (_: Exception) {}
-        session = null; device = null
+        val (s, d) = synchronized(lock) { gen++; val pair = session to device; session = null; device = null; pair }
+        try { s?.close() } catch (_: Exception) {}
+        try { d?.close() } catch (_: Exception) {}
     }
+
+    /** Lets the service pick front/back while the camera is off (standby). */
+    fun choose(f: String) { if (cameraId(f) != null) facing = f }
 
     fun release() {
         close()

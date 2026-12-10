@@ -69,8 +69,11 @@ class CameraActivity : Activity() {
 
     private fun renderOn() {
         // The indicator: big, red, impossible to miss.
-        form.addView(ui.label("● CAMERA ON — ${CameraPlan.label(ShareService.cameraFacing.ifEmpty { CameraPlan.BACK })}", 30f,
-            Color.rgb(255, 90, 90)).apply { typeface = Typeface.DEFAULT_BOLD })
+        val which = CameraPlan.label(ShareService.cameraFacing.ifEmpty { CameraPlan.BACK })
+        if (ShareService.cameraLive)
+            form.addView(ui.label("● CAMERA ON — $which", 30f, Color.rgb(255, 90, 90)).apply { typeface = Typeface.DEFAULT_BOLD })
+        else
+            form.addView(ui.label("○ Camera ready (off) — $which", 30f, BigUi.SOFT).apply { typeface = Typeface.DEFAULT_BOLD })
         val who = ShareService.peerViewer ?: ShareService.viewerName
         form.addView(ui.label(if (who != null) "Streaming to $who" else ShareService.status, 22f, if (who != null) BigUi.GOOD else BigUi.SOFT))
         if (ShareService.detail.isNotEmpty()) form.addView(ui.label(ShareService.detail, 18f, BigUi.SOFT))
@@ -83,7 +86,7 @@ class CameraActivity : Activity() {
             startService(Intent(this, ShareService::class.java).setAction(ShareService.ACTION_FLIP_CAMERA))
             main.postDelayed({ render() }, 500)
         }, ui.full())
-        form.addView(ui.label("Keep this screen open for the steadiest picture. The red \"CAMERA ON\" pill and the notification stay while it streams.", 18f, BigUi.SOFT))
+        form.addView(ui.label("Keep this screen open for the steadiest picture. The camera only turns on while a viewer is connected; then the red \"CAMERA ON\" pill and notification show.", 18f, BigUi.SOFT))
     }
 
     private fun stopShare() {

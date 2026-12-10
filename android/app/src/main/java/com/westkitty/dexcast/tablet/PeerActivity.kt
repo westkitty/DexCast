@@ -332,7 +332,9 @@ class PeerActivity : Activity() {
             isEnabled = !inviting; alpha = if (isEnabled) 1f else 0.5f
         }, full())
         if (casting && ShareService.cameraOn) {
-            form.addView(label("● CAMERA ON — ${CameraPlan.label(ShareService.cameraFacing.ifEmpty { CameraPlan.BACK })}", 24f, Color.rgb(255, 90, 90)))
+            val which = CameraPlan.label(ShareService.cameraFacing.ifEmpty { CameraPlan.BACK })
+            form.addView(if (ShareService.cameraLive) label("● CAMERA ON — $which", 24f, Color.rgb(255, 90, 90))
+                         else label("○ Camera ready (off until ${t?.name ?: "the other device"} shows it) — $which", 22f, NOTE))
             form.addView(smallButton("Flip camera (front ↔ back)") {
                 startService(Intent(this, ShareService::class.java).setAction(ShareService.ACTION_FLIP_CAMERA))
                 main.postDelayed({ render() }, 500)

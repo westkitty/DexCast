@@ -41,7 +41,7 @@ class HomeActivity : Activity() {
         form.addView(ui.title("DexCast"))
         val ips = lanAddresses()
         if (ips.isNotEmpty()) form.addView(ui.label("This device: ${ips.joinToString("  ·  ")}", 18f, BigUi.SOFT))
-        for (item in HomeMenu.items(ShareService.running, PeerReceiver.active, ShareService.cameraOn)) {
+        for (item in HomeMenu.items(ShareService.running, PeerReceiver.active, ShareService.cameraOn, ShareService.cameraLive)) {
             val b = if (item.danger) ui.bigButton(item.label, BigUi.DANGER) { act(item.action) }
                     else if (item.primary) ui.bigButton(item.label) { act(item.action) }
                     else ui.smallButton(item.label) { act(item.action) }
@@ -78,9 +78,9 @@ object HomeMenu {
     enum class Action { STOP_SHARING, STOP_WATCHING, PHONE_TABLET, REMOTE, MAC_VIEWER, SHARE_TO_MAC, CAMERA }
     data class Item(val label: String, val action: Action, val hint: String = "", val primary: Boolean = false, val danger: Boolean = false)
 
-    fun items(sharing: Boolean, watching: Boolean, camera: Boolean = false): List<Item> {
+    fun items(sharing: Boolean, watching: Boolean, camera: Boolean = false, cameraLive: Boolean = true): List<Item> {
         val out = ArrayList<Item>()
-        if (sharing) out += Item(if (camera) "■ Stop camera (● CAMERA ON)" else "■ Stop casting this screen", Action.STOP_SHARING, danger = true)
+        if (sharing) out += Item(if (camera && cameraLive) "■ Stop camera (● CAMERA ON)" else if (camera) "■ Stop camera (ready, off)" else "■ Stop casting this screen", Action.STOP_SHARING, danger = true)
         if (watching) out += Item("■ Stop watching the other device", Action.STOP_WATCHING, danger = true)
         out += Item("Phone ↔ Tablet", Action.PHONE_TABLET,
             "Cast this screen to your other phone/tablet, or watch it here. Open this on BOTH devices.", primary = true)

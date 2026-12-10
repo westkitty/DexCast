@@ -128,6 +128,20 @@ extension Array {
 
 /// Which virtual camera the mixer feeds. "DexCast Camera" (our own extension, needs the paid Apple
 /// program to sign) wins when present; otherwise OBS's free, notarized camera extension.
+/// v8.1: when the virtual camera stops taking frames (extension turned off, another app holding its
+/// input), its queue stays full. After `stallSeconds` of that, the mixer reconnects (or reports it).
+public enum SinkHealth {
+    public static let stallSeconds: Double = 2
+
+    /// `fullSince`: when the queue was first seen full (nil = it has room). Returns the new value and
+    /// whether to drop the connection and look for the camera again.
+    public static func check(queueFull: Bool, fullSince: Double?, now: Double) -> (fullSince: Double?, reconnect: Bool) {
+        guard queueFull else { return (nil, false) }
+        guard let since = fullSince else { return (now, false) }
+        return (since, now - since >= stallSeconds)
+    }
+}
+
 public enum VirtualCameraChoice {
     public static let ownName = "DexCast Camera"
     public static let obsName = "OBS Virtual Camera"

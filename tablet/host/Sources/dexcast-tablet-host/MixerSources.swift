@@ -32,13 +32,16 @@ protocol MixerSource: AnyObject {
 
 /// H.264/HEVC sample buffers -> BGRA IOSurface pixel buffers (hardware VideoToolbox).
 final class PixelDecoder {
+    /// decode() runs on the network queue, invalidate() on main: the lock keeps them off each other.
+    private let lock = NSLock()
     private var session: VTDecompressionSession?
     let out: LatestFrame
     init(out: LatestFrame) { self.out = out }
 
     func decode(_ sb: CMSampleBuffer) {
+        lock.lock(); defer { lock.unlock() }
         guard let fd = CMSampleBufferGetFormatDescription(sb) else { return }
-        if let s = session, !VTDecompressionSessionCanAcceptFormatDescription(s, formatDescription: fd) { invalidate() }
+        if let s = session, !VTDecompressionSessionCanAcceptFormatDescription(s, formatDescription: fd) { invalidateLocked() }
         if session == nil { makeSession(fd) }
         guard let s = session else { return }
         let status = VTDecompressionSessionDecodeFrame(s, sampleBuffer: sb, flags: [._EnableAsynchronousDecompression],
@@ -46,11 +49,14 @@ final class PixelDecoder {
             guard st == noErr, let pb = image else { return }
             self?.out.put(pb)
         }
-        if status == kVTInvalidSessionErr { invalidate() }
+        if status == kVTInvalidSessionErr { invalidateLocked() }
     }
 
     /// Waits for frames still in flight (self-test).
-    func flush() { if let s = session { VTDecompressionSessionWaitForAsynchronousFrames(s) } }
+    func flush() {
+        lock.lock(); let s = session; lock.unlock()
+        if let s = s { VTDecompressionSessionWaitForAsynchronousFrames(s) }
+    }
 
     private func makeSession(_ fd: CMFormatDescription) {
         let attrs: [CFString: Any] = [
@@ -65,7 +71,9 @@ final class PixelDecoder {
         if st == noErr { session = s } else { Status.log("mixer: decoder create failed (\(st))") }
     }
 
-    func invalidate() {
+    func invalidate() { lock.lock(); invalidateLocked(); lock.unlock() }
+
+    private func invalidateLocked() {
         if let s = session { VTDecompressionSessionInvalidate(s) }
         session = nil
     }
@@ -121,6 +129,8 @@ final class AndroidCameraSource: MixerSource {
         dec.sampleTap = { [weak self] sb in self?.pixel.decode(sb) }
         let s = ViewerSession(opts: o, decoder: dec)
         s.audioOn = false
+        // Camera gone (phone stopped, Wi-Fi drop): show black, not a frozen picture, until it's back.
+        s.onStats = { [weak self] light, _ in if light == .off { self?.frame.clear() } }
         s.onTitle = { [weak self] t in self?.set(t.components(separatedBy: " — ").last ?? t) }
         s.onFatal = { [weak self] msg in
             guard let self = self else { return }
@@ -177,8 +187,8 @@ final class MacCameraSource: NSObject, MixerSource, AVCaptureVideoDataOutputSamp
 
     func start() {
         AVCaptureDevice.requestAccess(for: .video) { ok in
-            guard ok else { self.status = "camera permission is off (System Settings → Privacy & Security → Camera → DexCast)"; return }
-            self.q.async { self.configureAndRun() }
+            guard ok else { self.set("camera permission is off (System Settings → Privacy & Security → Camera → DexCast)"); return }
+            self.q.async { self.stopped = false; self.configureAndRun() }
         }
     }
 
@@ -187,7 +197,7 @@ final class MacCameraSource: NSObject, MixerSource, AVCaptureVideoDataOutputSamp
             session.beginConfiguration()
             if session.canSetSessionPreset(.hd1280x720) { session.sessionPreset = .hd1280x720 }
             guard let input = try? AVCaptureDeviceInput(device: device), session.canAddInput(input) else {
-                session.commitConfiguration(); status = "couldn't open \(name)"; return
+                session.commitConfiguration(); set("couldn't open \(name)"); return
             }
             session.addInput(input)
             let out = AVCaptureVideoDataOutput()
@@ -198,16 +208,20 @@ final class MacCameraSource: NSObject, MixerSource, AVCaptureVideoDataOutputSamp
             session.commitConfiguration()
             configured = true
         }
+        guard !stopped else { return }
         session.startRunning()
-        status = "on"
+        set("on")
     }
+
+    private var stopped = false   // q only
+    private func set(_ s: String) { DispatchQueue.main.async { self.status = s } }
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         if let pb = CMSampleBufferGetImageBuffer(sampleBuffer) { frame.put(pb) }
     }
 
     func stop() {
-        q.async { if self.session.isRunning { self.session.stopRunning() } }
+        q.async { self.stopped = true; if self.session.isRunning { self.session.stopRunning() } }
         frame.clear()
         status = "stopped"
     }
@@ -220,14 +234,26 @@ final class ScreenSource: NSObject, MixerSource, SCStreamOutput, SCStreamDelegat
     let frame = LatestFrame()
     let fills = false
     private(set) var status = "not started"
-    private var stream: SCStream?
+    private var stream: SCStream?             // main thread
+    private var wanted = 0                    // main thread: bumped by start/stop so a late start can't revive a stopped source
     private let q = DispatchQueue(label: "dexcast.mixer.screen")
 
+    private func set(_ s: String) { DispatchQueue.main.async { self.status = s } }
+
     func start() {
+        wanted += 1
+        let my = wanted
         SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true) { content, error in
+            DispatchQueue.main.async { self.begin(content, error, my) }
+        }
+    }
+
+    private func begin(_ content: SCShareableContent?, _ error: Error?, _ my: Int) {
+        guard my == wanted, stream == nil else { return }
+        do {
             guard let content = content,
                   let display = content.displays.first(where: { $0.displayID == CGMainDisplayID() }) ?? content.displays.first else {
-                self.status = "needs Screen Recording permission (System Settings → Privacy & Security → Screen Recording → DexCast)"
+                self.set("needs Screen Recording permission (System Settings → Privacy & Security → Screen Recording → DexCast)")
                 if let e = error { Status.log("mixer: screen: \(e.localizedDescription)") }
                 return
             }
@@ -244,9 +270,9 @@ final class ScreenSource: NSObject, MixerSource, SCStreamOutput, SCStreamDelegat
             cfg.queueDepth = 3
             let s = SCStream(filter: filter, configuration: cfg, delegate: self)
             do { try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: self.q) } catch {
-                self.status = "screen capture failed: \(error.localizedDescription)"; return
+                self.set("screen capture failed: \(error.localizedDescription)"); return
             }
-            s.startCapture { e in self.status = e.map { "screen capture failed: \($0.localizedDescription)" } ?? "on" }
+            s.startCapture { e in self.set(e.map { "screen capture failed: \($0.localizedDescription)" } ?? "on") }
             self.stream = s
         }
     }
@@ -257,10 +283,12 @@ final class ScreenSource: NSObject, MixerSource, SCStreamOutput, SCStreamDelegat
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
-        status = "screen capture stopped: \(error.localizedDescription)"
+        set("screen capture stopped: \(error.localizedDescription)")
+        DispatchQueue.main.async { if self.stream === stream { self.stream = nil; self.frame.clear() } }
     }
 
     func stop() {
+        wanted += 1
         stream?.stopCapture(completionHandler: nil)
         stream = nil
         frame.clear()
