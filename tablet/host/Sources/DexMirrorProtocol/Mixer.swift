@@ -286,6 +286,7 @@ public struct MixScene: Equatable, Codable {
     public var corner: PipCorner = .bottomRight
     /// Framing override per slot index (missing = auto).
     public var framing: [Int: MixFraming] = [:]
+    public var emptyTiles: [Int]? = nil
     /// v8.5: dragged dividers / diagonal / PiP windows, saved per layout (key = MixLayout.rawValue).
     public var params: [String: MixParams] = [:]
 
@@ -307,6 +308,7 @@ public struct MixScene: Equatable, Codable {
         transition = (try? c.decodeIfPresent(MixTransition.self, forKey: .transition)) ?? .fade
         corner = (try? c.decodeIfPresent(PipCorner.self, forKey: .corner)) ?? .bottomRight
         framing = (try? c.decodeIfPresent([Int: MixFraming].self, forKey: .framing)) ?? [:]
+        emptyTiles = try? c.decodeIfPresent([Int].self, forKey: .emptyTiles)
         params = (try? c.decodeIfPresent([String: MixParams].self, forKey: .params)) ?? [:]
     }
 
@@ -314,6 +316,14 @@ public struct MixScene: Equatable, Codable {
     /// slots in A–I order. Empty slots are skipped, so the layout adapts to how many cameras there are.
     public func visibleSlots() -> [Int] {
         let filled = slots.indices.filter { slots[$0] != nil }
+        // v8.7: slots marked as an "empty tile" (shown black so a camera can be assigned to it) are shown too, after
+        // the cameras, as long as the layout has room for them.
+        let marks = (emptyTiles ?? []).filter { slots.indices.contains($0) && slots[$0] == nil }
+        if layout != .single, !marks.isEmpty, filled.count + marks.count <= layout.slots {
+            var order = filled + marks
+            if layout.hasMain, let p = order.firstIndex(of: program), p != 0 { order.remove(at: p); order.insert(program, at: 0) }
+            return order
+        }
         var order: [Int]
         if layout.hasMain {
             guard slots.indices.contains(program) else { return [] }

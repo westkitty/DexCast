@@ -326,6 +326,7 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         overlay.translatesAutoresizingMaskIntoConstraints = false
         overlay.scene = { [weak self] in self?.scene ?? MixScene() }
         overlay.onChange = { [weak self] s, done in self?.dragged(s, done: done) }
+        overlay.onMenu = { [weak self] slot, point in self?.showTileMenu(slot: slot, at: point) }
         preview.addSubview(overlay)
         NSLayoutConstraint.activate([
             overlay.leadingAnchor.constraint(equalTo: preview.leadingAnchor), overlay.trailingAnchor.constraint(equalTo: preview.trailingAnchor),
@@ -456,6 +457,8 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         resetButton.isEnabled = !scene.currentParams.isEmpty
         overlay.needsDisplay = true
         receivingLabel.stringValue = "📺 Zoom receives: " + receiving()
+        overlay.emptySlots = Set(TileAssign.tiles(scene).filter { scene.slots[$0.slot] == nil }.map { $0.slot })
+        overlay.needsDisplay = true
         for (i, p) in slotPopups.enumerated() {
             let want = i < scene.slots.count ? scene.slots[i] : nil
             let idx = p.itemArray.firstIndex { ($0.representedObject as? String) == want } ?? 0
@@ -494,6 +497,121 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         scene = s
         if done { applyScene() } else { mixer.setScene(scene); overlay.needsDisplay = true }
     }
+
+    // MARK: v8.7 assign a camera to a tile
+
+    /// "Phone (SM-G996U)" / "Tablet (SM-X910)" / "Mac: …" / "Mac screen".
+    private func sourceTitle(_ id: String, _ label: String) -> String {
+        guard id.hasPrefix("android:") else { return label }
+        let model = String(id.dropFirst("android:".count)).replacingOccurrences(of: "DexCast ", with: "")
+        let kind = model.hasPrefix("SM-X") ? "Tablet" : (model.hasPrefix("SM-G") || model.hasPrefix("SM-S") ? "Phone" : "Android")
+        return "\(kind) (\(model))"
+    }
+
+    private func addMenuItem(_ menu: NSMenu, _ title: String, _ action: Selector, info: [String: Any], checked: Bool = false, enabled: Bool = true) {
+        let i = NSMenuItem(title: title, action: action, keyEquivalent: "")
+        i.target = self
+        i.representedObject = info
+        i.state = checked ? .on : .off
+        i.isEnabled = enabled
+        menu.addItem(i)
+    }
+
+    private func showTileMenu(slot: Int, at point: NSPoint) {
+        guard UIGuard.check("showTileMenu") else { return }
+        let menu = tileMenu(slot: slot)
+        menu.popUp(positioning: nil, at: NSPoint(x: point.x, y: point.y), in: overlay)
+    }
+
+    /// The menu for one tile: every available source (✓ = the one in this tile), "Add Android camera…",
+    /// "Empty / remove", and optionally "Make main / on air" and Auto / Fill / Fit.
+    func tileMenu(slot: Int) -> NSMenu {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        let current = scene.slots[safe: slot] ?? nil
+        let names = Self.slotNames
+        let head = NSMenuItem(title: "Tile \(names[safe: slot] ?? "?"): " + (current.map { id in sourceTitle(id, choices.first { $0.id == id }?.label ?? id) } ?? "empty"),
+                              action: nil, keyEquivalent: "")
+        head.isEnabled = false
+        menu.addItem(head)
+        menu.addItem(.separator())
+        var seen = Set<String>()
+        var list: [(String, String)] = []
+        for ch in choices { list.append((ch.id, ch.label)); seen.insert(ch.id) }
+        for n in discovered.sorted() where !seen.contains("android:" + n) { list.append(("android:" + n, "Android: " + n)) }
+        for (id, label) in list {
+            let elsewhere = scene.slots.indices.contains { $0 != slot && scene.slots[$0] == id }
+            let title = sourceTitle(id, label) + (elsewhere ? "  (swap with its tile)" : "")
+            addMenuItem(menu, title, #selector(assignSource(_:)), info: ["slot": slot, "id": id], checked: id == current)
+        }
+        menu.addItem(.separator())
+        addMenuItem(menu, "Add Android camera…", #selector(addAndroidForTile(_:)), info: ["slot": slot])
+        addMenuItem(menu, "Empty / remove", #selector(assignSource(_:)), info: ["slot": slot], checked: current == nil, enabled: current != nil)
+        if scene.layout.hasMain, scene.layout != .single {
+            menu.addItem(.separator())
+            addMenuItem(menu, "Make main / on air", #selector(makeMainTile(_:)), info: ["slot": slot], checked: scene.program == slot, enabled: current != nil)
+        }
+        menu.addItem(.separator())
+        let f = scene.framing[slot] ?? .auto
+        for (name, v) in [("Framing: Auto", MixFraming.auto), ("Framing: Fill", .fill), ("Framing: Fit", .fit)] {
+            addMenuItem(menu, name, #selector(frameTile(_:)), info: ["slot": slot, "framing": v.rawValue], checked: f == v, enabled: current != nil)
+        }
+        let shown = TileAssign.tiles(scene).count
+        if scene.layout != .single, shown < scene.layout.slots, shown < MixScene.slotCount {
+            menu.addItem(.separator())
+            addMenuItem(menu, "Add an empty tile", #selector(addEmptyTileAction(_:)), info: [:])
+        }
+        return menu
+    }
+
+    @objc private func assignSource(_ item: NSMenuItem) {
+        guard let info = item.representedObject as? [String: Any], let slot = info["slot"] as? Int else { return }
+        let id = info["id"] as? String
+        if let id = id, id.hasPrefix("android:") {
+            let bonjour = String(id.dropFirst("android:".count))
+            let src = androids[bonjour] ?? makeAndroid(bonjour)
+            if !AndroidCameraSource.isPaired(bonjour) && !askCode(for: src, name: src.name) { return }
+            var list = savedAndroid()
+            if !list.contains(bonjour) { list.append(bonjour); UserDefaults.standard.set(list, forKey: Self.androidKey) }
+            rebuildChoices()
+        }
+        TileAssign.assign(&scene, slot: slot, source: id)
+        applyScene()
+    }
+
+    @objc private func addAndroidForTile(_ item: NSMenuItem) {
+        guard let info = item.representedObject as? [String: Any], let slot = info["slot"] as? Int else { return }
+        let menu = NSMenu()
+        let names = discovered.sorted()
+        if names.isEmpty {
+            let i = NSMenuItem(title: "No camera found. On the phone/tablet: DexCast → Camera → Start.", action: nil, keyEquivalent: "")
+            i.isEnabled = false
+            menu.addItem(i)
+        }
+        for n in names {
+            let i = NSMenuItem(title: n, action: #selector(assignSource(_:)), keyEquivalent: "")
+            i.target = self
+            i.representedObject = ["slot": slot, "id": "android:" + n]
+            menu.addItem(i)
+        }
+        menu.popUp(positioning: menu.item(at: 0), at: NSPoint(x: overlay.bounds.midX, y: overlay.bounds.midY), in: overlay)
+    }
+
+    @objc private func makeMainTile(_ item: NSMenuItem) {
+        guard let info = item.representedObject as? [String: Any], let slot = info["slot"] as? Int else { return }
+        TileAssign.makeMain(&scene, slot: slot)
+        applyScene()
+    }
+
+    @objc private func frameTile(_ item: NSMenuItem) {
+        guard let info = item.representedObject as? [String: Any], let slot = info["slot"] as? Int,
+              let raw = info["framing"] as? String else { return }
+        let v = MixFraming(rawValue: raw) ?? .auto
+        scene.framing[slot] = v == .auto ? nil : v
+        applyScene()
+    }
+
+    @objc private func addEmptyTileAction(_ item: NSMenuItem) { TileAssign.addEmptyTile(&scene); applyScene() }
 
     @objc private func flipDiagonal() { MixEdit.flipDiagonal(&scene); applyScene() }
     @objc private func resetLayout() { scene.resetLayout(); applyScene() }
@@ -665,6 +783,13 @@ final class MixerEditOverlay: NSView {
     private var working = MixScene()
     private var tracking: NSTrackingArea?
     static let grabPoints = 9.0
+    /// v8.7: right-click / ctrl-click / the "⋯" button on a tile: (slot, where to show the menu in view points).
+    var onMenu: ((Int, NSPoint) -> Void)?
+    /// v8.7: slots with no camera (empty tiles), whose "⋯" button is always shown.
+    var emptySlots: Set<Int> = []
+    private var hoverTile: MixTileRef?
+    private var buttonDown: Int?
+    static let buttonPoints = 22.0
 
     override var isFlipped: Bool { true }      // top-left origin, like MixGeometry
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -681,7 +806,27 @@ final class MixerEditOverlay: NSView {
     }
 
     // Pure-ish entry points (view-local points, top-left origin): the mouse overrides and the self-test call these.
-    func pointerDown(_ p: NSPoint) {
+    /// A plain click on the "⋯" button of a tile asks for its menu (and never starts a drag).
+    func buttonAt(_ p: NSPoint) -> MixTileRef? {
+        let m = map
+        guard m.contains(x: Double(p.x), y: Double(p.y)) else { return nil }
+        let hit = TileAssign.tiles(scene()).filter { ref in
+            let b = TileAssign.button(ref, in: scene()), c = m.point(x: b.x, y: b.y)
+            return hypot(Double(p.x) - c.x, Double(p.y) - c.y) <= Self.buttonPoints / 2 + 2
+        }
+        return hit.last                       // topmost tile's button
+    }
+
+    /// Right-click or ctrl-click: which slot is under the pointer (no drag).
+    func menuSlot(at p: NSPoint) -> Int? {
+        let n = map.normalized(x: Double(p.x), y: Double(p.y))
+        return TileAssign.tile(at: n.x, y: n.y, in: scene())?.slot
+    }
+
+    func pointerDown(_ p: NSPoint, control: Bool = false) {
+        buttonDown = nil
+        if control { pointerMenu(p); return }
+        if let b = buttonAt(p) { buttonDown = b.slot; return }      // the "⋯" button: a click, never a drag
         working = scene()
         let m = map, n = m.normalized(x: Double(p.x), y: Double(p.y)), sl = m.slop(points: Self.grabPoints)
         dragging = m.contains(x: Double(p.x), y: Double(p.y)) ? MixEdit.hit(working, x: n.x, y: n.y, slopX: sl.x, slopY: sl.y) : nil
@@ -690,8 +835,13 @@ final class MixerEditOverlay: NSView {
         needsDisplay = true
     }
 
+    func pointerMenu(_ p: NSPoint) {
+        guard let slot = menuSlot(at: p) else { return }
+        onMenu?(slot, p)
+    }
+
     func pointerDragged(_ p: NSPoint) {
-        guard let d = dragging else { return }
+        guard buttonDown == nil, let d = dragging else { return }
         let n = map.normalized(x: Double(p.x), y: Double(p.y))
         MixEdit.drag(&working, d, x: n.x, y: n.y)
         onChange?(working, false)
@@ -699,6 +849,11 @@ final class MixerEditOverlay: NSView {
     }
 
     func pointerUp(_ p: NSPoint) {
+        if let slot = buttonDown {
+            buttonDown = nil
+            if buttonAt(p)?.slot == slot { onMenu?(slot, p) }      // released on the same button: open its menu
+            return
+        }
         guard dragging != nil else { return }
         dragging = nil
         onChange?(working, true)
@@ -708,11 +863,16 @@ final class MixerEditOverlay: NSView {
     func pointerMoved(_ p: NSPoint) {
         let m = map, n = m.normalized(x: Double(p.x), y: Double(p.y)), sl = m.slop(points: Self.grabPoints)
         let h = m.contains(x: Double(p.x), y: Double(p.y)) ? MixEdit.hit(scene(), x: n.x, y: n.y, slopX: sl.x, slopY: sl.y) : nil
+        let t = m.contains(x: Double(p.x), y: Double(p.y)) ? TileAssign.tile(at: n.x, y: n.y, in: scene()) : nil
+        if t != hoverTile { hoverTile = t; needsDisplay = true }
         if h != hover { hover = h; needsDisplay = true }
         cursor(for: h, down: false).set()
     }
 
-    func pointerLeft() { if dragging == nil, hover != nil { hover = nil; needsDisplay = true } }
+    func pointerLeft() {
+        if dragging == nil, hover != nil { hover = nil; needsDisplay = true }
+        if hoverTile != nil { hoverTile = nil; needsDisplay = true }
+    }
 
     private func cursor(for d: MixDrag?, down: Bool) -> NSCursor {
         switch d {
@@ -732,14 +892,35 @@ final class MixerEditOverlay: NSView {
     }
 
     private func local(_ e: NSEvent) -> NSPoint { convert(e.locationInWindow, from: nil) }
-    override func mouseDown(with e: NSEvent) { pointerDown(local(e)) }
+    override func mouseDown(with e: NSEvent) { pointerDown(local(e), control: e.modifierFlags.contains(.control)) }
+    override func rightMouseDown(with e: NSEvent) { pointerMenu(local(e)) }
     override func mouseDragged(with e: NSEvent) { pointerDragged(local(e)) }
     override func mouseUp(with e: NSEvent) { pointerUp(local(e)) }
     override func mouseMoved(with e: NSEvent) { pointerMoved(local(e)) }
     override func mouseExited(with e: NSEvent) { pointerLeft() }
     override func cursorUpdate(with e: NSEvent) { pointerMoved(local(e)) }
 
+    /// The "⋯" buttons: on the hovered tile, and always on empty tiles.
+    private func drawTileButtons() {
+        guard dragging == nil else { return }
+        let m = map, s = scene()
+        for ref in TileAssign.tiles(s) {
+            let show = emptySlots.contains(ref.slot) || hoverTile?.slot == ref.slot
+            guard show else { continue }
+            let b = TileAssign.button(ref, in: s), c = m.point(x: b.x, y: b.y)
+            let r = CGFloat(Self.buttonPoints) / 2
+            let circle = NSBezierPath(ovalIn: NSRect(x: CGFloat(c.x) - r, y: CGFloat(c.y) - r, width: 2 * r, height: 2 * r))
+            NSColor.black.withAlphaComponent(0.55).setFill(); circle.fill()
+            NSColor.white.withAlphaComponent(0.85).setStroke(); circle.lineWidth = 1; circle.stroke()
+            NSColor.white.setFill()
+            for k in -1...1 {
+                let d = NSBezierPath(ovalIn: NSRect(x: CGFloat(c.x) + CGFloat(k) * 6 - 2, y: CGFloat(c.y) - 2, width: 4, height: 4)); d.fill()
+            }
+        }
+    }
+
     override func draw(_ dirtyRect: NSRect) {
+        drawTileButtons()
         guard let h = dragging ?? hover else { return }
         let s = dragging != nil ? working : scene()
         let m = map
