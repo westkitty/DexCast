@@ -209,7 +209,7 @@ struct WebcamPanel: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Webcam Mixer")
                         .font(.system(size: 22, weight: .black))
-                    Text("Mix your phone and tablet cameras, this Mac's camera and the Mac screen into one camera for Zoom, Brave Talk and Jitsi. Single, picture-in-picture, side by side or 2×2, with cut or fade.")
+                    Text("Mix your phone and tablet cameras, this Mac's camera and the Mac screen into one camera for Zoom, Brave Talk and Jitsi. Ten layouts (single, side by side, stacked, picture-in-picture, 2×2, 3×3, big + strip, main + sidebar, spotlight, diagonal), with cut or fade.")
                         .font(.system(size: 12))
                         .foregroundColor(.secondary)
                 }
