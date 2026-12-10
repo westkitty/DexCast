@@ -100,6 +100,8 @@ final class ViewerSession {
     var onStats: ((StatusLight, String) -> Void)?
     var onNotice: ((String) -> Void)?
     var onClipboard: ((String) -> Void)?
+    /// v8.2: the sharing device's display name from its welcome (main thread).
+    var onRemoteName: ((String) -> Void)?
     private(set) var connected = false
     private var lossMeter = LossMeter()
     let audio = ViewerAudio()
@@ -337,7 +339,8 @@ final class ViewerSession {
             if let d = w.displays.first {
                 tabletName = d.name
                 let size = CGSize(width: d.width, height: d.height)
-                DispatchQueue.main.async { self.onVideoSize?(size) }
+                let name = d.name
+                DispatchQueue.main.async { self.onVideoSize?(size); self.onRemoteName?(name) }
             }
             if let t = w.trust, DeviceToken.isWellFormed(t) {
                 ViewerTrustFile.remember(token: t, host: lastKnownIP, bonjour: opts.bonjourName.isEmpty ? tabletName : opts.bonjourName, name: tabletName, at: opts.trustURL)
@@ -769,6 +772,8 @@ final class ViewerDecoder {
 
     /// v8 Webcam Mixer: when set, decoded-format samples go here (to a VideoToolbox session) instead of the layer.
     var sampleTap: ((CMSampleBuffer) -> Void)?
+    /// v8.2: also gets every sample while the layer still shows it (View Tablet of a camera -> Zoom).
+    var copyTap: ((CMSampleBuffer) -> Void)?
 
     /// v5 recording: gets each frame (length-prefixed NAL units) with its format and sender timestamp.
     var recordTap: ((Data, CMVideoFormatDescription, Bool, Int64) -> Void)?
@@ -791,6 +796,7 @@ final class ViewerDecoder {
         let payload = AnnexB.lengthPrefixed(vcl)
         recordTap?(payload, fd, keyframe, ptsUs)
         guard let sb = makeSample(payload, format: fd, keyframe: keyframe) else { return }
+        copyTap?(sb)
         if let tap = sampleTap { tap(sb); return }
         if layer.status == .failed {
             layer.flush()
@@ -1026,6 +1032,8 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         statsLabel.stringValue = msg
     }
 
+    private var webcam: WebcamOut?
+
     init(opts: ViewerOptions) { self.opts = opts }
 
     func applicationDidFinishLaunching(_ n: Notification) {
@@ -1063,6 +1071,23 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         session.onNotice = { [weak self] text in self?.statsLabel.stringValue = text }
         session.onClipboard = { [weak self] text in self?.receiveClipboard(text) }
         session.onRecording = { [weak self] on, msg in self?.showRecording(on, msg) }
+        // v8.2: viewing a phone/tablet CAMERA also makes it the Mac's virtual camera (Zoom, Brave, Jitsi).
+        session.onRemoteName = { [weak self, weak decoder] name in
+            guard let self = self, let decoder = decoder else { return }
+            if CameraFeed.isCameraStream(name) {
+                if self.webcam == nil {
+                    let w = WebcamOut()
+                    w.onStatus = { [weak self] text in self?.statsLabel.stringValue = text }
+                    decoder.copyTap = { [weak w] sb in w?.feed(sb) }
+                    w.start()
+                    self.webcam = w
+                }
+            } else if let w = self.webcam {
+                decoder.copyTap = nil
+                w.stop()
+                self.webcam = nil
+            }
+        }
         buildAccessory()
         syncMenuState()
         clipboardTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.pollClipboard() }
@@ -1226,7 +1251,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ app: NSApplication) -> Bool { true }
-    func applicationWillTerminate(_ n: Notification) { session?.stop() }
+    func applicationWillTerminate(_ n: Notification) { webcam?.stop(); session?.stop() }
 
     @objc func back() { session.sendInput(.key("back")) }
     @objc func home() { session.sendInput(.key("home")) }

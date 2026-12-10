@@ -130,6 +130,14 @@ extension Array {
 /// program to sign) wins when present; otherwise OBS's free, notarized camera extension.
 /// v8.1: when the virtual camera stops taking frames (extension turned off, another app holding its
 /// input), its queue stays full. After `stallSeconds` of that, the mixer reconnects (or reports it).
+/// v8.2: an Android share started from DexCast → Camera names itself "<model> camera". When View Tablet
+/// shows such a stream, the viewer also sends it to the virtual camera, so Zoom gets it with no mixer.
+public enum CameraFeed {
+    public static func isCameraStream(_ screenName: String) -> Bool {
+        screenName.lowercased().hasSuffix(" camera")
+    }
+}
+
 public enum SinkHealth {
     public static let stallSeconds: Double = 2
 

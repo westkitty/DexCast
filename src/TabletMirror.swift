@@ -522,7 +522,9 @@ final class TabletViewerController: ObservableObject {
         }()
         tabletVisible = present
         if !present { suppressedUntilGone = false; return }
-        if autoConnect, trusted != nil, process == nil, !suppressedUntilGone {
+        // v8.2: never auto-open View Tablet while the Webcam Mixer is watching the same phone/tablet
+        // (one viewer at a time: they'd keep taking the stream from each other).
+        if autoConnect, trusted != nil, process == nil, !suppressedUntilGone, !WebcamMixerController.shared.running {
             appendLog("auto-connect: \(want ?? "tablet") is sharing")
             start()
         }
@@ -559,6 +561,7 @@ final class TabletViewerController: ObservableObject {
 
     func start() {
         guard process == nil else { return }
+        if WebcamMixerController.shared.running { WebcamMixerController.shared.stop() }   // one viewer at a time
         refreshPairing()
         let c = code.trimmingCharacters(in: .whitespacesAndNewlines)
         let saved = TrustedTabletRecord.load()

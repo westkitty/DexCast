@@ -533,6 +533,12 @@ enum MixerSelfTest {
         case .failed(let why): check("decode loopback (H.264 Annex B -> pixels)", false, why)
         }
 
+        switch viewTabletWebcam(solid(1280, 720, red)) {
+        case .skipped(let why): check("View Tablet camera -> virtual camera", true, "SKIPPED/partial: \(why)")
+        case .ok(let n): check("View Tablet camera -> virtual camera", true, "\(n.r) frames reached the camera")
+        case .failed(let why): check("View Tablet camera -> virtual camera", false, why)
+        }
+
         // Output discovery must never crash; on CI there is no camera extension.
         let names = VirtualCameraSink.deviceNames()
         let sink = VirtualCameraSink()
@@ -556,6 +562,27 @@ enum MixerSelfTest {
 
     enum Loop { case ok(RGB), skipped(String), failed(String) }
 
+    /// v8.2: View Tablet of a camera -> WebcamOut -> virtual camera. On CI (no virtual camera) it checks
+    /// the picture reaches WebcamOut; on a Mac with the camera extension, that frames reach the camera.
+    static func viewTabletWebcam(_ input: CVPixelBuffer) -> Loop {
+        guard case .ok = decodeLoopback(input) else { return .skipped("no H.264 encoder here") }
+        guard let annexB = lastAnnexB else { return .failed("no encoded frame") }
+        let w = WebcamOut()
+        let dec = ViewerDecoder(layer: AVSampleBufferDisplayLayer())
+        dec.codec = .h264
+        var layerStillFed = false
+        dec.copyTap = { sb in w.feed(sb); layerStillFed = true }
+        w.start()
+        for _ in 0..<45 { dec.decode(annexB); usleep(33_000) }   // ~1.5 s at 30 fps
+        let pic = w.hasPicture, sent = w.framesSent, cam = w.cameraName
+        w.stop()
+        guard layerStillFed, pic else { return .failed("camera picture didn't reach the webcam output") }
+        if let cam = cam { return sent >= 20 ? .ok(RGB(r: sent, g: 0, b: 0)) : .failed("\(cam) took only \(sent) frames") }
+        return .skipped("picture reached the webcam output; no virtual camera on this machine")
+    }
+
+    static var lastAnnexB: Data?
+
     static func decodeLoopback(_ input: CVPixelBuffer) -> Loop {
         var enc: VTCompressionSession?
         let st = VTCompressionSessionCreate(allocator: kCFAllocatorDefault, width: 1280, height: 720, codecType: kCMVideoCodecType_H264,
@@ -573,6 +600,7 @@ enum MixerSelfTest {
         VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid)
         guard est == noErr, let sb = encoded else { return .skipped("encoder produced no frame (\(est))") }
         guard let annexB = annexB(sb) else { return .failed("couldn't convert to Annex B") }
+        lastAnnexB = annexB
 
         let out = LatestFrame()
         let pixels = PixelDecoder(out: out)

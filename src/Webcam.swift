@@ -21,6 +21,8 @@ final class WebcamMixerController: ObservableObject {
             lastError = "The mixer isn't in this copy of DexCast. Install the CI-built DexCast.app."
             return
         }
+        // The phone/tablet streams to one viewer at a time: close View Tablet so they don't take turns.
+        if TabletViewerController.shared.running { TabletViewerController.shared.stop() }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: app + "/Contents/MacOS/DexCastViewer")
         p.arguments = ["mixer"]
@@ -106,7 +108,7 @@ struct WebcamPanel: View {
             if !mixer.lastError.isEmpty {
                 Text(mixer.lastError).font(.system(size: 12)).foregroundColor(.orange)
             }
-            Text("Phone or tablet camera: on it open DexCast → Camera → Start, then in the mixer press Add Android camera and type the code it shows (first time only). Flip front/back from either side.")
+            Text("Quickest: on the phone/tablet open DexCast → Camera → Start, then on the Mac use Tablet → Mac → View Tablet. While it shows a camera, that camera is also “OBS Virtual Camera” in Zoom. Use this mixer instead to combine cameras and the Mac screen (it closes View Tablet; one viewer at a time).")
                 .font(.system(size: 12))
                 .foregroundColor(.secondary)
             if mixer.needsSetup || !mixer.outputReady {

@@ -3,6 +3,14 @@ import XCTest
 
 /// v8 Webcam Mixer: layout math, scene rules, output choice, camera commands, per-device trust.
 final class MixerTests: XCTestCase {
+    func testViewTabletFeedsZoomOnlyForCameraStreams() {
+        XCTAssertTrue(CameraFeed.isCameraStream("SM-X910 camera"))      // Tab S9 Ultra, DexCast → Camera
+        XCTAssertTrue(CameraFeed.isCameraStream("SM-G996U Camera"))
+        XCTAssertFalse(CameraFeed.isCameraStream("SM-X910"))             // a shared screen
+        XCTAssertFalse(CameraFeed.isCameraStream("Galaxy Tab"))
+        XCTAssertFalse(CameraFeed.isCameraStream("camera roll viewer"))
+    }
+
     func testSinkReconnectsOnlyAfterAStall() {
         var r = SinkHealth.check(queueFull: false, fullSince: nil, now: 10)
         XCTAssertNil(r.fullSince); XCTAssertFalse(r.reconnect)
