@@ -602,7 +602,7 @@ final class MixerEditOverlay: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        let W = bounds.width, H = bounds.height
+        let W = Double(bounds.width), H = Double(bounds.height)
         NSColor.systemYellow.withAlphaComponent(0.9).setStroke()
         for h in MixEdit.handles(scene()) {
             switch h {

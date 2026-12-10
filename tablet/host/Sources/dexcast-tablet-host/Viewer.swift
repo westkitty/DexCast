@@ -1275,7 +1275,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ app: NSApplication) -> Bool { true }
-    func applicationWillTerminate(_ n: Notification) { webcam?.stop(); session?.stop() }
+    func applicationWillTerminate(_ n: Notification) { session?.stop() }
 
     @objc func back() { session.sendInput(.key("back")) }
     @objc func home() { session.sendInput(.key("home")) }
