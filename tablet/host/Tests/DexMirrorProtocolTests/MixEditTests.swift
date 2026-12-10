@@ -124,4 +124,126 @@ final class MixEditTests: XCTestCase {
         XCTAssertNil(MixEdit.hit(scene(.spotlight, 4), x: 0.5, y: 0.5))
         XCTAssertEqual(MixEdit.handles(scene(.grid, 4)).count, 2)
     }
+
+    // MARK: v8.6 view mapping, handles, window fit
+
+    func testViewMapAtSeveralSizes() {
+        // Exactly 16:9: the picture fills the view.
+        let a = MixViewMap(width: 960, height: 540)
+        XCTAssertEqual(a.fitted, MixRect(x: 0, y: 0, w: 960, h: 540))
+        XCTAssertEqual(a.outputPixel(x: 480, y: 270).x, 960)
+        XCTAssertEqual(a.outputPixel(x: 480, y: 270).y, 540)
+        // Wide view: bars left and right. 1600x540 -> picture 960 wide, starting at x = 320.
+        let b = MixViewMap(width: 1600, height: 540)
+        XCTAssertEqual(b.fitted.x, 320, accuracy: 1e-9)
+        XCTAssertEqual(b.fitted.w, 960, accuracy: 1e-9)
+        XCTAssertEqual(b.normalized(x: 320, y: 0).x, 0, accuracy: 1e-9)
+        XCTAssertEqual(b.normalized(x: 1280, y: 540).x, 1, accuracy: 1e-9)
+        XCTAssertFalse(b.contains(x: 100, y: 270))            // in the bar
+        // Tall/small view: bars top and bottom. 400x400 -> 400x225 at y = 87.5.
+        let c = MixViewMap(width: 400, height: 400)
+        XCTAssertEqual(c.fitted.h, 225, accuracy: 1e-9)
+        XCTAssertEqual(c.fitted.y, 87.5, accuracy: 1e-9)
+        XCTAssertEqual(c.outputPixel(x: 200, y: 200).x, 960)
+        XCTAssertEqual(c.outputPixel(x: 200, y: 200).y, 540)
+        // Round trip at an awkward size.
+        let d = MixViewMap(width: 733, height: 611)
+        let p = d.point(x: 0.37, y: 0.81), n = d.normalized(x: p.x, y: p.y)
+        XCTAssertEqual(n.x, 0.37, accuracy: 1e-9)
+        XCTAssertEqual(n.y, 0.81, accuracy: 1e-9)
+        // 8 points of grab distance is a bigger fraction of a small preview.
+        XCTAssertGreaterThan(c.slop(points: 8).x, a.slop(points: 8).x)
+    }
+
+    func testClickOnPipThroughLetterboxedView() {
+        // A PiP in the bottom-right; a 1600x540 view letterboxes the picture. Clicking where the PiP is DRAWN grabs it.
+        let s = scene(.pip, 2)
+        let r = MixEdit.pipRects(s)[0]
+        for (w, h) in [(960.0, 540.0), (1600.0, 540.0), (400.0, 400.0), (733.0, 611.0)] {
+            let m = MixViewMap(width: w, height: h)
+            let c = m.point(x: r.x + r.w / 2, y: r.y + r.h / 2)
+            let n = m.normalized(x: c.x, y: c.y), sl = m.slop(points: 8)
+            guard case .pipMove(let i, _, _)? = MixEdit.hit(s, x: n.x, y: n.y, slopX: sl.x, slopY: sl.y) else { return XCTFail("no grab at \(w)x\(h)") }
+            XCTAssertEqual(i, 0)
+            // A click in the letterbox bar never grabs it.
+            let bar = m.normalized(x: 2, y: 2)
+            XCTAssertNil(MixEdit.hit(s, x: bar.x, y: bar.y, slopX: sl.x, slopY: sl.y))
+        }
+    }
+
+    func testResizeFromEveryEdgeAndCorner() {
+        var s = scene(.pip, 2)
+        MixEdit.drag(&s, .pipMove(index: 0, dx: 0, dy: 0), x: 0.4, y: 0.4)       // PiP at (0.4, 0.4) size 0.28
+        let r = MixEdit.pipRects(s)[0]
+        let sl = (x: 0.01, y: 0.018)
+        func grab(_ x: Double, _ y: Double) -> MixDrag? { MixEdit.hit(s, x: x, y: y, slopX: sl.x, slopY: sl.y) }
+        XCTAssertEqual(grab(r.x, r.y), .pipResize(index: 0, handle: .topLeft))
+        XCTAssertEqual(grab(r.x + r.w, r.y), .pipResize(index: 0, handle: .topRight))
+        XCTAssertEqual(grab(r.x, r.y + r.h), .pipResize(index: 0, handle: .bottomLeft))
+        XCTAssertEqual(grab(r.x + r.w, r.y + r.h), .pipResize(index: 0, handle: .bottomRight))
+        XCTAssertEqual(grab(r.x + r.w / 2, r.y), .pipResize(index: 0, handle: .top))
+        XCTAssertEqual(grab(r.x + r.w / 2, r.y + r.h), .pipResize(index: 0, handle: .bottom))
+        XCTAssertEqual(grab(r.x, r.y + r.h / 2), .pipResize(index: 0, handle: .left))
+        XCTAssertEqual(grab(r.x + r.w, r.y + r.h / 2), .pipResize(index: 0, handle: .right))
+        // Top-left drag: the bottom-right corner stays where it was.
+        var a = s
+        MixEdit.drag(&a, .pipResize(index: 0, handle: .topLeft), x: 0.5, y: 0.5)
+        let ra = MixEdit.pipRects(a)[0]
+        XCTAssertEqual(ra.x + ra.w, r.x + r.w, accuracy: 1e-9)
+        XCTAssertEqual(ra.y + ra.h, r.y + r.h, accuracy: 1e-9)
+        XCTAssertEqual(ra.w, 0.18, accuracy: 2e-3)
+        XCTAssertEqual(ra.w, ra.h, accuracy: 2e-3)
+        // Left edge grows leftwards, keeping the right edge and the top.
+        var b = s
+        MixEdit.drag(&b, .pipResize(index: 0, handle: .left), x: 0.3, y: 0.5)
+        let rb = MixEdit.pipRects(b)[0]
+        XCTAssertEqual(rb.x + rb.w, r.x + r.w, accuracy: 1e-9)
+        XCTAssertEqual(rb.y, r.y, accuracy: 1e-9)
+        XCTAssertEqual(rb.w, 0.38, accuracy: 2e-3)
+        // Never bigger than the room it has, never smaller than 10 %.
+        var c = s
+        MixEdit.drag(&c, .pipResize(index: 0, handle: .bottomRight), x: 5, y: 5)
+        XCTAssertLessThanOrEqual(MixEdit.pipRects(c)[0].x + MixEdit.pipRects(c)[0].w, 1.0 + 1e-9)
+        MixEdit.drag(&c, .pipResize(index: 0, handle: .bottomRight), x: 0, y: 0)
+        XCTAssertEqual(MixEdit.pipRects(c)[0].w, 0.1, accuracy: 1e-9)
+    }
+
+    func testDividerGrabIsInViewPoints() {
+        let s = scene(.sideBySide, 2)
+        for (w, h) in [(960.0, 540.0), (500.0, 281.0), (1600.0, 540.0)] {
+            let m = MixViewMap(width: w, height: h), sl = m.slop(points: 8)
+            let line = m.point(x: 0.5, y: 0.5)
+            let near = m.normalized(x: line.x + 6, y: line.y), far = m.normalized(x: line.x + 14, y: line.y)
+            XCTAssertEqual(MixEdit.hit(s, x: near.x, y: near.y, slopX: sl.x, slopY: sl.y), .splitX, "\(w)x\(h)")
+            XCTAssertNil(MixEdit.hit(s, x: far.x, y: far.y, slopX: sl.x, slopY: sl.y), "\(w)x\(h)")
+        }
+    }
+
+    func testWindowFrameFitsScreens() {
+        let main = MixRect(x: 0, y: 25, w: 1440, h: 875)             // visible frame (menu bar excluded)
+        let left = MixRect(x: -1280, y: 100, w: 1280, h: 700)         // a smaller display to the left
+        // First open on the small left display: fits inside it, centered.
+        let f = MixWindowFit.frame(saved: nil, screens: [main, left], preferred: 1)
+        XCTAssertGreaterThanOrEqual(f.x, left.x)
+        XCTAssertLessThanOrEqual(f.x + f.w, left.x + left.w)
+        XCTAssertGreaterThanOrEqual(f.y, left.y)
+        XCTAssertLessThanOrEqual(f.y + f.h, left.y + left.h)
+        XCTAssertGreaterThan(f.h, 600)
+        // A saved frame taller than the screen is shrunk to fit; one that was on a now-missing display moves back.
+        let big = MixRect(x: -1220, y: 31, w: 1000, h: 936)
+        let g = MixWindowFit.frame(saved: big, screens: [left], preferred: 0)
+        XCTAssertLessThanOrEqual(g.y + g.h, left.y + left.h)
+        XCTAssertGreaterThanOrEqual(g.y, left.y)
+        let gone = MixWindowFit.frame(saved: big, screens: [main], preferred: 0)
+        XCTAssertGreaterThanOrEqual(gone.x, main.x)
+        XCTAssertLessThanOrEqual(gone.x + gone.w, main.x + main.w)
+        // A saved frame that is already fine is kept as it was.
+        let ok = MixRect(x: 100, y: 100, w: 800, h: 600)
+        XCTAssertEqual(MixWindowFit.frame(saved: ok, screens: [main, left], preferred: 0), ok)
+        // Tiny display: never below what fits.
+        let tiny = MixRect(x: 0, y: 0, w: 500, h: 400)
+        let h = MixWindowFit.frame(saved: nil, screens: [tiny], preferred: 0)
+        XCTAssertLessThanOrEqual(h.w, 500)
+        XCTAssertLessThanOrEqual(h.h, 400)
+    }
 }

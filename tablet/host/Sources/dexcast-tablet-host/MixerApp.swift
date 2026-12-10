@@ -218,6 +218,7 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         NSApp.setActivationPolicy(.regular)
         if window == nil { buildWindow(); rebuildChoices() }
         applyScene(save: false)
+        fitWindowToScreen()
         window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         Status.emit(["event": "mixer-window", "open": true])
@@ -226,38 +227,38 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
 
     // MARK: window
 
+    /// v8.6: a normal resizable window. The preview scales (aspect-fit) to whatever room the window has, the controls
+    /// sit in a scroll view under it, and nothing has a fixed size that could pin the window (0.8.5 forced a 960 px
+    /// preview plus a stack of controls, so the window couldn't shrink or be dragged to fit the screen).
     private func buildWindow() {
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1000, height: 860),
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1100, height: 800),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         self.window = window
         window.isReleasedWhenClosed = false
         window.title = "DexCast Webcam Mixer"
         window.delegate = self
+        window.minSize = NSSize(width: MixWindowFit.minW, height: MixWindowFit.minH)
+        window.collectionBehavior.insert(.moveToActiveSpace)
+
+        let container = NSView()
+        window.contentView = container
+
+        // The controls (scrollable, so every one stays reachable at small sizes).
         let root = NSStackView()
         root.orientation = .vertical
         root.alignment = .leading
         root.spacing = 10
-        root.edgeInsets = NSEdgeInsets(top: 16, left: 16, bottom: 16, right: 16)
+        root.edgeInsets = NSEdgeInsets(top: 10, left: 14, bottom: 14, right: 14)
+        root.translatesAutoresizingMaskIntoConstraints = false
 
-        preview.wantsLayer = true
-        preview.layer?.backgroundColor = NSColor.black.cgColor
-        preview.layer?.contentsGravity = .resizeAspect
-        preview.translatesAutoresizingMaskIntoConstraints = false
-        preview.widthAnchor.constraint(equalToConstant: 960).isActive = true
-        preview.heightAnchor.constraint(equalToConstant: 540).isActive = true
-        root.addArrangedSubview(preview)
-        // v8.5: drag the dividers, the diagonal and the PiP windows right on the preview.
-        overlay.frame = NSRect(x: 0, y: 0, width: 960, height: 540)
-        overlay.autoresizingMask = [.width, .height]
-        overlay.scene = { [weak self] in self?.scene ?? MixScene() }
-        overlay.onChange = { [weak self] s, done in self?.dragged(s, done: done) }
-        preview.addSubview(overlay)
         flipButton.target = self; flipButton.action = #selector(flipDiagonal)
         resetButton.target = self; resetButton.action = #selector(resetLayout)
-        let hint = NSTextField(labelWithString: "Drag the yellow lines and boxes in the preview: dividers, the diagonal (ends = angle, middle = move), PiP windows (corner = resize).")
+        let hint = NSTextField(wrappingLabelWithString: "In the preview: drag a picture-in-picture window to move it, drag its edges or corners to resize it, and drag the split lines or the diagonal. Settings are saved per layout.")
         hint.font = .systemFont(ofSize: 11)
         hint.textColor = .secondaryLabelColor
-        root.addArrangedSubview(row([hint, flipButton, resetButton]))
+        hint.preferredMaxLayoutWidth = 700
+        root.addArrangedSubview(hint)
+        root.addArrangedSubview(row([flipButton, resetButton]))
 
         layoutPicker.addItems(withTitles: MixLayout.allCases.map { $0.label })
         layoutPicker.target = self; layoutPicker.action = #selector(layoutChanged)
@@ -274,7 +275,7 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
                 let p = NSPopUpButton(frame: .zero, pullsDown: false)
                 p.tag = i
                 p.target = self; p.action = #selector(slotChanged(_:))
-                p.widthAnchor.constraint(equalToConstant: 190).isActive = true
+                p.widthAnchor.constraint(equalToConstant: 170).isActive = true
                 slotPopups.append(p)
                 let f = NSPopUpButton(frame: .zero, pullsDown: false)
                 f.addItems(withTitles: ["Auto", "Fill", "Fit"])
@@ -291,20 +292,103 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         let refresh = NSButton(title: "Refresh cameras", target: self, action: #selector(refreshChoices))
         root.addArrangedSubview(row([add, flip, refresh]))
 
-        outputLabel.font = .systemFont(ofSize: 13, weight: .semibold)
-        outputLabel.preferredMaxLayoutWidth = 960
+        outputLabel.font = .systemFont(ofSize: 12, weight: .semibold)
+        outputLabel.preferredMaxLayoutWidth = 700
         sourcesLabel.font = .systemFont(ofSize: 12)
         sourcesLabel.textColor = .secondaryLabelColor
-        sourcesLabel.preferredMaxLayoutWidth = 960
-        receivingLabel.font = .systemFont(ofSize: 13, weight: .semibold)
-        receivingLabel.preferredMaxLayoutWidth = 960
-        root.addArrangedSubview(receivingLabel)
+        sourcesLabel.preferredMaxLayoutWidth = 700
         root.addArrangedSubview(outputLabel)
         root.addArrangedSubview(sourcesLabel)
 
-        window.contentView = root
-        window.center()
+        let scroll = NSScrollView()
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        scroll.contentView = FlippedClipView()
+        scroll.hasVerticalScroller = true
+        scroll.hasHorizontalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.drawsBackground = false
+        scroll.borderType = .noBorder
+        scroll.documentView = root
+        root.topAnchor.constraint(equalTo: scroll.contentView.topAnchor).isActive = true
+        root.leadingAnchor.constraint(equalTo: scroll.contentView.leadingAnchor).isActive = true
+
+        // "What Zoom gets" bar (always visible) and the preview.
+        receivingLabel.font = .systemFont(ofSize: 13, weight: .semibold)
+        receivingLabel.lineBreakMode = .byTruncatingTail
+        receivingLabel.maximumNumberOfLines = 1
+        receivingLabel.translatesAutoresizingMaskIntoConstraints = false
+        receivingLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        preview.wantsLayer = true
+        preview.layer?.backgroundColor = NSColor.black.cgColor
+        preview.layer?.contentsGravity = .resizeAspect          // same fit MixViewMap uses for mouse positions
+        preview.translatesAutoresizingMaskIntoConstraints = false
+        overlay.translatesAutoresizingMaskIntoConstraints = false
+        overlay.scene = { [weak self] in self?.scene ?? MixScene() }
+        overlay.onChange = { [weak self] s, done in self?.dragged(s, done: done) }
+        preview.addSubview(overlay)
+        NSLayoutConstraint.activate([
+            overlay.leadingAnchor.constraint(equalTo: preview.leadingAnchor), overlay.trailingAnchor.constraint(equalTo: preview.trailingAnchor),
+            overlay.topAnchor.constraint(equalTo: preview.topAnchor), overlay.bottomAnchor.constraint(equalTo: preview.bottomAnchor),
+        ])
+
+        container.addSubview(receivingLabel)
+        container.addSubview(preview)
+        container.addSubview(scroll)
+        let docH = max(root.fittingSize.height, 120)
+        let prefer = scroll.heightAnchor.constraint(equalToConstant: min(docH, 330))
+        prefer.priority = NSLayoutConstraint.Priority(700)
+        let minScroll = scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 90)
+        let minPreview = preview.heightAnchor.constraint(greaterThanOrEqualToConstant: 150)
+        let minPreviewW = preview.widthAnchor.constraint(greaterThanOrEqualToConstant: 200)
+        NSLayoutConstraint.activate([
+            receivingLabel.topAnchor.constraint(equalTo: container.topAnchor, constant: 8),
+            receivingLabel.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 14),
+            receivingLabel.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor, constant: -14),
+            preview.topAnchor.constraint(equalTo: receivingLabel.bottomAnchor, constant: 6),
+            preview.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 10),
+            preview.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -10),
+            scroll.topAnchor.constraint(equalTo: preview.bottomAnchor, constant: 6),
+            scroll.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            scroll.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+            prefer, minScroll, minPreview, minPreviewW,
+        ])
+        NotificationCenter.default.addObserver(self, selector: #selector(screensChanged), name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        fitWindowToScreen(first: true)
         window.makeKeyAndOrderFront(nil)
+    }
+
+    // MARK: window frame (remembered, always on a screen)
+
+    private static let frameKey = "mixerWindowFrame085"
+    private var restoringFrame = false
+
+    private static func rect(_ r: NSRect) -> MixRect { MixRect(x: r.origin.x, y: r.origin.y, w: r.size.width, h: r.size.height) }
+
+    /// Puts the window on the screen the user is on (or where it was), clamped inside that screen's visible area.
+    private func fitWindowToScreen(first: Bool = false) {
+        guard UIGuard.check("fitWindow"), let window = window else { return }
+        let screens = NSScreen.screens
+        let mouse = NSEvent.mouseLocation
+        let preferred = screens.firstIndex { NSMouseInRect(mouse, $0.frame, false) } ?? 0
+        var saved: MixRect?
+        if first, let s = UserDefaults.standard.string(forKey: Self.frameKey) { saved = Self.rect(NSRectFromString(s)) }
+        else if !first { saved = Self.rect(window.frame) }
+        let f = MixWindowFit.frame(saved: saved, screens: screens.map { Self.rect($0.visibleFrame) }, preferred: preferred)
+        restoringFrame = true
+        window.setFrame(NSRect(x: f.x, y: f.y, width: f.w, height: f.h), display: true)
+        restoringFrame = false
+        Status.emit(["event": "mixer-window-frame", "x": f.x, "y": f.y, "w": f.w, "h": f.h, "screens": screens.count])
+    }
+
+    @objc private func screensChanged() { if window?.isVisible == true { fitWindowToScreen() } }
+
+    func windowDidResize(_ notification: Notification) { saveFrame() }
+    func windowDidMove(_ notification: Notification) { saveFrame() }
+    private func saveFrame() {
+        guard !restoringFrame, let w = window, w.isVisible else { return }
+        UserDefaults.standard.set(NSStringFromRect(w.frame), forKey: Self.frameKey)
     }
 
     private func row(_ views: [NSView]) -> NSStackView {
@@ -567,68 +651,134 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     }
 }
 
-/// v8.5: transparent layer over the mixer preview: draws what can be dragged and turns mouse drags into MixEdit calls.
+/// NSClipView whose origin is the top-left, so the controls scroll from the top.
+final class FlippedClipView: NSClipView { override var isFlipped: Bool { true } }
+
+/// v8.6: transparent layer over the mixer preview. Mouse positions go through MixViewMap (the picture is drawn
+/// aspect-fit inside the view, so there can be bars) and then MixEdit. Nothing is drawn until the mouse is over
+/// something draggable: a PiP window gets a thin outline and small grips, a split line or diagonal lights up.
 final class MixerEditOverlay: NSView {
     var scene: () -> MixScene = { MixScene() }
     var onChange: ((MixScene, Bool) -> Void)?
+    private(set) var hover: MixDrag?
     private var dragging: MixDrag?
     private var working = MixScene()
+    private var tracking: NSTrackingArea?
+    static let grabPoints = 9.0
 
     override var isFlipped: Bool { true }      // top-left origin, like MixGeometry
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override var acceptsFirstResponder: Bool { true }
 
-    private func norm(_ e: NSEvent) -> (Double, Double) {
-        let p = convert(e.locationInWindow, from: nil)
-        return (Double(p.x / max(bounds.width, 1)), Double(p.y / max(bounds.height, 1)))
+    var map: MixViewMap { MixViewMap(width: Double(bounds.width), height: Double(bounds.height)) }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let t = tracking { removeTrackingArea(t) }
+        let t = NSTrackingArea(rect: bounds, options: [.mouseMoved, .mouseEnteredAndExited, .cursorUpdate, .activeAlways, .inVisibleRect], owner: self, userInfo: nil)
+        addTrackingArea(t)
+        tracking = t
     }
 
-    override func mouseDown(with e: NSEvent) {
-        let (x, y) = norm(e)
+    // Pure-ish entry points (view-local points, top-left origin): the mouse overrides and the self-test call these.
+    func pointerDown(_ p: NSPoint) {
         working = scene()
-        dragging = MixEdit.hit(working, x: x, y: y)
+        let m = map, n = m.normalized(x: Double(p.x), y: Double(p.y)), sl = m.slop(points: Self.grabPoints)
+        dragging = m.contains(x: Double(p.x), y: Double(p.y)) ? MixEdit.hit(working, x: n.x, y: n.y, slopX: sl.x, slopY: sl.y) : nil
+        hover = dragging
+        cursor(for: dragging, down: true).set()
+        needsDisplay = true
     }
 
-    override func mouseDragged(with e: NSEvent) {
+    func pointerDragged(_ p: NSPoint) {
         guard let d = dragging else { return }
-        let (x, y) = norm(e)
-        MixEdit.drag(&working, d, x: x, y: y)
+        let n = map.normalized(x: Double(p.x), y: Double(p.y))
+        MixEdit.drag(&working, d, x: n.x, y: n.y)
         onChange?(working, false)
+        needsDisplay = true
     }
 
-    override func mouseUp(with e: NSEvent) {
+    func pointerUp(_ p: NSPoint) {
         guard dragging != nil else { return }
         dragging = nil
         onChange?(working, true)
+        pointerMoved(p)
     }
 
-    override func draw(_ dirtyRect: NSRect) {
-        let W = Double(bounds.width), H = Double(bounds.height)
-        NSColor.systemYellow.withAlphaComponent(0.9).setStroke()
-        for h in MixEdit.handles(scene()) {
+    func pointerMoved(_ p: NSPoint) {
+        let m = map, n = m.normalized(x: Double(p.x), y: Double(p.y)), sl = m.slop(points: Self.grabPoints)
+        let h = m.contains(x: Double(p.x), y: Double(p.y)) ? MixEdit.hit(scene(), x: n.x, y: n.y, slopX: sl.x, slopY: sl.y) : nil
+        if h != hover { hover = h; needsDisplay = true }
+        cursor(for: h, down: false).set()
+    }
+
+    func pointerLeft() { if dragging == nil, hover != nil { hover = nil; needsDisplay = true } }
+
+    private func cursor(for d: MixDrag?, down: Bool) -> NSCursor {
+        switch d {
+        case .none: return .arrow
+        case .splitX?: return .resizeLeftRight
+        case .splitY?: return .resizeUpDown
+        case .diagTop?, .diagBottom?: return .crosshair
+        case .diagMove?: return .resizeLeftRight
+        case .pipMove?: return down ? .closedHand : .openHand
+        case let .pipResize(_, h)?:
             switch h {
-            case let .line(x1, y1, x2, y2):
-                let path = NSBezierPath()
-                path.move(to: NSPoint(x: x1 * W, y: y1 * H))
-                path.line(to: NSPoint(x: x2 * W, y: y2 * H))
-                path.lineWidth = 3
-                path.setLineDash([8, 5], count: 2, phase: 0)
-                path.stroke()
-                for (hx, hy) in [(x1, y1), (x2, y2), ((x1 + x2) / 2, (y1 + y2) / 2)] {   // grab dots
-                    let dot = NSBezierPath(ovalIn: NSRect(x: hx * W - 6, y: hy * H - 6, width: 12, height: 12))
-                    NSColor.systemYellow.setFill(); dot.fill()
-                }
-            case let .box(r):
-                let rect = NSRect(x: r.x * W, y: r.y * H, width: r.w * W, height: r.h * H)
-                let path = NSBezierPath(rect: rect.insetBy(dx: 1, dy: 1))
-                path.lineWidth = 2
-                path.setLineDash([6, 4], count: 2, phase: 0)
-                path.stroke()
-                let grip = NSBezierPath(rect: NSRect(x: rect.maxX - 12, y: rect.maxY - 12, width: 12, height: 12))
-                NSColor.systemYellow.setFill(); grip.fill()
+            case .left, .right: return .resizeLeftRight
+            case .top, .bottom: return .resizeUpDown
+            default: return .crosshair
             }
         }
     }
+
+    private func local(_ e: NSEvent) -> NSPoint { convert(e.locationInWindow, from: nil) }
+    override func mouseDown(with e: NSEvent) { pointerDown(local(e)) }
+    override func mouseDragged(with e: NSEvent) { pointerDragged(local(e)) }
+    override func mouseUp(with e: NSEvent) { pointerUp(local(e)) }
+    override func mouseMoved(with e: NSEvent) { pointerMoved(local(e)) }
+    override func mouseExited(with e: NSEvent) { pointerLeft() }
+    override func cursorUpdate(with e: NSEvent) { pointerMoved(local(e)) }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let h = dragging ?? hover else { return }
+        let s = dragging != nil ? working : scene()
+        let m = map
+        func pt(_ x: Double, _ y: Double) -> NSPoint { let p = m.point(x: x, y: y); return NSPoint(x: p.x, y: p.y) }
+        let white = NSColor.white.withAlphaComponent(0.9), shade = NSColor.black.withAlphaComponent(0.45)
+        func grip(_ c: NSPoint, _ r: CGFloat = 4.5) {
+            let o = NSBezierPath(ovalIn: NSRect(x: c.x - r - 1, y: c.y - r - 1, width: 2 * r + 2, height: 2 * r + 2)); shade.setFill(); o.fill()
+            let i = NSBezierPath(ovalIn: NSRect(x: c.x - r, y: c.y - r, width: 2 * r, height: 2 * r)); white.setFill(); i.fill()
+        }
+        func line(_ a: NSPoint, _ b: NSPoint) {
+            for (color, w) in [(shade, CGFloat(4)), (white, CGFloat(2))] {
+                let path = NSBezierPath(); path.move(to: a); path.line(to: b); path.lineWidth = w; color.setStroke(); path.stroke()
+            }
+        }
+        switch h {
+        case .splitX, .splitY:
+            for hd in MixEdit.handles(s) {
+                if case let .line(x1, y1, x2, y2) = hd, (h == .splitX) == (x1 == x2) {
+                    line(pt(x1, y1), pt(x2, y2)); grip(pt((x1 + x2) / 2, (y1 + y2) / 2), 6)
+                }
+            }
+        case .diagTop, .diagBottom, .diagMove:
+            let d = MixEdit.diagonal(s)
+            let a = pt(d.top, 0), b = pt(d.bottom, 1)
+            line(a, b); grip(a); grip(b); grip(NSPoint(x: (a.x + b.x) / 2, y: (a.y + b.y) / 2), 6)
+        case .pipMove(let i, _, _), .pipResize(let i, _):
+            guard let r = MixEdit.pipRects(s)[safe: i] else { return }
+            let tl = pt(r.x, r.y), br = pt(r.x + r.w, r.y + r.h)
+            let rect = NSRect(x: tl.x, y: tl.y, width: br.x - tl.x, height: br.y - tl.y)
+            for (color, w) in [(shade, CGFloat(3.5)), (white, CGFloat(1.5))] {
+                let path = NSBezierPath(rect: rect.insetBy(dx: 0.5, dy: 0.5)); path.lineWidth = w; color.setStroke(); path.stroke()
+            }
+            for c in [NSPoint(x: rect.minX, y: rect.minY), NSPoint(x: rect.maxX, y: rect.minY), NSPoint(x: rect.minX, y: rect.maxY), NSPoint(x: rect.maxX, y: rect.maxY)] { grip(c) }
+            for c in [NSPoint(x: rect.midX, y: rect.minY), NSPoint(x: rect.midX, y: rect.maxY), NSPoint(x: rect.minX, y: rect.midY), NSPoint(x: rect.maxX, y: rect.midY)] { grip(c, 3) }
+        }
+    }
 }
+
+private extension Array { subscript(safe i: Int) -> Element? { indices.contains(i) ? self[i] : nil } }
 
 // MARK: - headless self-test (CI)
 
@@ -739,6 +889,13 @@ enum MixerSelfTest {
             expect("dragged \(name)", frame(s), pts)
         }
 
+        // v8.6: the real overlay view, driven with mouse positions at several window sizes (incl. letterboxed ones):
+        // grabbing the PiP where it is drawn moves it by the dragged distance, and a corner drag resizes it.
+        for (w, h) in [(960.0, 540.0), (1600.0, 540.0), (500.0, 400.0), (1280.0, 700.0)] {
+            let (ok, detail) = overlayDrag(width: w, height: h)
+            check("preview drag at \(Int(w))x\(Int(h))", ok, detail)
+        }
+
         // Fade A -> B
         var f = MixScene(); f.slots = ["a", "b", nil, nil]; f.layout = .single; f.program = 0; f.transition = .cut
         _ = frame(f)                                   // A on air (cut in)
@@ -826,6 +983,36 @@ enum MixerSelfTest {
 
     /// v8.4, real Mac only: every layout with two synthetic cameras, rendered, sent to the virtual camera and
     /// read back from its app-facing stream (what Zoom gets). Both tiles must be there in every layout.
+    /// Drives MixerEditOverlay like the mouse would, in view points; returns whether the PiP landed where dragged.
+    static func overlayDrag(width: Double, height: Double) -> (Bool, String) {
+        var s = MixScene(); s.transition = .cut; s.layout = .pip; s.slots[0] = "a"; s.slots[1] = "b"
+        let o = MixerEditOverlay(frame: NSRect(x: 0, y: 0, width: width, height: height))
+        o.scene = { s }
+        o.onChange = { new, _ in s = new }
+        let m = o.map, f = m.fitted
+        let before = s.tiles()[1].rect
+        // Move: grab the middle of the PiP, drag 40 x 25 view points.
+        let c = m.point(x: (before.x + before.w / 2) / 1920, y: (before.y + before.h / 2) / 1080)
+        o.pointerDown(NSPoint(x: c.x, y: c.y))
+        o.pointerDragged(NSPoint(x: c.x - 40, y: c.y - 25))
+        o.pointerUp(NSPoint(x: c.x - 40, y: c.y - 25))
+        let moved = s.tiles()[1].rect
+        let wantDX = -40 / f.w * 1920, wantDY = -25 / f.h * 1080
+        let moveOK = abs((moved.x - before.x) - wantDX) < 3 && abs((moved.y - before.y) - wantDY) < 3
+        // Resize: grab the bottom-right corner, pull it 60 view points to the lower-left (smaller).
+        let corner = m.point(x: (moved.x + moved.w) / 1920, y: (moved.y + moved.h) / 1080)
+        o.pointerDown(NSPoint(x: corner.x, y: corner.y))
+        let grabbedResize = { if case .pipResize? = o.hover { return true } else { return false } }()
+        o.pointerDragged(NSPoint(x: corner.x - 60, y: corner.y - 60))
+        o.pointerUp(NSPoint(x: corner.x - 60, y: corner.y - 60))
+        let after = s.tiles()[1].rect
+        let sizeOK = grabbedResize && after.w < moved.w - 10 && abs(after.x - moved.x) < 3 && abs(after.y - moved.y) < 3
+        // A click in the letterbox bar grabs nothing.
+        var barOK = true
+        if f.x > 5 { o.pointerDown(NSPoint(x: 2, y: 2)); barOK = o.hover == nil; o.pointerUp(NSPoint(x: 2, y: 2)) }
+        return (moveOK && sizeOK && barOK, "move dx=\(Int(moved.x - before.x)) want \(Int(wantDX)); resize \(Int(moved.w))->\(Int(after.w)); grabbed=\(grabbedResize)")
+    }
+
     /// Scenes as if the user dragged things in the preview (two cameras "a" and "b").
     static func draggedScenes() -> [(String, MixScene)] {
         func two(_ l: MixLayout) -> MixScene { var s = MixScene(); s.transition = .cut; s.layout = l; s.slots[0] = "a"; s.slots[1] = "b"; return s }

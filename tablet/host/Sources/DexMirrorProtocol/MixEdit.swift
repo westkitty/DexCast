@@ -2,6 +2,11 @@ import Foundation
 
 /// v8.5: drag-to-edit in the mixer preview. Pure geometry so it is unit-tested on Linux.
 /// Points are fractions of the output frame (0…1, origin top-left).
+/// Where on a PiP window it was grabbed: an edge, a corner (resize) — the inside moves it.
+public enum PipHandle: Equatable {
+    case topLeft, topRight, bottomLeft, bottomRight, left, right, top, bottom
+}
+
 public enum MixDrag: Equatable {
     case splitX
     case splitY
@@ -11,7 +16,72 @@ public enum MixDrag: Equatable {
     case diagMove(grab: Double, top: Double, bottom: Double)
     /// Move PiP window `index` (0 = first small window); dx/dy = grab offset inside the window.
     case pipMove(index: Int, dx: Double, dy: Double)
-    case pipResize(index: Int)
+    case pipResize(index: Int, handle: PipHandle = .bottomRight)
+}
+
+/// v8.6: view points <-> the 1920x1080 output. The preview draws the picture aspect-fit (letterboxed) inside
+/// the view, so every mouse position is mapped through the fitted rectangle, never the raw view size.
+public struct MixViewMap: Equatable {
+    public let viewW: Double, viewH: Double
+    public init(width: Double, height: Double) { viewW = max(width, 1); viewH = max(height, 1) }
+    static let aspect = Double(MixGeometry.outputWidth) / Double(MixGeometry.outputHeight)
+
+    /// The picture's rectangle inside the view, in view points (centered, bars on the longer side).
+    public var fitted: MixRect {
+        let w = min(viewW, viewH * Self.aspect), h = w / Self.aspect
+        return MixRect(x: (viewW - w) / 2, y: (viewH - h) / 2, w: w, h: h)
+    }
+    /// View point (top-left origin) -> fraction of the output frame. Outside the picture gives <0 or >1.
+    public func normalized(x: Double, y: Double) -> (x: Double, y: Double) {
+        let f = fitted
+        return ((x - f.x) / f.w, (y - f.y) / f.h)
+    }
+    public func point(x nx: Double, y ny: Double) -> (x: Double, y: Double) {
+        let f = fitted
+        return (f.x + nx * f.w, f.y + ny * f.h)
+    }
+    /// 1920x1080 output pixels for a view point (rounded, not clamped).
+    public func outputPixel(x: Double, y: Double) -> (x: Int, y: Int) {
+        let n = normalized(x: x, y: y)
+        return (Int((n.x * Double(MixGeometry.outputWidth)).rounded()), Int((n.y * Double(MixGeometry.outputHeight)).rounded()))
+    }
+    public func contains(x: Double, y: Double) -> Bool {
+        let n = normalized(x: x, y: y)
+        return n.x >= 0 && n.x <= 1 && n.y >= 0 && n.y <= 1
+    }
+    /// A grab distance given in view points, as fractions of the output frame (x, y).
+    public func slop(points: Double) -> (x: Double, y: Double) {
+        let f = fitted
+        return (points / f.w, points / f.h)
+    }
+}
+
+/// v8.6: where the mixer window goes. Frames are AppKit rectangles (any consistent origin); `screens` are the
+/// visible frames of the connected displays, `preferred` the one the user is on (index into `screens`).
+public enum MixWindowFit {
+    public static let minW = 560.0, minH = 440.0
+
+    public static func frame(saved: MixRect?, screens: [MixRect], preferred: Int) -> MixRect {
+        let fallback = MixRect(x: 0, y: 0, w: 1440, h: 900)
+        guard !screens.isEmpty else { return saved ?? fallback }
+        let pi = screens.indices.contains(preferred) ? preferred : 0
+        func clamp(_ r: MixRect, to s: MixRect) -> MixRect {
+            let w = min(max(r.w, min(minW, s.w)), s.w), h = min(max(r.h, min(minH, s.h)), s.h)
+            return MixRect(x: min(max(r.x, s.x), s.x + s.w - w), y: min(max(r.y, s.y), s.y + s.h - h), w: w, h: h)
+        }
+        if let r = saved, r.w >= 100, r.h >= 100 {
+            // Keep the saved frame on the screen it overlaps most; if that display is gone, use the preferred one.
+            func overlap(_ s: MixRect) -> Double {
+                max(0, min(r.x + r.w, s.x + s.w) - max(r.x, s.x)) * max(0, min(r.y + r.h, s.y + s.h) - max(r.y, s.y))
+            }
+            if let best = screens.max(by: { overlap($0) < overlap($1) }), overlap(best) > 0.2 * r.w * r.h { return clamp(r, to: best) }
+            return clamp(r, to: screens[pi])
+        }
+        // First open: most of the visible area (so the controls are reachable), centered.
+        let s = screens[pi]
+        let w = min(s.w * 0.92, 1400), h = min(s.h * 0.94, 1000)
+        return clamp(MixRect(x: s.x + (s.w - w) / 2, y: s.y + (s.h - h) / 2, w: w, h: h), to: s)
+    }
 }
 
 /// Something to draw over the preview so the user sees what can be dragged.
@@ -25,7 +95,7 @@ public enum MixEdit {
     static let W = Double(MixGeometry.outputWidth), H = Double(MixGeometry.outputHeight)
 
     /// The normalized PiP windows currently on screen (custom or default).
-    static func pipRects(_ s: MixScene) -> [MixRect] {
+    public static func pipRects(_ s: MixScene) -> [MixRect] {
         let t = s.tiles()
         guard s.layout == .pip, t.count > 1 else { return [] }
         return t.dropFirst().map { MixRect(x: $0.rect.x / W, y: $0.rect.y / H, w: $0.rect.w / W, h: $0.rect.h / H) }
@@ -79,23 +149,35 @@ public enum MixEdit {
         return out
     }
 
-    /// What a mouse-down at (x, y) grabs, if anything. PiP windows win over dividers.
-    public static func hit(_ s: MixScene, x: Double, y: Double) -> MixDrag? {
+    /// What a mouse-down at (x, y) grabs, if anything. PiP windows win over dividers. `slopX/slopY` = the grab
+    /// distance as fractions of the frame (the view converts ~8 points with MixViewMap.slop).
+    public static func hit(_ s: MixScene, x: Double, y: Double, slopX: Double = 0.025, slopY: Double = 0.025 * 16 / 9) -> MixDrag? {
         for (i, r) in pipRects(s).enumerated().reversed() {
-            if abs(x - (r.x + r.w)) < tol * 1.5 && abs(y - (r.y + r.h)) < tol * 1.5 * (W / H) { return .pipResize(index: i) }
-            if x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h { return .pipMove(index: i, dx: x - r.x, dy: y - r.y) }
+            let inX = x >= r.x - slopX && x <= r.x + r.w + slopX, inY = y >= r.y - slopY && y <= r.y + r.h + slopY
+            guard inX && inY else { continue }
+            let nl = abs(x - r.x) <= slopX, nr = abs(x - (r.x + r.w)) <= slopX
+            let nt = abs(y - r.y) <= slopY, nb = abs(y - (r.y + r.h)) <= slopY
+            if nb && nr { return .pipResize(index: i, handle: .bottomRight) }
+            if nt && nl { return .pipResize(index: i, handle: .topLeft) }
+            if nt && nr { return .pipResize(index: i, handle: .topRight) }
+            if nb && nl { return .pipResize(index: i, handle: .bottomLeft) }
+            if nr { return .pipResize(index: i, handle: .right) }
+            if nl { return .pipResize(index: i, handle: .left) }
+            if nb { return .pipResize(index: i, handle: .bottom) }
+            if nt { return .pipResize(index: i, handle: .top) }
+            return .pipMove(index: i, dx: x - r.x, dy: y - r.y)
         }
         if s.layout == .diagonal, s.visibleSlots().count >= 2 {
             let d = diagonal(s)
             let lineX = d.top + (d.bottom - d.top) * y
-            guard abs(x - lineX) < tol * 2 else { return nil }
+            guard abs(x - lineX) < slopX * 2 else { return nil }
             if y < 0.25 { return .diagTop }
             if y > 0.75 { return .diagBottom }
             return .diagMove(grab: x, top: d.top, bottom: d.bottom)
         }
-        let dx = splitXValue(s).map { abs(x - $0) } ?? .infinity
-        let dy = splitYValue(s).map { abs(y - $0) * (H / W) } ?? .infinity
-        if min(dx, dy) > tol { return nil }
+        let dx = splitXValue(s).map { abs(x - $0) / slopX } ?? .infinity
+        let dy = splitYValue(s).map { abs(y - $0) / slopY } ?? .infinity
+        if min(dx, dy) > 1 { return nil }
         return dx <= dy ? .splitX : .splitY
     }
 
@@ -124,14 +206,28 @@ public enum MixEdit {
             rects[i].x = min(max(cx - dx, 0), 1 - rects[i].w)
             rects[i].y = min(max(cy - dy, 0), 1 - rects[i].h)
             p.pip = rects
-        case let .pipResize(i):
+        case let .pipResize(i, handle):
             var rects = pipRects(s)
             guard rects.indices.contains(i) else { return }
-            // Keep the 16:9 shape (normalized w == h); 10 %…80 % of the frame, inside the frame.
-            var w = max(cx - rects[i].x, cy - rects[i].y)
-            w = min(max(w, 0.1), 0.8, 1 - rects[i].x, 1 - rects[i].y)
-            rects[i].w = w
-            rects[i].h = w
+            let r = rects[i]
+            // The opposite corner/edge stays put (it doesn't move while resizing). The shape stays 16:9
+            // (normalized w == h), 10 %…80 % of the frame, inside the frame.
+            var ax = r.x, ay = r.y, sx = 1.0, sy = 1.0
+            var useX = true, useY = true
+            switch handle {
+            case .bottomRight: break
+            case .topLeft: ax = r.x + r.w; ay = r.y + r.h; sx = -1; sy = -1
+            case .topRight: ay = r.y + r.h; sy = -1
+            case .bottomLeft: ax = r.x + r.w; sx = -1
+            case .right: useY = false
+            case .left: ax = r.x + r.w; sx = -1; useY = false
+            case .bottom: useX = false
+            case .top: ay = r.y + r.h; sy = -1; useX = false
+            }
+            var w = max(useX ? (cx - ax) * sx : 0, useY ? (cy - ay) * sy : 0)
+            let roomX = sx > 0 ? 1 - ax : ax, roomY = sy > 0 ? 1 - ay : ay
+            w = min(max(w, 0.1), 0.8, roomX, roomY)
+            rects[i] = MixRect(x: sx > 0 ? ax : ax - w, y: sy > 0 ? ay : ay - w, w: w, h: w)
             p.pip = rects
         }
         s.currentParams = p
