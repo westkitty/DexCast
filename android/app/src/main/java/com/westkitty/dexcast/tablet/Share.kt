@@ -91,6 +91,9 @@ object ShareControl {
     }
 
     fun reject(reason: String): JSONObject = JSONObject().put("type", "reject").put("reason", reason)
+    /** v8.3: reason sent to a viewer that another viewer replaced (Mac: ShareReplaced). */
+    const val REPLACED_PREFIX = "replaced:"
+    fun replacedReason(by: String) = REPLACED_PREFIX + by
     fun pong(t: Long, hostUs: Long): JSONObject = JSONObject().put("type", "pong").put("t", t).put("host", hostUs)
 
     // Builders for the Mac side's messages (used by tests and the loopback client).
@@ -203,18 +206,31 @@ class DeviceTrust(initial: String? = null) {
         object UnknownDevice : Result()
     }
 
-    @Volatile var token: String? = initial?.takeIf { DeviceToken.isWellFormed(it) }
-        private set
+    companion object {
+        /** v8.3: how many paired viewers (e.g. a Mac's View window and its Webcam Mixer, a second Mac) are remembered. */
+        const val MAX_TOKENS = 4
+        /** Stored as one string ("t1,t2,…") so the existing encrypted TrustStore and old installs keep working. */
+        fun decode(s: String?): List<String> = s?.split(',')?.map { it.trim() }?.filter { DeviceToken.isWellFormed(it) }?.distinct() ?: emptyList()
+        fun encode(tokens: List<String>): String = tokens.joinToString(",")
+    }
+
+    private var tokens: List<String> = decode(initial).takeLast(MAX_TOKENS)
+
+    /** Newest token (what older code called "the" token); null when nothing is paired. */
+    val token: String? get() = synchronized(this) { tokens.lastOrNull() }
+    /** Everything to persist after a change. */
+    val stored: String? get() = synchronized(this) { if (tokens.isEmpty()) null else encode(tokens) }
 
     @Synchronized fun accept(deviceToken: String?, pairCode: String?, gate: PairingGate, nowMs: Long): Result {
         if (!deviceToken.isNullOrEmpty()) {
-            if (DeviceToken.equals(deviceToken, token)) return Result.Accepted(token!!, issuedNew = false)
+            tokens.firstOrNull { DeviceToken.equals(deviceToken, it) }?.let { return Result.Accepted(it, issuedNew = false) }
             if (pairCode.isNullOrEmpty()) return Result.UnknownDevice
         }
         return when (gate.check(pairCode ?: "", nowMs)) {
             PairingGate.Result.ACCEPTED -> {
+                // A new pairing ADDS a viewer; it no longer logs out the one paired before it.
                 val t = DeviceToken.generate()
-                token = t
+                tokens = (tokens + t).takeLast(MAX_TOKENS)
                 Result.Accepted(t, issuedNew = true)
             }
             PairingGate.Result.REJECTED -> Result.Rejected
@@ -222,5 +238,9 @@ class DeviceTrust(initial: String? = null) {
         }
     }
 
-    @Synchronized fun forget() { token = null }
+    @Synchronized fun forget() { tokens = emptyList() }
+    /** v8.3: forget one viewer (the one that sent "revoke"); the others stay paired. Null forgets everyone. */
+    @Synchronized fun forget(token: String?) {
+        tokens = if (token == null) emptyList() else tokens.filterNot { DeviceToken.equals(token, it) }
+    }
 }

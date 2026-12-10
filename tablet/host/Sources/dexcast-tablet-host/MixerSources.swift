@@ -101,14 +101,8 @@ final class AndroidCameraSource: MixerSource {
         name = bonjour.hasPrefix("DexCast ") ? String(bonjour.dropFirst(8)) : bonjour
     }
 
-    /// The token for this device: its own camera file, or View Tablet's when it's the same tablet
-    /// (so adding the tablet's camera never re-pairs and never breaks View Tablet).
-    static func savedTrust(_ bonjour: String) -> (token: String, host: String?, file: URL?)? {
-        let own = CameraTrust.url(forDevice: bonjour)
-        if let t = ViewerTrustFile.load(at: own) { return (t.token, t.host, own) }
-        if let t = ViewerTrustFile.load(), t.bonjour == bonjour { return (t.token, t.host, nil) }
-        return nil
-    }
+    /// v8.3: the same per-device pairing as View Tablet (one token per phone/tablet, never shared).
+    static func savedTrust(_ bonjour: String) -> TrustedTablet? { DeviceTrustStore().load(bonjour) }
 
     static func isPaired(_ bonjour: String) -> Bool { savedTrust(bonjour) != nil }
 
@@ -118,12 +112,10 @@ final class AndroidCameraSource: MixerSource {
         o.bonjourName = bonjour
         if let t = Self.savedTrust(bonjour) {
             o.trust = t.token
-            o.trustURL = t.file
             o.host = t.host
-        } else {
-            o.trustURL = CameraTrust.url(forDevice: bonjour)
         }
         if !pairCode.isEmpty { o.pairCode = pairCode }
+        o.viewerLabel = "Webcam Mixer on " + (Host.current().localizedName ?? "Mac")
         if o.trust.isEmpty && o.pairCode.isEmpty { set("needs the pairing code shown on the phone/tablet"); onNeedsCode?(name); return }
         let dec = ViewerDecoder(layer: layer)
         dec.sampleTap = { [weak self] sb in self?.pixel.decode(sb) }

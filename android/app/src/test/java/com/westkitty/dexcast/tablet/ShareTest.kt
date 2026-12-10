@@ -252,15 +252,53 @@ class DeviceTrustTest {
         assertEquals(DeviceTrust.Result.UnknownDevice, trust.accept(first.token, null, gate, 6))
     }
 
-    @Test fun unknownTokenWithValidCodeRotates() {
+    @Test fun unknownTokenWithValidCodeAddsSecondViewer() {
+        // v8.3: pairing a second viewer (View Tablet + Webcam Mixer, or a second Mac) keeps the first one paired.
         val gate = PairingGate("654321")
         val trust = DeviceTrust()
         val first = trust.accept(null, "654321", gate, 0) as DeviceTrust.Result.Accepted
         val second = trust.accept(DeviceToken.generate(), "654321", gate, 1) as DeviceTrust.Result.Accepted
         assertTrue(second.issuedNew)
         assertNotEquals(first.token, second.token)
-        assertEquals(DeviceTrust.Result.UnknownDevice, trust.accept(first.token, null, gate, 2))
+        assertEquals(DeviceTrust.Result.Accepted(first.token, false), trust.accept(first.token, null, gate, 2))
         assertEquals(DeviceTrust.Result.Accepted(second.token, false), trust.accept(second.token, null, gate, 3))
+        assertEquals(second.token, trust.token)
+    }
+
+    @Test fun forgettingOneViewerKeepsTheOther() {
+        val gate = PairingGate("111222")
+        val trust = DeviceTrust()
+        val a = (trust.accept(null, "111222", gate, 0) as DeviceTrust.Result.Accepted).token
+        val b = (trust.accept(null, "111222", gate, 1) as DeviceTrust.Result.Accepted).token
+        trust.forget(a)
+        assertEquals(DeviceTrust.Result.UnknownDevice, trust.accept(a, null, gate, 2))
+        assertEquals(DeviceTrust.Result.Accepted(b, false), trust.accept(b, null, gate, 3))
+        trust.forget(b)
+        assertNull(trust.stored)
+    }
+
+    @Test fun storedTokensRoundTripAndOldSingleTokenStillWorks() {
+        val gate = PairingGate("333444")
+        val old = DeviceToken.generate()
+        val trust = DeviceTrust(old)   // a 0.8.1 install stored exactly one token
+        assertEquals(DeviceTrust.Result.Accepted(old, false), trust.accept(old, null, gate, 0))
+        val added = (trust.accept(null, "333444", gate, 1) as DeviceTrust.Result.Accepted).token
+        val reloaded = DeviceTrust(trust.stored)
+        assertEquals(DeviceTrust.Result.Accepted(old, false), reloaded.accept(old, null, gate, 2))
+        assertEquals(DeviceTrust.Result.Accepted(added, false), reloaded.accept(added, null, gate, 3))
+        assertEquals(listOf(old, added), DeviceTrust.decode(trust.stored))
+        assertEquals(emptyList<String>(), DeviceTrust.decode("garbage,123"))
+    }
+
+    @Test fun keepsOnlyTheNewestFewViewers() {
+        val gate = PairingGate("555666")
+        val trust = DeviceTrust()
+        val all = (0 until DeviceTrust.MAX_TOKENS + 1).map {
+            (trust.accept(null, "555666", gate, it.toLong()) as DeviceTrust.Result.Accepted).token
+        }
+        assertEquals(DeviceTrust.MAX_TOKENS, DeviceTrust.decode(trust.stored).size)
+        assertEquals(DeviceTrust.Result.UnknownDevice, trust.accept(all.first(), null, gate, 99))
+        assertEquals(DeviceTrust.Result.Accepted(all.last(), false), trust.accept(all.last(), null, gate, 100))
     }
 
     @Test fun malformedTokensRejected() {
@@ -320,6 +358,34 @@ class ShareServerTrustLoopbackTest {
             connect(server.boundControlPort).use { c ->
                 send(c, ShareControl.hello(deviceToken = token, name = "Mac"))
                 assertEquals("unknown device", read(c).getString("reason"))
+            }
+        } finally { server.stop() }
+    }
+
+    /** v8.3: View Tablet + Webcam Mixer (two Mac viewers) — both stay paired, the replaced one is told why. */
+    @Test fun secondViewerReplacesFirstWithNoticeAndBothStayPaired() {
+        val server = ShareServer(PairingGate("515151"), Events(), DeviceTrust(), controlPort = 0, udpPort = 0,
+            bindAddress = InetAddress.getLoopbackAddress(), silenceTimeoutMs = 3000).apply { start() }
+        try {
+            val a = connect(server.boundControlPort)
+            send(a, ShareControl.hello(pairCode = "515151", name = "MacBook"))
+            val tokenA = Control.parseWelcome(read(a)).trust!!
+            connect(server.boundControlPort).use { b ->
+                send(b, ShareControl.hello(pairCode = "515151", name = "Webcam Mixer on MacBook"))
+                val tokenB = Control.parseWelcome(read(b)).trust!!
+                assertNotEquals(tokenA, tokenB)
+                var notice: JSONObject? = null
+                while (true) {
+                    val m = try { read(a) } catch (_: Exception) { break }
+                    if (m.optString("type") == "reject") { notice = m; break }
+                }
+                assertEquals(ShareControl.replacedReason("Webcam Mixer on MacBook"), notice?.getString("reason"))
+                assertTrue(notice!!.getString("reason").startsWith(ShareControl.REPLACED_PREFIX))
+            }
+            a.close()
+            connect(server.boundControlPort).use { c ->   // the first viewer's pairing still works
+                send(c, ShareControl.hello(deviceToken = tokenA, name = "MacBook"))
+                assertEquals(tokenA, Control.parseWelcome(read(c)).trust)
             }
         } finally { server.stop() }
     }

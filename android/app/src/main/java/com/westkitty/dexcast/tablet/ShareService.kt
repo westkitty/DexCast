@@ -157,10 +157,12 @@ class ShareService : Service() {
             }
             override fun onPairingRejected() { status = "Someone tried a wrong pairing code" }
             override fun onTrusted(token: String, issuedNew: Boolean) {
-                store.save(this@ShareService, token)
+                store.save(this@ShareService, trust.stored ?: token)   // v8.3: every paired viewer, not just the newest
                 paired = true
             }
             override fun onForgotten() {
+                val rest = trust.stored   // v8.3: other paired viewers (e.g. the Webcam Mixer) keep working
+                if (rest != null) { store.save(this@ShareService, rest); return }
                 store.forget(this@ShareService)
                 paired = false
                 status = "This Mac was forgotten. Pair again with the code."
@@ -183,8 +185,11 @@ class ShareService : Service() {
             override fun incomingFiles(): ShareServer.IncomingFiles = incoming
             override fun onFileReceived(name: String, savedAs: String) { lastFile = "Received $savedAs" }
             override fun onFileFailed(name: String, reason: String) { lastFile = "Couldn't receive $name: $reason" }
-            override fun onPeerTrusted(token: String, issuedNew: Boolean) { peerStore.save(this@ShareService, token) }
-            override fun onPeerForgotten() { peerStore.forget(this@ShareService) }
+            override fun onPeerTrusted(token: String, issuedNew: Boolean) { peerStore.save(this@ShareService, peerTrust.stored ?: token) }
+            override fun onPeerForgotten() {
+                val rest = peerTrust.stored
+                if (rest != null) peerStore.save(this@ShareService, rest) else peerStore.forget(this@ShareService)
+            }
             override fun onCastStop() { applyCast(CastLifecycle.onCastStop(true)) }
             override fun onCameraCommand(cmd: String) { main.post { setCamera(cmd) } }
             override fun onFileSent(name: String, ok: Boolean, reason: String?) {

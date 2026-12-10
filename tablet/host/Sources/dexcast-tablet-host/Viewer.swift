@@ -12,13 +12,13 @@ import DexMirrorProtocol
 // keyboard input back to it. Plain AppKit so it builds with the Command Line Tools alone.
 
 struct ViewerOptions {
+    /// v8.3: how this viewer introduces itself (the Webcam Mixer says so; the phone shows "Streaming to …").
+    var viewerLabel: String? = nil
     var host: String?
     var port: UInt16 = ShareDefaults.controlPort
     var pairCode = ""
     var trust = ""
     var bonjourName = ""
-    /// v8: per-device trust file (Webcam Mixer cameras). nil = the View Tablet file.
-    var trustURL: URL? = nil
 
     static let usage = """
     dexcast-tablet-host view — show the Galaxy Tab's screen on this Mac and control it.
@@ -67,10 +67,19 @@ struct ViewerOptions {
             }
             i += 1
         }
-        if o.trust.isEmpty, let saved = ViewerTrustFile.load(), DeviceToken.isWellFormed(saved.token) {
-            o.trust = saved.token
-            if o.host == nil, let h = saved.host, !h.isEmpty { o.host = h }
-            if o.bonjourName.isEmpty { o.bonjourName = saved.bonjour ?? "" }
+        // v8.3: one pairing per device. With --bonjour, only that device's record is used (never another
+        // device's token or address). Without it (old callers), the old single record if it's consistent.
+        let store = DeviceTrustStore()
+        store.migrate()
+        if o.trust.isEmpty {
+            let saved: TrustedTablet? = o.bonjourName.isEmpty
+                ? ViewerTrustFile.load().flatMap { DeviceTrustStore.trustworthy($0) ? $0 : nil }
+                : store.load(o.bonjourName)
+            if let saved = saved, DeviceToken.isWellFormed(saved.token) {
+                o.trust = saved.token
+                if o.host == nil, let h = saved.host, !h.isEmpty { o.host = h }
+                if o.bonjourName.isEmpty { o.bonjourName = saved.bonjour ?? "" }
+            }
         }
         guard !o.pairCode.isEmpty || !o.trust.isEmpty else {
             fail("first time, pass --pair-code (shown on the tablet). After that, DexCast remembers the tablet and View Tablet is enough.")
@@ -120,6 +129,8 @@ final class ViewerSession {
     private var lastControlRx = Date()
     private var lastKeyframeAsk = Date.distantPast
     private var tabletName = "tablet"
+    /// v8.3: the Bonjour name of the device this session is for (its pairing record's key).
+    private var deviceKey: String?
     private var lastKnownIP: String?
     private var generation = 0
     private var stopped = false
@@ -186,18 +197,22 @@ final class ViewerSession {
             let want = self.opts.bonjourName
             let chosen: NWBrowser.Result? = {
                 if !want.isEmpty {
-                    if let m = results.first(where: {
-                        if case .service(let name, _, _, _) = $0.endpoint { return name == want || name.contains(want) }
+                    // v8.3: only the device asked for. Never fall back to another DexCast device (that is how the
+                    // phone got the tablet's pairing on 0.8.x); keep browsing until this one appears.
+                    return results.first(where: {
+                        if case .service(let name, _, _, _) = $0.endpoint {
+                            return DeviceKey.model(fromBonjour: name).caseInsensitiveCompare(DeviceKey.model(fromBonjour: want)) == .orderedSame
+                        }
                         return false
-                    }) { return m }
+                    })
                 }
-                return results.first
+                return results.count == 1 ? results.first : nil   // first pairing with no name: only if unambiguous
             }()
             guard let r = chosen else { return }
             self.browser?.cancel(); self.browser = nil
             if case .service(let name, _, _, _) = r.endpoint {
                 self.tabletName = name
-                ViewerTrustFile.remember(bonjour: name, at: self.opts.trustURL)
+                self.deviceKey = name
                 Status.emit(["event": "viewer-resolved", "bonjour": name])
             }
             self.connect(to: r.endpoint)
@@ -296,7 +311,6 @@ final class ViewerSession {
         // Remember a usable IPv4 so a later Bonjour miss can fall back to it.
         if case .ipv4 = host {
             lastKnownIP = hs
-            ViewerTrustFile.remember(host: hs, at: opts.trustURL)
             Status.emit(["event": "viewer-resolved", "host": hs])
         }
         lastControlRx = Date()
@@ -305,7 +319,7 @@ final class ViewerSession {
         send(.hello(.init(proto: Proto14.helloProto,
                           pairCode: opts.pairCode.isEmpty ? nil : opts.pairCode,
                           deviceToken: opts.trust.isEmpty ? nil : opts.trust,
-                          name: Host.current().localizedName ?? "Mac",
+                          name: opts.viewerLabel ?? (Host.current().localizedName ?? "Mac"),
                           maxWidth: Int(screen.width * scale), maxHeight: Int(screen.height * scale),
                           maxFps: 120, transport: .udp,
                           audio: audioOn, quality: preset.rawValue, features: Proto14.features)))
@@ -342,9 +356,25 @@ final class ViewerSession {
                 let name = d.name
                 DispatchQueue.main.async { self.onVideoSize?(size); self.onRemoteName?(name) }
             }
+            // v8.3: whose pairing is this? The device's own name decides, not the address we dialed.
+            if !opts.bonjourName.isEmpty, !DeviceKey.sameDevice(bonjour: opts.bonjourName, screenName: tabletName) {
+                noRetry = true
+                Status.emit(["event": "viewer-wrong-device", "wanted": opts.bonjourName, "found": tabletName])
+                onFatal?("Found \(tabletName) at that address, not \(DeviceKey.model(fromBonjour: opts.bonjourName)). Press View again; DexCast will look it up by name.")
+                stop(); return
+            }
+            let key: String = {
+                if let k = deviceKey, DeviceKey.sameDevice(bonjour: k, screenName: tabletName) { return k }
+                if !opts.bonjourName.isEmpty { return opts.bonjourName }
+                return DeviceKey.bonjour(forScreenName: tabletName)
+            }()
+            deviceKey = key
+            let store = DeviceTrustStore()
             if let t = w.trust, DeviceToken.isWellFormed(t) {
-                ViewerTrustFile.remember(token: t, host: lastKnownIP, bonjour: opts.bonjourName.isEmpty ? tabletName : opts.bonjourName, name: tabletName, at: opts.trustURL)
-                Status.emit(["event": "viewer-trusted", "name": tabletName, "host": lastKnownIP ?? ""])
+                store.remember(bonjour: key, token: t, host: lastKnownIP, name: tabletName)
+                Status.emit(["event": "viewer-trusted", "name": tabletName, "bonjour": key, "host": lastKnownIP ?? ""])
+            } else if !opts.trust.isEmpty {
+                store.remember(bonjour: key, token: opts.trust, host: lastKnownIP, name: tabletName)
             }
             tabletFeatures = w.features ?? []
             // v5: auto-tune runs on the tablet (it knows its encoder); old tablets keep the fixed preset.
@@ -354,6 +384,13 @@ final class ViewerSession {
             startTimers()
             connected = true
             title("connected")
+        case .reject(let reason) where reason.hasPrefix(ShareReplaced.prefix):
+            // v8.3: another viewer (the Webcam Mixer, another window) took this device. Don't take it back.
+            noRetry = true
+            let by = ShareReplaced.viewer(from: reason)
+            Status.emit(["event": "viewer-replaced", "by": by])
+            onFatal?("\(tabletName) is now showing on \(by). This window stopped so they don't take turns.")
+            stop()
         case .reject(let reason):
             noRetry = true
             Status.emit(["event": "pairing-rejected", "reason": reason])

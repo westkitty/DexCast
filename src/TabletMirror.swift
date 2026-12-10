@@ -1,4 +1,5 @@
 import SwiftUI
+import Combine
 import AppKit
 import Network
 import ApplicationServices
@@ -291,7 +292,7 @@ final class TabletMirrorController: ObservableObject {
 
 struct TabletView: View {
     @ObservedObject var tablet: TabletMirrorController
-    @ObservedObject var viewer = TabletViewerController.shared
+    @ObservedObject var devices = TabletViewers.shared
     @AppStorage("tabletDirection") private var direction = "macToTablet"
 
     var body: some View {
@@ -306,7 +307,7 @@ struct TabletView: View {
             .padding(.horizontal, 20)
             .padding(.top, 16)
             if direction == "tabletToMac" {
-                TabletViewerPanel(viewer: viewer)
+                TabletDevicesPanel(devices: devices)
             } else if direction == "webcam" {
                 WebcamPanel()
             } else {
@@ -430,41 +431,58 @@ struct TabletView: View {
     }
 }
 
-/// Same on-disk record the viewer helper writes (protocol 1.2). The DexCast app target
-/// doesn't link DexMirrorProtocol, so this is a tight local copy of that JSON shape.
-/// Stored at ~/Library/Application Support/DexCast/viewer-trust.json (mode 0600).
+/// v8.3: one pairing record per phone/tablet, the same files the viewer helper writes
+/// (~/Library/Application Support/DexCast/devices/<MODEL>.json, mode 0600). The DexCast app target
+/// doesn't link DexMirrorProtocol, so this is a tight local copy of DeviceKey/DeviceTrustStore's shape.
 fileprivate struct TrustedTabletRecord: Codable {
     var token: String
     var host: String?
     var bonjour: String?
     var name: String?
-    static var url: URL {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+    static var base: URL {
+        let b = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
-        return base.appendingPathComponent("DexCast/viewer-trust.json")
+        return b.appendingPathComponent("DexCast/devices", isDirectory: true)
     }
-    static func load() -> TrustedTabletRecord? {
-        guard let d = try? Data(contentsOf: url),
+    static func url(_ key: String) -> URL {
+        let allowed = Set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_")
+        let cleaned = String(TabletViewers.model(key).map { allowed.contains($0) ? $0 : "_" }.prefix(80))
+        return base.appendingPathComponent((cleaned.isEmpty ? "device" : cleaned) + ".json")
+    }
+    private static func read(_ u: URL) -> TrustedTabletRecord? {
+        guard let d = try? Data(contentsOf: u),
               let t = try? JSONDecoder().decode(TrustedTabletRecord.self, from: d),
               t.token.count == 64,
               t.token.unicodeScalars.allSatisfy({ ("0"..."9").contains($0) || ("a"..."f").contains($0) }) else { return nil }
         return t
     }
-    static func forget() { try? FileManager.default.removeItem(at: url) }
+    static func load(_ key: String) -> TrustedTabletRecord? { key.isEmpty ? nil : read(url(key)) }
+    static func all() -> [TrustedTabletRecord] {
+        let files = (try? FileManager.default.contentsOfDirectory(at: base, includingPropertiesForKeys: nil)) ?? []
+        return files.filter { $0.pathExtension == "json" }.compactMap(read).filter { $0.bonjour?.isEmpty == false }
+    }
+    /// Forgets ONE device (user pressed Forget); every other device keeps its pairing.
+    static func forget(_ key: String) { if !key.isEmpty { try? FileManager.default.removeItem(at: url(key)) } }
 }
 
 /// "Tablet → Mac": runs `dexcast-tablet-host view`, which opens a window showing the tablet's
 /// screen and sends clicks, drags, scrolls and typing back to it.
 final class TabletViewerController: ObservableObject {
-    static let shared = TabletViewerController()
+    /// The device picked in the dashboard (menu bar "View Tablet" uses it). v8.3: one controller per device.
+    static var shared: TabletViewerController { TabletViewers.shared.current }
+
+    /// v8.3: this controller's device ("DexCast <MODEL>"): its own pairing, address, process and window.
+    let deviceKey: String
+    var displayName: String { deviceKey.isEmpty ? "device" : TabletViewers.label(deviceKey) }
+    private func k(_ base: String) -> String { base + "." + TabletViewers.model(deviceKey) }
 
     @Published var running = false
     @Published var statusLine = "Not viewing"
     @Published var lastError = ""
     @Published var logLines: [String] = []
     @Published var stats = ""
-    @Published var host = UserDefaults.standard.string(forKey: "tabletViewerHost") ?? ""
-    @Published var code = UserDefaults.standard.string(forKey: "tabletViewerCode") ?? ""
+    @Published var host = ""
+    @Published var code = ""
     @Published var pairedName = ""
     @Published var paired = false
     /// After the first pairing, the code and IP fields stay hidden unless the user wants to re-pair.
@@ -482,16 +500,20 @@ final class TabletViewerController: ObservableObject {
     // v4 auto-connect: when the trusted tablet starts sharing (its Bonjour name appears), open the
     // viewer by itself. Stopping the viewer by hand suppresses it until the tablet stops sharing.
     @Published var autoConnect = UserDefaults.standard.object(forKey: "tabletAutoConnect") as? Bool ?? true {
-        didSet { UserDefaults.standard.set(autoConnect, forKey: "tabletAutoConnect"); evaluateAutoConnect() }
+        didSet { UserDefaults.standard.set(autoConnect, forKey: k("tabletAutoConnect")); evaluateAutoConnect() }
     }
     @Published var tabletVisible = false
     private var browser: NWBrowser?
     private var visibleNames: [String] = []
     private var suppressedUntilGone = false
 
-    init() {
+    init(deviceKey: String) {
+        self.deviceKey = deviceKey
+        host = UserDefaults.standard.string(forKey: k("tabletViewerHost")) ?? ""
+        code = UserDefaults.standard.string(forKey: k("tabletViewerCode")) ?? ""
+        if let a = UserDefaults.standard.object(forKey: k("tabletAutoConnect")) as? Bool { autoConnect = a }
         refreshPairing()
-        DispatchQueue.main.async { self.startBrowsing() }
+        if !deviceKey.isEmpty { DispatchQueue.main.async { self.startBrowsing() } }
     }
 
     private func startBrowsing() {
@@ -514,24 +536,22 @@ final class TabletViewerController: ObservableObject {
 
     /// Mirrors AutoConnectPolicy in DexMirrorProtocol (the app target doesn't link that package).
     private func evaluateAutoConnect() {
-        let trusted = TrustedTabletRecord.load()
-        let want = trusted?.bonjour ?? trusted?.name
-        let present: Bool = {
-            guard let t = want, !t.isEmpty else { return visibleNames.count == 1 }
-            return visibleNames.contains { $0 == t || $0.contains(t) || t.contains($0) }
-        }()
+        let trusted = TrustedTabletRecord.load(deviceKey)
+        let want: String? = deviceKey
+        // v8.3: only THIS device's name counts; another phone/tablet appearing never triggers it.
+        let present = !deviceKey.isEmpty && visibleNames.contains { TabletViewers.model($0) == TabletViewers.model(deviceKey) }
         tabletVisible = present
         if !present { suppressedUntilGone = false; return }
-        // v8.2: never auto-open View Tablet while the Webcam Mixer is watching the same phone/tablet
-        // (one viewer at a time: they'd keep taking the stream from each other).
-        if autoConnect, trusted != nil, process == nil, !suppressedUntilGone, !WebcamMixerController.shared.running {
+        // Never auto-open while the Webcam Mixer is watching this same device (v8.3: other devices are fine).
+        if autoConnect, trusted != nil, process == nil, !suppressedUntilGone,
+           !(WebcamMixerController.shared.running && WebcamMixerController.mixerUses(deviceKey)) {
             appendLog("auto-connect: \(want ?? "tablet") is sharing")
             start()
         }
     }
 
     func refreshPairing() {
-        if let t = TrustedTabletRecord.load() {
+        if let t = TrustedTabletRecord.load(deviceKey) {
             paired = true
             pairedName = t.name ?? t.bonjour ?? "tablet"
             if host.trimmingCharacters(in: .whitespaces).isEmpty, let h = t.host { host = h }
@@ -545,14 +565,15 @@ final class TabletViewerController: ObservableObject {
 
     func forgetDevice() {
         stop()
-        TrustedTabletRecord.forget()
-        UserDefaults.standard.removeObject(forKey: "tabletViewerLastIP")
-        UserDefaults.standard.removeObject(forKey: "tabletViewerHost")
-        UserDefaults.standard.removeObject(forKey: "tabletViewerCode")
+        TrustedTabletRecord.forget(deviceKey)          // this device only
+        UserDefaults.standard.removeObject(forKey: k("tabletViewerLastIP"))
+        UserDefaults.standard.removeObject(forKey: k("tabletViewerHost"))
+        UserDefaults.standard.removeObject(forKey: k("tabletViewerCode"))
+        TabletViewers.shared.refresh()
         host = ""; code = ""
         paired = false; pairedName = ""
         showSetupFields = true
-        statusLine = "Forgot this tablet. Pair once more with the code on the tablet."
+        statusLine = "Forgot \(displayName). Pair it once more with the code it shows. Other devices are unchanged."
         lastError = ""
         appendLog("forgot trusted tablet")
     }
@@ -561,10 +582,13 @@ final class TabletViewerController: ObservableObject {
 
     func start() {
         guard process == nil else { return }
-        if WebcamMixerController.shared.running { WebcamMixerController.shared.stop() }   // one viewer at a time
+        guard !deviceKey.isEmpty else {
+            lastError = "Pick your phone or tablet above first. If it isn't listed, open DexCast on it and start sharing (or Camera)."
+            return
+        }
         refreshPairing()
         let c = code.trimmingCharacters(in: .whitespacesAndNewlines)
-        let saved = TrustedTabletRecord.load()
+        let saved = TrustedTabletRecord.load(deviceKey)
         let hasCode = c.count == 6 && c.allSatisfy(\.isNumber)
         if saved == nil && !hasCode {
             lastError = "First time: type the 6-digit code shown on the tablet. After that, View Tablet is enough."
@@ -572,10 +596,10 @@ final class TabletViewerController: ObservableObject {
             return
         }
         let typed = host.trimmingCharacters(in: .whitespacesAndNewlines)
-        let remembered = saved?.host ?? UserDefaults.standard.string(forKey: "tabletViewerLastIP") ?? ""
+        let remembered = saved?.host ?? UserDefaults.standard.string(forKey: k("tabletViewerLastIP")) ?? ""
         let h = typed.isEmpty ? remembered : typed
-        UserDefaults.standard.set(typed, forKey: "tabletViewerHost")
-        if hasCode { UserDefaults.standard.set(c, forKey: "tabletViewerCode") }
+        UserDefaults.standard.set(typed, forKey: k("tabletViewerHost"))
+        if hasCode { UserDefaults.standard.set(c, forKey: k("tabletViewerCode")) }
 
         // Prefer the nested DexCastViewer.app so the viewer has its own bundle id
         // (local.andrew.dexcast.viewer). Falling back to the bare binary only works
@@ -596,7 +620,7 @@ final class TabletViewerController: ObservableObject {
         if hasCode { args += ["--pair-code", c] }
         // The helper loads the device token from Application Support itself so it isn't on the command line.
         if !h.isEmpty { args += ["--host", h] }
-        if let b = saved?.bonjour, !b.isEmpty { args += ["--bonjour", b] }
+        args += ["--bonjour", deviceKey]                 // v8.3: always this device, never "whichever answers"
 
         let p = Process()
         p.executableURL = exec
@@ -702,10 +726,11 @@ final class TabletViewerController: ObservableObject {
                 refreshPairing()
             case "viewer-trusted":
                 refreshPairing()
+                TabletViewers.shared.refresh()
                 appendLog("this Mac and tablet are paired; next time just press View Tablet")
             case "viewer-resolved":
                 if let ip = j["host"] as? String, !ip.isEmpty {
-                    UserDefaults.standard.set(ip, forKey: "tabletViewerLastIP")
+                    UserDefaults.standard.set(ip, forKey: k("tabletViewerLastIP"))
                     if host.trimmingCharacters(in: .whitespaces).isEmpty { host = ip }
                 }
                 if let b = j["bonjour"] as? String, !b.isEmpty { /* helper also saved it */ _ = b }
@@ -719,6 +744,12 @@ final class TabletViewerController: ObservableObject {
                 statusLine = j["message"] as? String ?? "Waiting for the tablet"
             case "viewer-disconnected":
                 statusLine = "Reconnecting… (\(j["reason"] as? String ?? "lost connection"))"
+            case "viewer-replaced":
+                statusLine = "\(displayName) is now showing on \(j["by"] as? String ?? "another viewer")"
+                stopping = true
+            case "viewer-wrong-device":
+                lastError = "Another device answered at \(displayName)'s old address. Press View again; DexCast finds it by name."
+                stopping = true
             case "pairing-rejected":
                 let reason = (j["reason"] as? String ?? "")
                 if reason.contains("unknown") {
@@ -756,8 +787,8 @@ struct TabletViewerPanel: View {
                     Text("View Tablet")
                         .font(.system(size: 22, weight: .black))
                     Text(viewer.paired
-                         ? "Paired with \(viewer.pairedName). Press View Tablet — no code or IP needed, even after quitting DexCast."
-                         : "First time: share the tablet, type the code once, then View Tablet. After that it's just the button.")
+                         ? "Paired with \(viewer.displayName). Press View — no code or IP needed, even after quitting DexCast."
+                         : "First time: share \(viewer.displayName), type the code it shows once, then View. After that it's just the button.")
                         .font(.system(size: 12))
                         .foregroundColor(.secondary)
                 }
@@ -769,7 +800,7 @@ struct TabletViewerPanel: View {
                            status: viewer.stats.isEmpty ? "idle" : "ok")
             }
             if viewer.paired {
-                Toggle("Open automatically when the tablet starts sharing", isOn: $viewer.autoConnect)
+                Toggle("Open automatically when \(viewer.displayName) starts sharing", isOn: $viewer.autoConnect)
                     .font(.system(size: 12))
             }
             if viewer.showSetupFields || !viewer.paired {
@@ -786,7 +817,7 @@ struct TabletViewerPanel: View {
             }
             HStack(spacing: 10) {
                 Button(action: { viewer.toggle() }) {
-                    Label(viewer.running ? "Stop Viewing" : "View Tablet",
+                    Label(viewer.running ? "Stop Viewing" : "View \(viewer.displayName)",
                           systemImage: viewer.running ? "stop.fill" : "play.fill")
                         .font(.system(size: 14, weight: .bold))
                         .padding(.vertical, 10).padding(.horizontal, 16)
@@ -794,7 +825,7 @@ struct TabletViewerPanel: View {
                 }
                 .buttonStyle(.plain)
                 if viewer.paired {
-                    Button("Forget this tablet") { viewer.forgetDevice() }
+                    Button("Forget this device") { viewer.forgetDevice() }
                         .buttonStyle(.plain)
                         .foregroundColor(.secondary)
                         .disabled(viewer.running)
@@ -852,5 +883,121 @@ struct CastableWindow: Identifiable, Hashable {
             out.append(CastableWindow(id: id, title: String(title.prefix(60))))
         }
         return out
+    }
+}
+
+
+/// v8.3: the separate channels. One TabletViewerController (pairing, address, process, window) per
+/// phone/tablet, keyed by the device's own Bonjour name. The tablet and the phone can be viewed at the
+/// same time, and forgetting or switching off one never touches the other.
+final class TabletViewers: ObservableObject {
+    static let shared = TabletViewers()
+
+    @Published private(set) var keys: [String] = []
+    @Published var selected: String = UserDefaults.standard.string(forKey: "viewerSelectedDevice") ?? "" {
+        didSet { UserDefaults.standard.set(selected, forKey: "viewerSelectedDevice"); objectWillChange.send() }
+    }
+    private var controllers: [String: TabletViewerController] = [:]
+    private var watchers: [String: Any] = [:]
+    private var visible: [String] = []
+    private var browser: NWBrowser?
+
+    /// "DexCast SM-X910 (2)" -> "SM-X910" (mirrors DeviceKey.model(fromBonjour:)).
+    static func model(_ key: String) -> String {
+        var t = key.trimmingCharacters(in: .whitespaces)
+        if t.hasPrefix("DexCast ") { t = String(t.dropFirst(8)) }
+        if t.hasSuffix(")"), let open = t.range(of: " (", options: .backwards),
+           t[open.upperBound..<t.index(before: t.endIndex)].allSatisfy(\.isNumber) { t = String(t[..<open.lowerBound]) }
+        return t
+    }
+
+    /// Samsung tablets are SM-X / SM-T / SM-P; everything else is shown as a phone.
+    static func label(_ key: String) -> String {
+        let m = model(key)
+        let tablet = m.hasPrefix("SM-X") || m.hasPrefix("SM-T") || m.hasPrefix("SM-P")
+        return (tablet ? "Tablet" : "Phone") + " (\(m))"
+    }
+
+    init() {
+        migrate()
+        refresh()
+        DispatchQueue.main.async { self.browse() }
+    }
+
+    /// Old single-device files -> per-device files, once (the helper owns that logic; nothing deleted).
+    private func migrate() {
+        guard let app = TabletMirrorController.shared.viewerAppPath else { return }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: app + "/Contents/MacOS/DexCastViewer")
+        p.arguments = ["devices"]
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        do { try p.run(); p.waitUntilExit() } catch {}
+    }
+
+    func refresh() {
+        var seen: [String: String] = [:]   // model -> key
+        for r in TrustedTabletRecord.all() { if let b = r.bonjour { seen[Self.model(b)] = b } }
+        for v in visible where seen[Self.model(v)] == nil { seen[Self.model(v)] = v }
+        keys = seen.values.sorted { Self.label($0) > Self.label($1) }   // "Tablet …" before "Phone …"
+        for key in keys where TrustedTabletRecord.load(key) != nil { _ = controller(key) }   // each paired device auto-connects on its own
+        if selected.isEmpty || !keys.contains(where: { Self.model($0) == Self.model(selected) }) { selected = keys.first ?? "" }
+    }
+
+    func controller(_ key: String) -> TabletViewerController {
+        let m = Self.model(key)
+        if let c = controllers[m] { return c }
+        let c = TabletViewerController(deviceKey: key)
+        controllers[m] = c
+        watchers[m] = c.objectWillChange.sink { [weak self] _ in DispatchQueue.main.async { self?.objectWillChange.send() } }
+        return c
+    }
+
+    var current: TabletViewerController { controller(selected) }
+
+    var viewingNow: [String] {
+        controllers.values.filter { $0.running }.map { $0.displayName }.sorted()
+    }
+
+    private func browse() {
+        guard browser == nil else { return }
+        let b = NWBrowser(for: .bonjour(type: "_dexshare._tcp", domain: nil), using: .tcp)
+        b.browseResultsChangedHandler = { [weak self] results, _ in
+            let names = results.compactMap { r -> String? in
+                if case .service(let name, _, _, _) = r.endpoint { return name }
+                return nil
+            }
+            DispatchQueue.main.async { self?.visible = names; self?.refresh() }
+        }
+        b.stateUpdateHandler = { [weak self] st in
+            if case .failed = st { DispatchQueue.main.async { self?.browser = nil
+                DispatchQueue.main.asyncAfter(deadline: .now() + 5) { self?.browse() } } }
+        }
+        b.start(queue: .main)
+        browser = b
+    }
+}
+
+struct TabletDevicesPanel: View {
+    @ObservedObject var devices: TabletViewers
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if devices.keys.isEmpty {
+                Text("No phone or tablet yet. On it, open DexCast → \"Share this screen to my Mac\" (or Camera) → Start; it appears here.")
+                    .font(.system(size: 12)).foregroundColor(.secondary)
+            } else {
+                Picker("Device", selection: $devices.selected) {
+                    ForEach(devices.keys, id: \.self) { Text(TabletViewers.label($0)).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                .frame(maxWidth: 420)
+                Text("Each phone and tablet has its own pairing and its own window, so they work at the same time or on their own." +
+                     (devices.viewingNow.isEmpty ? "" : " Viewing now: " + devices.viewingNow.joined(separator: ", ") + "."))
+                    .font(.system(size: 11)).foregroundColor(.secondary)
+            }
+            TabletViewerPanel(viewer: devices.current)
+                .id(TabletViewers.model(devices.selected))
+        }
     }
 }

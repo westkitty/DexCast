@@ -15,14 +15,18 @@ final class WebcamMixerController: ObservableObject {
 
     func toggle() { running ? stop() : start() }
 
+    /// v8.3: Android devices the mixer has been given (the helper keeps them in its own preferences).
+    static func mixerUses(_ bonjour: String) -> Bool {
+        let list = UserDefaults(suiteName: "local.andrew.dexcast.viewer")?.stringArray(forKey: "mixerAndroidCameras") ?? []
+        return list.contains { TabletViewers.model($0) == TabletViewers.model(bonjour) }
+    }
+
     func start() {
         guard process == nil else { return }
         guard let app = TabletMirrorController.shared.viewerAppPath else {
             lastError = "The mixer isn't in this copy of DexCast. Install the CI-built DexCast.app."
             return
         }
-        // The phone/tablet streams to one viewer at a time: close View Tablet so they don't take turns.
-        if TabletViewerController.shared.running { TabletViewerController.shared.stop() }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: app + "/Contents/MacOS/DexCastViewer")
         p.arguments = ["mixer"]
@@ -108,7 +112,7 @@ struct WebcamPanel: View {
             if !mixer.lastError.isEmpty {
                 Text(mixer.lastError).font(.system(size: 12)).foregroundColor(.orange)
             }
-            Text("Quickest: on the phone/tablet open DexCast → Camera → Start, then on the Mac use Tablet → Mac → View Tablet. While it shows a camera, that camera is also “OBS Virtual Camera” in Zoom. Use this mixer instead to combine cameras and the Mac screen (it closes View Tablet; one viewer at a time).")
+            Text("Quickest: on the phone/tablet open DexCast → Camera → Start, then on the Mac use Tablet → Mac → View Tablet. While it shows a camera, that camera is also “OBS Virtual Camera” in Zoom. Use this mixer to combine cameras and the Mac screen. Each phone/tablet shows in one place at a time: adding a device here moves it from its View window to the mixer.")
                 .font(.system(size: 12))
                 .foregroundColor(.secondary)
             if mixer.needsSetup || !mixer.outputReady {

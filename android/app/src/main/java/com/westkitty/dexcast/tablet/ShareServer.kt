@@ -254,6 +254,7 @@ class ShareServer(
 
     private fun controlLoop(s: Socket) {
         var me: Viewer? = null
+        var myToken: String? = null
         try {
             s.tcpNoDelay = true
             s.soTimeout = silenceTimeoutMs
@@ -278,8 +279,13 @@ class ShareServer(
                                     val v = Viewer(s, out, rng.nextLong(), h.optString("name", if (isPeer) "Android" else "Mac"), isPeer)
                                     v.wantsAudio = h.optBoolean("audio", false)
                                     val old = viewer
-                                    viewer = v; me = v
-                                    if (old != null && old.socket !== s) try { old.socket.close() } catch (_: Exception) {}
+                                    viewer = v; me = v; myToken = r.token
+                                    if (old != null && old.socket !== s) {
+                                        // v8.3: tell the old viewer it was replaced, so it stops instead of reconnecting
+                                        // and taking the stream back (Mac View window vs Webcam Mixer tug of war).
+                                        try { send(old.out, ShareControl.reject(ShareControl.replacedReason(v.name))) } catch (_: Exception) {}
+                                        try { old.socket.close() } catch (_: Exception) {}
+                                    }
                                     send(out, ShareControl.welcome(v.token, boundUdpPort, codec, fps, screenName, width, height, r.token,
                                         if (isPeer) Proto14.SHARE_FEATURES + ProtoB.PEER_FEATURES else Proto14.SHARE_FEATURES))
                                     if (isPeer) ServerLink(v, ProtoB.features(h.optJSONArray(ProtoB.HELLO_PEER_FEATURES))).let { l -> v.link = l; PeerBus.attach(l) }
@@ -303,8 +309,9 @@ class ShareServer(
                             }
                         }
                         "revoke" -> if (me != null && viewer === me) {
-                            if (me!!.isPeer) { peerTrust.forget(); listener.onPeerForgotten() }
-                            else { trust.forget(); listener.onForgotten() }
+                            // v8.3: only the viewer that asked is forgotten; another Mac/viewer stays paired.
+                            if (me!!.isPeer) { peerTrust.forget(myToken); listener.onPeerForgotten() }
+                            else { trust.forget(myToken); listener.onForgotten() }
                             return
                         }
                         PeerStop.TYPE -> if (me != null && viewer === me && me!!.isPeer) { listener.onCastStop(); return }

@@ -65,11 +65,12 @@ object RemoteHost {
     private fun start(s: InputService) {
         if (server != null) return
         val g = PairingGate()
-        val srv = RemoteServer(g, DeviceTrust(store.load(s)), object : RemoteServer.Listener {
+        val trust = DeviceTrust(store.load(s))
+        val srv = RemoteServer(g, trust, object : RemoteServer.Listener {
             override fun onEvent(e: RemoteEvent) { main.post { apply(e) } }
             override fun onConnected(name: String) { connectedName = name; main.post { showPointer() } }
             override fun onDisconnected() { connectedName = null; main.post { releaseButton(); hidePointer() } }
-            override fun onTrusted(token: String, issuedNew: Boolean) { if (issuedNew) store.save(s, token) }
+            override fun onTrusted(token: String, issuedNew: Boolean) { if (issuedNew) store.save(s, trust.stored ?: token) }
             override fun onForgotten() { store.forget(s) }
             override fun onPairingRejected() { note = "Someone typed a wrong remote code" }
             override fun screen(): Triple<String, Int, Int> { val (w, h) = size(s); return Triple(Build.MODEL ?: "Android", w, h) }
