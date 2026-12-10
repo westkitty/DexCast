@@ -502,9 +502,9 @@ enum MixerSelfTest {
         expect("2x2 empty slots stay black", frame(empty), [(480, 270, red), (1440, 810, black)])
 
         // Fade A -> B
-        var f = MixScene(); f.slots = ["a", "b", nil, nil]; f.layout = .single; f.program = 0; f.transition = .fade
-        _ = frame(f)
-        var g = f; g.program = 1
+        var f = MixScene(); f.slots = ["a", "b", nil, nil]; f.layout = .single; f.program = 0; f.transition = .cut
+        _ = frame(f)                                   // A on air (cut in)
+        var g = f; g.program = 1; g.transition = .fade // the new scene's setting decides: fade to B
         e.setScene(g, now: 100)
         let mid = e.render(e.compose(now: 100 + MixTransition.fadeSeconds / 2) { frames[$0] })
         if let m = mid {
