@@ -71,14 +71,20 @@ req_file() {
   printf 'designated => identifier "%s" and certificate leaf = H"%s"\n' "$ident" "$FOUND_SHA1" > "$dest"
 }
 
+# v8: camera entitlement (hardened runtime) for the Webcam Mixer. Designated requirement unchanged,
+# so macOS keeps every permission already granted to DexCast.
+ENTITLEMENTS="$ROOT/scripts/dexcast-camera.entitlements"
+
 sign() {
   local req="$1"; shift
   local args
   args=(--force --options runtime --sign "$IDENTITY" --timestamp)
+  if [ -f "$ENTITLEMENTS" ]; then args+=(--entitlements "$ENTITLEMENTS"); fi
   if [ -n "$req" ]; then args+=(--requirements "$req"); fi
   if ! codesign "${args[@]}" "$@"; then
     echo "codesign with Apple timestamp failed; retrying without a timestamp."
     args=(--force --options runtime --sign "$IDENTITY" --timestamp=none)
+    if [ -f "$ENTITLEMENTS" ]; then args+=(--entitlements "$ENTITLEMENTS"); fi
     if [ -n "$req" ]; then args+=(--requirements "$req"); fi
     codesign "${args[@]}" "$@"
   fi
@@ -121,4 +127,9 @@ verify "$APP" "local.andrew.dexcast"
 if [ -d "$VIEWER" ]; then
   verify "$VIEWER" "local.andrew.dexcast.viewer"
 fi
+for b in "$APP" "$VIEWER"; do
+  if ! codesign -d --entitlements - --xml "$b" 2>/dev/null | grep -q "com.apple.security.device.camera"; then
+    echo "ERROR: $b lacks the camera entitlement" >&2; exit 1
+  fi
+done
 echo "Signed with a stable $IDENTITY identity."

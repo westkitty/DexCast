@@ -304,7 +304,7 @@ class PeerActivity : Activity() {
         form.addView(label("Phone and tablet", 36f).apply { typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL) })
         val watching = ShareService.peerViewer
         val status = when {
-            casting && watching != null -> "Your screen is showing on $watching."
+            casting && watching != null -> (if (ShareService.cameraOn) "Your camera is showing on $watching." else "Your screen is showing on $watching.")
             casting && lastReply?.accepted == true && lastReply?.paired == false -> "On ${t?.name ?: "the other device"}, type this code:"
             casting -> "Sharing is on. Waiting for ${t?.name ?: "the other device"} to show it."
             t != null -> "Found ${t.name}."
@@ -327,6 +327,17 @@ class PeerActivity : Activity() {
             }
         }
         form.addView(primary, full())
+        // v8: send the camera instead of the screen (live camera view on the other device).
+        if (!casting && t != null) form.addView(smallButton("Cast my camera to ${t.name}") { startCameraCasting() }.apply {
+            isEnabled = !inviting; alpha = if (isEnabled) 1f else 0.5f
+        }, full())
+        if (casting && ShareService.cameraOn) {
+            form.addView(label("● CAMERA ON — ${CameraPlan.label(ShareService.cameraFacing.ifEmpty { CameraPlan.BACK })}", 24f, Color.rgb(255, 90, 90)))
+            form.addView(smallButton("Flip camera (front ↔ back)") {
+                startService(Intent(this, ShareService::class.java).setAction(ShareService.ACTION_FLIP_CAMERA))
+                main.postDelayed({ render() }, 500)
+            }, full())
+        }
         if (senderNote.isNotEmpty()) form.addView(label(senderNote, 20f, NOTE))
         if (PeerReceiverService.note.isNotEmpty()) form.addView(label(PeerReceiverService.note, 20f, NOTE))
 
@@ -452,6 +463,29 @@ class PeerActivity : Activity() {
     }
 
     private var castAfterPermissions = false
+    private var cameraAfterPermissions = false
+
+    /** v8: like startCasting(), but the camera; no screen-capture prompt, just the camera permission. */
+    private fun startCameraCasting() {
+        val t = target() ?: return
+        targetId = t.id
+        val wanted = mutableListOf<String>()
+        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) wanted += Manifest.permission.CAMERA
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
+            wanted += Manifest.permission.POST_NOTIFICATIONS
+        if (wanted.isNotEmpty()) { cameraAfterPermissions = true; requestPermissions(wanted.toTypedArray(), REQ_PERMS); return }
+        launchCamera()
+    }
+
+    private fun launchCamera() {
+        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            senderNote = "DexCast needs the camera permission. Allow it in Settings → Apps → DexCast → Permissions."; render(); return
+        }
+        CameraActivity.launch(this, CameraPlan.BACK, forPeer = true)
+        senderNote = "Starting the camera…"
+        pendingInvite = true
+        render()
+    }
 
     private fun askCapture() {
         val mpm = getSystemService(MediaProjectionManager::class.java)
@@ -462,6 +496,7 @@ class PeerActivity : Activity() {
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == REQ_PERMS && castAfterPermissions) { castAfterPermissions = false; if (!ShareService.running) askCapture() }
+        if (requestCode == REQ_PERMS && cameraAfterPermissions) { cameraAfterPermissions = false; if (!ShareService.running) launchCamera() }
         render()
     }
 

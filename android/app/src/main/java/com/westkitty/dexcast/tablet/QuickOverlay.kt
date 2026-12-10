@@ -28,6 +28,9 @@ object OverlayLogic {
 
     fun qualityLabel(p: QualityPreset?) = "Quality: " + (p?.label ?: "Auto")
 
+    /** v8: while the camera streams, the floating pill itself says so (in red). */
+    fun handleLabel(camera: Boolean) = if (camera) "●  CAMERA ON" else "⠿  DexCast"
+
     /** A touch that moved less than the slop is a tap (toggle the buttons); more is a drag (move the toolbar). */
     fun isTap(dx: Float, dy: Float, slopPx: Float) = abs(dx) <= slopPx && abs(dy) <= slopPx
 
@@ -41,7 +44,7 @@ object OverlayLogic {
  * Needs "Display over other apps" (SYSTEM_ALERT_WINDOW); without it the share screen and the
  * notification keep the same controls. A pill you can drag anywhere; tap it to open the buttons.
  */
-class QuickOverlay(private val context: Context, private val actions: Actions) {
+class QuickOverlay(private val context: Context, private val actions: Actions, private val camera: Boolean = false) {
     interface Actions {
         fun muted(): Boolean
         fun toggleMute()
@@ -82,11 +85,11 @@ class QuickOverlay(private val context: Context, private val actions: Actions) {
         if (root != null) return true
         if (!Settings.canDrawOverlays(context)) return false
         val handle = TextView(context).apply {
-            text = "⠿  DexCast"
+            text = OverlayLogic.handleLabel(camera)
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            background = rounded(Color.argb(200, 37, 99, 235))
+            background = rounded(if (camera) Color.argb(235, 200, 50, 50) else Color.argb(200, 37, 99, 235))
             setPadding(dp(18), dp(10), dp(18), dp(10))
             gravity = Gravity.CENTER
         }

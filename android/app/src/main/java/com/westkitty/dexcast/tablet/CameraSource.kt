@@ -1,0 +1,151 @@
+package com.westkitty.dexcast.tablet
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.hardware.camera2.CameraCaptureSession
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraDevice
+import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CaptureRequest
+import android.media.MediaCodec
+import android.os.Handler
+import android.os.HandlerThread
+import android.util.Log
+import android.util.Range
+import android.view.Surface
+import org.json.JSONObject
+
+/**
+ * v8 camera-as-webcam: pure choices (unit tested). The camera feeds the same encoder and share server as
+ * screen sharing, so the Mac viewer/mixer and the phone<->tablet viewer receive it with no new protocol.
+ */
+object CameraPlan {
+    const val FRONT = "front"
+    const val BACK = "back"
+    const val FPS = 30
+
+    data class Size(val w: Int, val h: Int)
+
+    /** Landscape 16:9 first (what video calls want), smallest acceptable last. */
+    val PREFERRED = listOf(Size(1920, 1080), Size(1280, 720), Size(960, 540), Size(640, 480))
+
+    /**
+     * The first preferred size that EVERY camera offers, so flipping front/back keeps the same encoder
+     * (no new stream, no viewer re-setup). Falls back to the first preferred size the first camera offers.
+     */
+    fun pick(offered: List<Set<Size>>): Size? {
+        val nonEmpty = offered.filter { it.isNotEmpty() }
+        if (nonEmpty.isEmpty()) return null
+        PREFERRED.firstOrNull { s -> nonEmpty.all { s in it } }?.let { return it }
+        return PREFERRED.firstOrNull { it in nonEmpty.first() }
+    }
+
+    fun other(facing: String) = if (facing == FRONT) BACK else FRONT
+    fun parseFacing(s: String?): String? = when (s) { FRONT -> FRONT; BACK -> BACK; else -> null }
+
+    /** Picks a steady 30 fps auto-exposure range: exactly [30,30] if offered, else the widest range ending at 30. */
+    fun fpsRange(ranges: List<Pair<Int, Int>>): Pair<Int, Int>? =
+        ranges.firstOrNull { it.first == FPS && it.second == FPS }
+            ?: ranges.filter { it.second == FPS }.maxByOrNull { it.first }
+
+    /** Control message the Mac mixer sends: {"type":"camera","facing":"front"|"back"|"flip"}. */
+    const val TYPE = "camera"
+    const val FLIP = "flip"
+    fun command(o: JSONObject): String? =
+        if (o.optString("type") != TYPE) null else when (val f = o.optString("facing")) { FRONT, BACK, FLIP -> f; else -> null }
+
+    /** What the facing becomes after [cmd] (null = no change). */
+    fun apply(current: String, cmd: String): String? = when (cmd) {
+        FLIP -> other(current)
+        current -> null
+        FRONT, BACK -> cmd
+        else -> null
+    }
+
+    fun label(facing: String) = if (facing == FRONT) "Front camera" else "Back camera"
+}
+
+/** Camera2 straight into the encoder's input surface: no copies, no preview, the GPU does the scaling. */
+class CameraSource(context: Context) {
+    private val mgr = context.getSystemService(CameraManager::class.java)
+    private val thread = HandlerThread("dexcast-camera").apply { start() }
+    private val handler = Handler(thread.looper)
+    private var device: CameraDevice? = null
+    private var session: CameraCaptureSession? = null
+    @Volatile var facing = CameraPlan.BACK; private set
+    var onError: ((String) -> Unit)? = null
+
+    fun cameraId(f: String): String? = try {
+        val want = if (f == CameraPlan.FRONT) CameraCharacteristics.LENS_FACING_FRONT else CameraCharacteristics.LENS_FACING_BACK
+        mgr.cameraIdList.firstOrNull { mgr.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) == want }
+    } catch (_: Exception) { null }
+
+    fun available(): List<String> = listOf(CameraPlan.BACK, CameraPlan.FRONT).filter { cameraId(it) != null }
+
+    private fun sizes(f: String): Set<CameraPlan.Size> = try {
+        val id = cameraId(f)
+        val map = id?.let { mgr.getCameraCharacteristics(it).get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) }
+        map?.getOutputSizes(MediaCodec::class.java)?.map { CameraPlan.Size(it.width, it.height) }?.toSet() ?: emptySet()
+    } catch (_: Exception) { emptySet() }
+
+    /** One size both cameras can send, so a flip never changes the stream. */
+    fun planSize(): CameraPlan.Size? = CameraPlan.pick(available().map { sizes(it) })
+
+    @SuppressLint("MissingPermission")   // ShareService checks CAMERA before calling this.
+    fun open(f: String, target: Surface) {
+        close()
+        val chosen = if (cameraId(f) != null) f else CameraPlan.other(f)
+        val id = cameraId(chosen) ?: run { onError?.invoke("This device has no camera DexCast can use"); return }
+        facing = chosen
+        try {
+            mgr.openCamera(id, object : CameraDevice.StateCallback() {
+                override fun onOpened(d: CameraDevice) { device = d; startSession(d, target) }
+                override fun onDisconnected(d: CameraDevice) {
+                    d.close(); if (device === d) device = null
+                    onError?.invoke("Another app took the camera")
+                }
+                override fun onError(d: CameraDevice, error: Int) {
+                    d.close(); if (device === d) device = null
+                    onError?.invoke("The camera stopped (error $error)")
+                }
+            }, handler)
+        } catch (e: Exception) { onError?.invoke("Couldn't open the camera: ${e.message}") }
+    }
+
+    private fun startSession(d: CameraDevice, target: Surface) {
+        try {
+            @Suppress("DEPRECATION")
+            d.createCaptureSession(listOf(target), object : CameraCaptureSession.StateCallback() {
+                override fun onConfigured(s: CameraCaptureSession) {
+                    if (device !== d) { s.close(); return }
+                    session = s
+                    try {
+                        val req = d.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+                            addTarget(target)
+                            set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+                            set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+                            val ranges = mgr.getCameraCharacteristics(d.id)
+                                .get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+                                ?.map { it.lower to it.upper } ?: emptyList()
+                            CameraPlan.fpsRange(ranges)?.let { set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(it.first, it.second)) }
+                        }
+                        s.setRepeatingRequest(req.build(), null, handler)
+                    } catch (e: Exception) { onError?.invoke("Camera didn't start: ${e.message}") }
+                }
+                override fun onConfigureFailed(s: CameraCaptureSession) { onError?.invoke("The camera refused this video size") }
+            }, handler)
+        } catch (e: Exception) { onError?.invoke("Camera didn't start: ${e.message}") }
+    }
+
+    fun close() {
+        try { session?.close() } catch (_: Exception) {}
+        try { device?.close() } catch (_: Exception) {}
+        session = null; device = null
+    }
+
+    fun release() {
+        close()
+        thread.quitSafely()
+        Log.i("DexCamera", "camera released")
+    }
+}

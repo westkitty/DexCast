@@ -209,20 +209,22 @@ public enum ViewerTrustFile {
         return base.appendingPathComponent("DexCast/viewer-trust.json", isDirectory: false)
     }
 
-    public static func load() -> TrustedTablet? {
-        guard let d = try? Data(contentsOf: url),
+    /// `at`: another trust file (v8: one per Android camera in the Webcam Mixer). nil = the View Tablet file.
+    public static func load(at file: URL? = nil) -> TrustedTablet? {
+        guard let d = try? Data(contentsOf: file ?? url),
               let t = try? JSONDecoder().decode(TrustedTablet.self, from: d),
               DeviceToken.isWellFormed(t.token) else { return nil }
         return t
     }
 
-    public static func save(_ t: TrustedTablet) throws {
+    public static func save(_ t: TrustedTablet, at file: URL? = nil) throws {
         guard DeviceToken.isWellFormed(t.token) else { return }
-        let dir = url.deletingLastPathComponent()
+        let target = file ?? url
+        let dir = target.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let data = try JSONEncoder().encode(t)
-        try data.write(to: url, options: .atomic)
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        try data.write(to: target, options: .atomic)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: target.path)
     }
 
     public static func forget() {
@@ -230,14 +232,14 @@ public enum ViewerTrustFile {
     }
 
     /// Merge a newly learned token / address into what's already saved.
-    public static func remember(token: String? = nil, host: String? = nil, bonjour: String? = nil, name: String? = nil) {
-        var current = load()
+    public static func remember(token: String? = nil, host: String? = nil, bonjour: String? = nil, name: String? = nil, at file: URL? = nil) {
+        var current = load(at: file)
         let tok = token ?? current?.token
         guard let tok, DeviceToken.isWellFormed(tok) else { return }
         let ip = (host?.isEmpty == false) ? host : current?.host
         let b = (bonjour?.isEmpty == false) ? bonjour : current?.bonjour
         let n = (name?.isEmpty == false) ? name : current?.name
-        try? save(TrustedTablet(token: tok, host: ip, bonjour: b, name: n))
+        try? save(TrustedTablet(token: tok, host: ip, bonjour: b, name: n), at: file)
     }
 }
 

@@ -53,6 +53,8 @@ class ShareServer(
         fun onPeerForgotten() {}
         /** v7.2: the phone/tablet viewer pressed Stop. */
         fun onCastStop() {}
+        /** v8: the viewer (Mac mixer) asked for the front/back camera or a flip. */
+        fun onCameraCommand(cmd: String) {}
     }
 
     /** Storage for files from the Mac (MediaStore Downloads/DexCast on the device, a temp dir in tests). */
@@ -306,6 +308,7 @@ class ShareServer(
                             return
                         }
                         PeerStop.TYPE -> if (me != null && viewer === me && me!!.isPeer) { listener.onCastStop(); return }
+                        CameraPlan.TYPE -> if (me != null && viewer === me) CameraPlan.command(o)?.let(listener::onCameraCommand)
                         "ping" -> send(out, ShareControl.pong(o.optLong("t"), System.nanoTime() / 1000))
                         "keyframe" -> if (me != null) listener.onKeyframeRequested()
                         "quality" -> if (me != null && viewer === me) {

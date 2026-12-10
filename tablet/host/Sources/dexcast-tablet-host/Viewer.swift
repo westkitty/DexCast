@@ -17,6 +17,8 @@ struct ViewerOptions {
     var pairCode = ""
     var trust = ""
     var bonjourName = ""
+    /// v8: per-device trust file (Webcam Mixer cameras). nil = the View Tablet file.
+    var trustURL: URL? = nil
 
     static let usage = """
     dexcast-tablet-host view — show the Galaxy Tab's screen on this Mac and control it.
@@ -193,7 +195,7 @@ final class ViewerSession {
             self.browser?.cancel(); self.browser = nil
             if case .service(let name, _, _, _) = r.endpoint {
                 self.tabletName = name
-                ViewerTrustFile.remember(bonjour: name)
+                ViewerTrustFile.remember(bonjour: name, at: self.opts.trustURL)
                 Status.emit(["event": "viewer-resolved", "bonjour": name])
             }
             self.connect(to: r.endpoint)
@@ -292,7 +294,7 @@ final class ViewerSession {
         // Remember a usable IPv4 so a later Bonjour miss can fall back to it.
         if case .ipv4 = host {
             lastKnownIP = hs
-            ViewerTrustFile.remember(host: hs)
+            ViewerTrustFile.remember(host: hs, at: opts.trustURL)
             Status.emit(["event": "viewer-resolved", "host": hs])
         }
         lastControlRx = Date()
@@ -338,7 +340,7 @@ final class ViewerSession {
                 DispatchQueue.main.async { self.onVideoSize?(size) }
             }
             if let t = w.trust, DeviceToken.isWellFormed(t) {
-                ViewerTrustFile.remember(token: t, host: lastKnownIP, bonjour: opts.bonjourName.isEmpty ? tabletName : opts.bonjourName, name: tabletName)
+                ViewerTrustFile.remember(token: t, host: lastKnownIP, bonjour: opts.bonjourName.isEmpty ? tabletName : opts.bonjourName, name: tabletName, at: opts.trustURL)
                 Status.emit(["event": "viewer-trusted", "name": tabletName, "host": lastKnownIP ?? ""])
             }
             tabletFeatures = w.features ?? []
@@ -615,6 +617,11 @@ final class ViewerSession {
     /// Input from the window (any thread).
     func sendInput(_ m: ControlMessage) { queue.async { self.send(m) } }
 
+    /// v8: an already-framed control message the enum doesn't model (e.g. the camera flip command).
+    func sendRawControl(_ framed: Data) {
+        queue.async { self.control?.send(content: framed, completion: .contentProcessed { _ in }) }
+    }
+
     private func teardown() {
         if let r = recorder { recorder = nil; decoder.recordTap = nil; r.finish { url, _ in
             if let url = url { Status.emit(["event": "recording", "on": false, "path": url.path]) } } }
@@ -760,6 +767,9 @@ final class ViewerDecoder {
         layer.flush()
     }
 
+    /// v8 Webcam Mixer: when set, decoded-format samples go here (to a VideoToolbox session) instead of the layer.
+    var sampleTap: ((CMSampleBuffer) -> Void)?
+
     /// v5 recording: gets each frame (length-prefixed NAL units) with its format and sender timestamp.
     var recordTap: ((Data, CMVideoFormatDescription, Bool, Int64) -> Void)?
 
@@ -781,6 +791,7 @@ final class ViewerDecoder {
         let payload = AnnexB.lengthPrefixed(vcl)
         recordTap?(payload, fd, keyframe, ptsUs)
         guard let sb = makeSample(payload, format: fd, keyframe: keyframe) else { return }
+        if let tap = sampleTap { tap(sb); return }
         if layer.status == .failed {
             layer.flush()
             onNeedKeyframe?()

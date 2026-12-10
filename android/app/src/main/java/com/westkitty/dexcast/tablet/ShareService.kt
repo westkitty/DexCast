@@ -25,6 +25,10 @@ import android.view.WindowManager
 /** Foreground service that owns the screen capture, encoder and share server. */
 class ShareService : Service() {
     private var projection: MediaProjection? = null
+    /** v8: set when this share is a camera (webcam) instead of the screen. */
+    private var camera: CameraSource? = null
+    private var cameraSurface: android.view.Surface? = null
+    private var wakeLock: android.os.PowerManager.WakeLock? = null
     private var encoder: ScreenEncoder? = null
     private var server: ShareServer? = null
     private var wifiLock: WifiManager.WifiLock? = null
@@ -60,17 +64,28 @@ class ShareService : Service() {
         if (intent?.action == ACTION_STOP) { stopSelf(); return START_NOT_STICKY }
         if (intent?.action == ACTION_MUTE) { muted = !muted; overlay?.refresh(); updateNotification(); return START_NOT_STICKY }
         if (intent?.action == ACTION_OVERLAY) { syncOverlay(); return START_NOT_STICKY }
-        if (projection != null) return START_NOT_STICKY
+        if (intent?.action == ACTION_FLIP_CAMERA) { setCamera(CameraPlan.FLIP); return START_NOT_STICKY }
+        if (intent?.action == ACTION_CAMERA) { intent.getStringExtra(EXTRA_FACING)?.let(::setCamera); return START_NOT_STICKY }
+        if (projection != null || camera != null) return START_NOT_STICKY
         val resultCode = intent?.getIntExtra(EXTRA_RESULT_CODE, 0) ?: 0
         forPeer = intent?.getBooleanExtra(EXTRA_FOR_PEER, false) == true
+        val facing = if (intent?.getStringExtra(EXTRA_SOURCE) == SOURCE_CAMERA)
+            CameraPlan.parseFacing(intent.getStringExtra(EXTRA_FACING)) ?: CameraPlan.BACK else null
+        cameraOn = facing != null
+        cameraFacing = facing ?: ""
         @Suppress("DEPRECATION")
         val data: Intent? = intent?.getParcelableExtra(EXTRA_DATA)
-        if (Build.VERSION.SDK_INT >= 29)
+        if (facing != null && Build.VERSION.SDK_INT >= 30)
+            startForeground(NOTIFICATION_ID, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA)
+        else if (facing == null && Build.VERSION.SDK_INT >= 29)
             startForeground(NOTIFICATION_ID, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
         else startForeground(NOTIFICATION_ID, notification())
-        if (data == null) { fail("No screen-capture permission"); return START_NOT_STICKY }
+        if (facing != null && checkSelfPermission(android.Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            fail("Couldn't start the camera: allow DexCast to use the camera"); return START_NOT_STICKY
+        }
+        if (facing == null && data == null) { fail("No screen-capture permission"); return START_NOT_STICKY }
         try {
-            begin(resultCode, data)
+            begin(resultCode, data, facing)
             applyCast(CastLifecycle.onStarted(forPeer))
         } catch (e: Exception) {
             Log.e(TAG, "share failed", e)
@@ -79,20 +94,28 @@ class ShareService : Service() {
         return START_NOT_STICKY
     }
 
-    private fun begin(resultCode: Int, data: Intent) {
-        val mpm = getSystemService(MediaProjectionManager::class.java)
-        val p = mpm.getMediaProjection(resultCode, data) ?: error("screen capture was not allowed")
-        projection = p
-        p.registerCallback(object : MediaProjection.Callback() {
-            override fun onStop() {
-                main.post {
-                    status = "Screen capture ended. Android requires a new permission each time this happens — tap Start sharing again."
-                    stopSelf()
+    private fun begin(resultCode: Int, data: Intent?, facing: String?) {
+        var p: MediaProjection? = null
+        if (facing == null) {
+            val mpm = getSystemService(MediaProjectionManager::class.java)
+            p = mpm.getMediaProjection(resultCode, data!!) ?: error("screen capture was not allowed")
+            projection = p
+            p.registerCallback(object : MediaProjection.Callback() {
+                override fun onStop() {
+                    main.post {
+                        status = "Screen capture ended. Android requires a new permission each time this happens — tap Start sharing again."
+                        stopSelf()
+                    }
                 }
-            }
-        }, main)
+            }, main)
+        }
+        val cam = if (facing != null) CameraSource(this) else null
+        val camSize = cam?.let { it.planSize() ?: run { it.release(); error("this device's camera offers no usable video size") } }
+        camera = cam
+        cam?.onError = { msg -> main.post { status = msg; detail = ""; updateNotification() } }
 
-        val bounds = getSystemService(WindowManager::class.java).screenBounds()
+        val screen = getSystemService(WindowManager::class.java).screenBounds()
+        val bounds = if (camSize != null) android.graphics.Rect(0, 0, camSize.w, camSize.h) else screen
         val gate = PairingGate()
         pairCode = gate.code
         val store = TrustStore()
@@ -101,10 +124,12 @@ class ShareService : Service() {
         val peerTrust = DeviceTrust(peerStore.load(this))
         paired = trust.token != null
         lateinit var srv: ShareServer
-        val enc = ScreenEncoder(bounds.width(), bounds.height(), resources.displayMetrics.densityDpi) { d, k, ps, cap, encUs ->
+        val enc = ScreenEncoder(bounds.width(), bounds.height(), resources.displayMetrics.densityDpi,
+            fps = if (cam != null) CameraPlan.FPS else 60) { d, k, ps, cap, encUs ->
             srv.sendFrame(d, k, ps, cap, encUs)
             recorder?.video(d, k, cap)
         }
+        enc.exactSize = cam != null
         enc.reconfigure(bounds.width(), bounds.height(), savedPreset(this))   // no display yet: just records the preset
         enc.prepare()
         if (getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean("autoQuality", true)) tuner = AutoTuner()
@@ -157,6 +182,7 @@ class ShareService : Service() {
             override fun onPeerTrusted(token: String, issuedNew: Boolean) { peerStore.save(this@ShareService, token) }
             override fun onPeerForgotten() { peerStore.forget(this@ShareService) }
             override fun onCastStop() { applyCast(CastLifecycle.onCastStop(true)) }
+            override fun onCameraCommand(cmd: String) { main.post { setCamera(cmd) } }
             override fun onFileSent(name: String, ok: Boolean, reason: String?) {
                 val to = peerViewer ?: "the Mac"   // v7: files also go to a phone/tablet viewer
                 lastFile = if (ok) "Sent to $to's Downloads/DexCast" else "$to refused the file: ${reason ?: "error"}"
@@ -165,21 +191,42 @@ class ShareService : Service() {
         InputService.onClipboard = { t -> srv.sendControl(Control13.clipboard(t)) }
         srv.codec = enc.codecName; srv.fps = enc.fps
         srv.width = enc.width; srv.height = enc.height
-        srv.screenName = Build.MODEL ?: "Galaxy Tab"
+        srv.screenName = if (cam != null) "${Build.MODEL ?: "Android"} camera" else Build.MODEL ?: "Galaxy Tab"
         srv.start()
-        enc.start(p)
+        if (cam != null) {
+            val s = enc.startForSurface()
+            cameraSurface = s
+            cam.open(facing!!, s)
+            cameraFacing = cam.facing
+            val pm = getSystemService(android.os.PowerManager::class.java)
+            wakeLock = pm.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "dexcast:camera").apply { acquire(4 * 60 * 60 * 1000L) }
+        } else enc.start(p!!)
         encoder = enc; server = srv
         activeServer = srv
         running = true
-        watchRotation(enc, srv)
-        status = "Waiting for the Mac"
-        detail = "${enc.codecName.uppercase()} ${enc.width}×${enc.height} @ ${enc.fps} fps"
+        if (cam == null) watchRotation(enc, srv)
+        status = if (cam != null) "Camera on — waiting for a viewer" else "Waiting for the Mac"
+        detail = (if (cam != null) CameraPlan.label(cam.facing) + " · " else "") +
+            "${enc.codecName.uppercase()} ${enc.width}×${enc.height} @ ${enc.fps} fps"
 
         val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
         val wifiMode = if (Build.VERSION.SDK_INT >= 29) WifiManager.WIFI_MODE_FULL_LOW_LATENCY else WifiManager.WIFI_MODE_FULL_HIGH_PERF
         wifiLock = wm.createWifiLock(wifiMode, "dexcast-share").apply { acquire() }
         advertise()
         syncOverlay()
+    }
+
+    /** v8: front/back/flip. Same size on both cameras (CameraPlan.pick), so the stream just continues. */
+    private fun setCamera(cmd: String) {
+        val cam = camera ?: return
+        val s = cameraSurface ?: return
+        val next = CameraPlan.apply(cam.facing, cmd) ?: return
+        cam.open(next, s)
+        cameraFacing = cam.facing
+        val enc = encoder
+        detail = CameraPlan.label(cam.facing) + (enc?.let { " · ${it.codecName.uppercase()} ${it.width}×${it.height} @ ${it.fps} fps" } ?: "")
+        main.postDelayed({ encoder?.requestKeyframe() }, 400)
+        updateNotification()
     }
 
     // ---- v5 quality from the Mac's slider or the tablet's toolbar
@@ -207,7 +254,7 @@ class ShareService : Service() {
         val want = running && getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean("overlay", true)
         if (!want) { overlay?.hide(); overlay = null; return }
         if (overlay?.showing == true) return
-        val o = QuickOverlay(this, object : QuickOverlay.Actions {
+        val o = QuickOverlay(this, camera = cameraOn, actions = object : QuickOverlay.Actions {
             override fun muted() = muted
             override fun toggleMute() { muted = !muted; updateNotification() }
             override fun quality(): QualityPreset? = if (tuner != null) null else savedPreset(this@ShareService)
@@ -231,6 +278,7 @@ class ShareService : Service() {
 
     /** Rotation or quality change: new encoder size, tell the viewer, force a keyframe. */
     private fun rebuild(enc: ScreenEncoder, srv: ShareServer, size: Pair<Int, Int>, p: QualityPreset) {
+        if (camera != null) { enc.setBitrate(p.tabletBitrate); return }   // camera: fixed size, only the bitrate changes
         try {
             enc.reconfigure(size.first, size.second, p)
             srv.width = enc.width; srv.height = enc.height
@@ -336,6 +384,10 @@ class ShareService : Service() {
         activeServer = null
         worker.shutdownNow()
         server?.stop(); server = null
+        camera?.release(); camera = null; cameraSurface = null
+        cameraOn = false; cameraFacing = ""
+        try { wakeLock?.let { if (it.isHeld) it.release() } } catch (_: Exception) {}
+        wakeLock = null
         encoder?.stop(); encoder = null
         try { projection?.stop() } catch (_: Exception) {}
         projection = null
@@ -349,8 +401,23 @@ class ShareService : Service() {
         nm.createNotificationChannel(NotificationChannel(CHANNEL, "Screen sharing", NotificationManager.IMPORTANCE_LOW))
         val stop = PendingIntent.getService(this, 1, Intent(this, ShareService::class.java).setAction(ACTION_STOP),
             PendingIntent.FLAG_IMMUTABLE)
-        val screen = if (forPeer) PeerActivity::class.java else ShareActivity::class.java
+        val screen = if (forPeer) PeerActivity::class.java else if (cameraOn) CameraActivity::class.java else ShareActivity::class.java
         val open = PendingIntent.getActivity(this, 2, Intent(this, screen), PendingIntent.FLAG_IMMUTABLE)
+        if (cameraOn) {
+            // v8: the camera indicator. Android 12+ also shows its own green camera dot.
+            val flip = PendingIntent.getService(this, 5, Intent(this, ShareService::class.java).setAction(ACTION_FLIP_CAMERA), PendingIntent.FLAG_IMMUTABLE)
+            val who = peerViewer ?: viewerName
+            return Notification.Builder(this, CHANNEL)
+                .setSmallIcon(android.R.drawable.ic_menu_camera)
+                .setContentTitle("● DexCast CAMERA ON — " + CameraPlan.label(cameraFacing.ifEmpty { CameraPlan.BACK }).lowercase())
+                .setContentText(if (who != null) "Streaming to $who" else "Waiting for a viewer · tap to see the code")
+                .setContentIntent(open)
+                .addAction(Notification.Action.Builder(null, "Stop camera", stop).build())
+                .addAction(Notification.Action.Builder(null, "Flip", flip).build())
+                .setColor(android.graphics.Color.rgb(200, 50, 50))
+                .setOngoing(true)
+                .build()
+        }
         return Notification.Builder(this, CHANNEL)
             .setSmallIcon(android.R.drawable.ic_menu_share)
             .setContentTitle(if (peerViewer != null) "DexCast: showing this screen on $peerViewer" else "DexCast is sharing this screen")
@@ -376,6 +443,15 @@ class ShareService : Service() {
         const val ACTION_RECORD = "com.westkitty.dexcast.tablet.TOGGLE_RECORD"
         const val ACTION_MUTE = "com.westkitty.dexcast.tablet.TOGGLE_MUTE"
         const val ACTION_OVERLAY = "com.westkitty.dexcast.tablet.SYNC_OVERLAY"
+        // v8 camera-as-webcam
+        const val EXTRA_SOURCE = "source"
+        const val SOURCE_CAMERA = "camera"
+        const val EXTRA_FACING = "facing"
+        const val ACTION_FLIP_CAMERA = "com.westkitty.dexcast.tablet.FLIP_CAMERA"
+        const val ACTION_CAMERA = "com.westkitty.dexcast.tablet.SET_CAMERA"
+        /** True while the camera (not the screen) is being shared. Drives every on-screen indicator. */
+        @Volatile var cameraOn = false
+        @Volatile var cameraFacing = ""
         private const val CHANNEL = "share"
         private const val NOTIFICATION_ID = 7
         private const val TAG = "DexShare"

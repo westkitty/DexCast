@@ -299,13 +299,16 @@ struct TabletView: View {
             Picker("Direction", selection: $direction) {
                 Text("Mac → Tablet").tag("macToTablet")
                 Text("Tablet → Mac").tag("tabletToMac")
+                Text("Webcam").tag("webcam")
             }
             .pickerStyle(.segmented)
-            .frame(width: 320)
+            .frame(width: 420)
             .padding(.horizontal, 20)
             .padding(.top, 16)
             if direction == "tabletToMac" {
                 TabletViewerPanel(viewer: viewer)
+            } else if direction == "webcam" {
+                WebcamPanel()
             } else {
                 mirrorPanel
             }

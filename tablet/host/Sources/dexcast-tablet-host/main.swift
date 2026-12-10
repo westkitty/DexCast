@@ -2,6 +2,8 @@
 import Foundation
 if CommandLine.arguments.dropFirst().first == "view" {
     ViewerMain.run(Array(CommandLine.arguments.dropFirst(2)))
+} else if CommandLine.arguments.dropFirst().first == "mixer" {
+    MixerMain.run(Array(CommandLine.arguments.dropFirst(2)))
 } else {
     HostMain.run()
 }

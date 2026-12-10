@@ -67,6 +67,9 @@ jobs:
         run: |
           DexCast.app/Contents/MacOS/dexcast-tablet-host --help
           DexCast.app/Contents/MacOS/dexcast-tablet-host view --help
+          DexCast.app/Contents/MacOS/dexcast-tablet-host mixer --help
+      - name: Webcam Mixer self-test (synthetic frames, every layout, fade, decode loopback, output discovery)
+        run: DexCast.app/Contents/Helpers/DexCastViewer.app/Contents/MacOS/DexCastViewer mixer --selftest
       - name: Check bundle contents
         run: |
           test -x DexCast.app/Contents/MacOS/DexCast

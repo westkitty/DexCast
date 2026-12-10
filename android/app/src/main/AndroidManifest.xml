@@ -20,6 +20,10 @@
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <!-- v8: camera as a webcam (asked for only when you start the camera) -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
+    <uses-feature android:name="android.hardware.camera.any" android:required="false" />
 
     <!-- v7: see launcher apps' names and icons for the notification mute list (no permission prompt). -->
     <queries>
@@ -59,6 +63,11 @@
             android:label="@string/peer_label"
             android:screenOrientation="fullUser"
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|smallestScreenSize" />
+        <!-- v8: camera as a webcam (opened from HomeActivity) -->
+        <activity
+            android:name=".CameraActivity"
+            android:exported="false"
+            android:label="DexCast Camera" />
         <activity
             android:name=".ShareActivity"
             android:exported="false"
@@ -143,7 +152,7 @@
         <service
             android:name=".ShareService"
             android:exported="false"
-            android:foregroundServiceType="mediaProjection" />
+            android:foregroundServiceType="mediaProjection|camera" />
         <service
             android:name=".InputService"
             android:exported="false"
