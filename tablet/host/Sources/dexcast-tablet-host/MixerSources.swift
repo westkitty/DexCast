@@ -89,7 +89,15 @@ final class AndroidCameraSource: MixerSource {
     private(set) var status = "not started"
     var onStatus: ((String) -> Void)?
     /// The camera refused us (wrong or missing pairing code): the UI asks for the code.
+    /// v8.3.1: always called on the MAIN thread (it shows an alert); the network queue is never blocked.
     var onNeedsCode: ((String) -> Void)?
+    private func needCode() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.pairCode = ""
+            self.onNeedsCode?(self.name)
+        }
+    }
     var pairCode = ""
     private var session: ViewerSession?
     private let layer = AVSampleBufferDisplayLayer()   // unused: frames go to the pixel decoder
@@ -116,7 +124,7 @@ final class AndroidCameraSource: MixerSource {
         }
         if !pairCode.isEmpty { o.pairCode = pairCode }
         o.viewerLabel = "Webcam Mixer on " + (Host.current().localizedName ?? "Mac")
-        if o.trust.isEmpty && o.pairCode.isEmpty { set("needs the pairing code shown on the phone/tablet"); onNeedsCode?(name); return }
+        if o.trust.isEmpty && o.pairCode.isEmpty { set("needs the pairing code shown on the phone/tablet"); needCode(); return }
         let dec = ViewerDecoder(layer: layer)
         dec.sampleTap = { [weak self] sb in self?.pixel.decode(sb) }
         let s = ViewerSession(opts: o, decoder: dec)
@@ -127,7 +135,7 @@ final class AndroidCameraSource: MixerSource {
         s.onFatal = { [weak self] msg in
             guard let self = self else { return }
             self.set(msg)
-            if msg.contains("refused") { self.pairCode = ""; self.onNeedsCode?(self.name) }
+            if msg.contains("refused") { self.needCode() }
         }
         session = s
         set("connecting…")

@@ -245,7 +245,9 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
 
     private func makeAndroid(_ bonjour: String) -> AndroidCameraSource {
         let s = AndroidCameraSource(bonjour: bonjour)
-        s.onNeedsCode = { [weak self] name in self?.askCode(for: s, name: name) }
+        // v8.3.1: runs on main (AndroidCameraSource guarantees it); the alert is shown asynchronously, so the
+        // network queue that asked is never blocked, and the session restarts with the code afterwards.
+        s.onNeedsCode = { [weak self] name in UIGuard.main { self?.requestCode(for: s, name: name) } }
         androids[bonjour] = s
         return s
     }
@@ -272,6 +274,7 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
 
     /// Starts the inputs the visible slots need, stops the rest (camera lights go off when unused).
     private func applyScene(save: Bool = true) {
+        guard UIGuard.check("applyScene") else { return }
         let needed = Set(scene.visible().compactMap { $0 })
         for id in needed where mixer.sources[id] == nil {
             if let ch = choices.first(where: { $0.id == id }) { mixer.ensure(ch.make()) }
@@ -350,8 +353,19 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         applyScene()
     }
 
+    private var askingCode = Set<String>()
+
+    /// Asks once at a time per camera; on a valid code the source restarts with it.
+    private func requestCode(for src: AndroidCameraSource, name: String) {
+        guard UIGuard.check("requestCode"), !askingCode.contains(src.id) else { return }
+        askingCode.insert(src.id)
+        defer { askingCode.remove(src.id) }
+        _ = askCode(for: src, name: name)
+    }
+
     @discardableResult
     private func askCode(for src: AndroidCameraSource, name: String) -> Bool {
+        guard UIGuard.check("askCode") else { return false }
         let a = NSAlert()
         a.messageText = "Pair \(name)"
         a.informativeText = "Type the 6-digit code shown on \(name) (DexCast → Camera). Only needed the first time."
@@ -389,6 +403,7 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     // MARK: status
 
     private func showOutput(_ name: String?, _ err: String) {
+        guard UIGuard.check("showOutput") else { return }
         if let n = name {
             outputLabel.stringValue = "✅ Output camera: “\(n)”. In Zoom, Brave Talk or Jitsi choose “\(n)” as the camera."
             outputLabel.textColor = .systemGreen
@@ -539,6 +554,14 @@ enum MixerSelfTest {
         case .failed(let why): check("View Tablet camera -> virtual camera", false, why)
         }
 
+        // v8.3.1: the pairing-code request starts on a network/session queue; the UI callback must arrive on MAIN
+        // (it shows an NSAlert) and must not block that queue.
+        let (codeOnMain, codeBlocked, codeMs) = codeRequestFromBackgroundQueue()
+        check("pairing-code request is delivered on the main thread", codeOnMain == true,
+              codeOnMain == nil ? "callback never arrived" : "main=\(codeOnMain!)")
+        check("pairing-code request doesn't block the network queue", !codeBlocked, String(format: "%.0f ms", codeMs))
+        check("no UI call ran off the main thread", UIGuard.violations.isEmpty, UIGuard.violations.joined(separator: ", "))
+
         // Output discovery must never crash; on CI there is no camera extension.
         let names = VirtualCameraSink.deviceNames()
         let sink = VirtualCameraSink()
@@ -558,6 +581,23 @@ enum MixerSelfTest {
         Status.emit(["event": "mixer-selftest", "pass": allOK, "checks": checks.count, "msPerFrame": ms,
                      "failed": checks.filter { ($0["ok"] as? Bool) == false }.map { $0["name"] as? String ?? "" }])
         return allOK
+    }
+
+    /// Drives AndroidCameraSource.start() (no saved pairing, no code) from a background queue, like the real
+    /// network path, and reports which thread the "needs code" callback ran on.
+    static func codeRequestFromBackgroundQueue() -> (onMain: Bool?, queueBlocked: Bool, ms: Double) {
+        let src = AndroidCameraSource(bonjour: "DexCast SELFTEST-NOPAIR")
+        var onMain: Bool?
+        src.onNeedsCode = { _ in onMain = Thread.isMainThread }
+        let q = DispatchQueue(label: "dexcast.viewer.selftest")
+        var returnedAt: CFTimeInterval = 0
+        let t0 = CACurrentMediaTime()
+        q.async { src.start(); returnedAt = CACurrentMediaTime() }
+        // The main thread is idle here (the self-test runs before NSApplication.run), so spin its run loop.
+        let deadline = Date().addingTimeInterval(3)
+        while (onMain == nil || returnedAt == 0) && Date() < deadline { RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.02)) }
+        let ms = (returnedAt == 0 ? 3000 : (returnedAt - t0) * 1000)
+        return (onMain, returnedAt == 0 || ms > 1000, ms)
     }
 
     enum Loop { case ok(RGB), skipped(String), failed(String) }

@@ -1063,6 +1063,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
     @objc private func toggleRecording() { session.toggleRecording() }
     private func showRecording(_ on: Bool, _ msg: String) {
+        guard UIGuard.check("showRecording") else { return }
         recButton.title = on ? "■ Stop" : "● Rec"
         recButton.contentTintColor = on ? .systemRed : nil
         recItem?.title = on ? "Stop Recording" : "Start Recording"
@@ -1133,6 +1134,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
 
     private func setVideoSize(_ s: CGSize) {
+        guard UIGuard.check("setVideoSize") else { return }
         guard s.width > 0, s.height > 0 else { return }
         let rotated = (s.width >= s.height) != (view.videoSize.width >= view.videoSize.height)
         view.videoSize = s
@@ -1195,6 +1197,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
 
     private func showStats(_ l: StatusLight, _ text: String) {
+        guard UIGuard.check("showStats") else { return }
         let c: NSColor
         switch l {
         case .green: c = .systemGreen
@@ -1279,6 +1282,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
 
     private func receiveClipboard(_ text: String) {
+        guard UIGuard.check("receiveClipboard") else { return }
         guard syncClipboard else { return }
         let pb = NSPasteboard.general
         pb.clearContents()
