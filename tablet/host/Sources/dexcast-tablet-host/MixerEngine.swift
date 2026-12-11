@@ -62,7 +62,11 @@ final class MixerEngine {
         for (i, slot) in order.enumerated() where i < tiles.count {
             guard let id = scene.slots[slot], let entry = frames(id) else { continue }
             let tile = tiles[i]
-            let placed = place(CIImage(cvPixelBuffer: entry.0), fills: scene.fills(slot: slot, sourcePrefersFill: entry.1), in: tile.rect)
+            let look = scene.look(slot)
+            if look.hidden { continue }                                   // v8.8: hidden feed = black tile
+            var placed = placeLook(CIImage(cvPixelBuffer: entry.0), look: look,
+                                   mode: LookGeometry.mode(look, framing: scene.framing[slot], sourcePrefersFill: entry.1), in: tile.rect)
+            placed = grade(placed, look)
             switch tile.clip {
             case .rect: img = placed.composited(over: img)
             case .diagonalA, .diagonalB: img = blendDiagonal(placed, over: img, sideA: tile.clip == .diagonalA)
@@ -126,6 +130,66 @@ final class MixerEngine {
             .concatenating(CGAffineTransform(translationX: t.x, y: H - t.y - t.h))
         let clip = CGRect(x: r.x, y: H - r.y - r.h, width: r.w, height: r.h)
         return image.transformed(by: transform).cropped(to: clip)
+    }
+
+    /// v8.8: crop → rotate / flip → fit / fill / stretch → zoom → pan, then clip to the tile.
+    /// With a default look this draws exactly what 0.8.7 drew (same fill/fit math, same clip).
+    func placeLook(_ image: CIImage, look: TileLook, mode: LookFit, in r: MixRect) -> CIImage {
+        let H = Double(height)
+        let clip = CGRect(x: r.x, y: H - r.y - r.h, width: r.w, height: r.h)
+        var img = image.transformed(by: CGAffineTransform(translationX: -image.extent.minX, y: -image.extent.minY))
+        let sw = Double(img.extent.width), sh = Double(img.extent.height)
+        guard sw > 0, sh > 0 else { return image }
+        if look.rotation == 0, !look.flipH, !look.flipV, !look.hasCrop {
+            // Unchanged path apart from zoom / pan (identical numbers to 0.8.7 when zoom = 1, pan = 0).
+        } else {
+            // Crop in source pixels (top-left fractions → CI bottom-left).
+            let cx = look.cropLeft * sw, cyTop = look.cropTop * sh
+            let cw = sw * max(0.1, 1 - look.cropLeft - look.cropRight), ch = sh * max(0.1, 1 - look.cropTop - look.cropBottom)
+            img = img.cropped(to: CGRect(x: cx, y: sh - cyTop - ch, width: cw, height: ch))
+            img = img.transformed(by: CGAffineTransform(translationX: -img.extent.minX, y: -img.extent.minY))
+            // Rotate clockwise on screen = negative angle in CI (y up), then flips.
+            var t = CGAffineTransform.identity
+            if look.rotation != 0 { t = t.concatenating(CGAffineTransform(rotationAngle: -CGFloat(look.rotation) * .pi / 180)) }
+            if look.flipH { t = t.concatenating(CGAffineTransform(scaleX: -1, y: 1)) }
+            if look.flipV { t = t.concatenating(CGAffineTransform(scaleX: 1, y: -1)) }
+            img = img.transformed(by: t)
+            img = img.transformed(by: CGAffineTransform(translationX: -img.extent.minX, y: -img.extent.minY))
+        }
+        let p = LookGeometry.placement(sourceW: sw, sourceH: sh, in: r, look: look, mode: mode)
+        let drawn = img.transformed(by: CGAffineTransform(scaleX: p.scaleX, y: p.scaleY))
+            .transformed(by: CGAffineTransform(translationX: p.x, y: H - p.y - p.drawnH))
+        return drawn.cropped(to: clip)
+    }
+
+    /// v8.8: colour grading for one feed (brightness, contrast, saturation, gamma, hue, warmth, opacity).
+    func grade(_ image: CIImage, _ look: TileLook) -> CIImage {
+        var img = image
+        let ext = image.extent
+        if look.brightness != 0 || look.contrast != 1 || look.saturation != 1 {
+            img = img.applyingFilter("CIColorControls", parameters: [
+                kCIInputBrightnessKey: look.brightness, kCIInputContrastKey: look.contrast, kCIInputSaturationKey: look.saturation])
+        }
+        if look.gamma != 1 {
+            // Slider up = lighter mid-tones, like a photo editor: output = input ^ (1 / gamma).
+            img = img.applyingFilter("CIGammaAdjust", parameters: ["inputPower": 1 / look.gamma])
+        }
+        if look.hue != 0 {
+            img = img.applyingFilter("CIHueAdjust", parameters: [kCIInputAngleKey: look.hue * .pi / 180])
+        }
+        if look.warmth != 0, let f = CIFilter(name: "CITemperatureAndTint") {
+            f.setValue(img, forKey: kCIInputImageKey)
+            f.setValue(CIVector(x: 6500, y: 0), forKey: "inputNeutral")
+            f.setValue(CIVector(x: 6500 - look.warmth * 2500, y: 0), forKey: "inputTargetNeutral")
+            if let o = f.outputImage { img = o }
+        }
+        if look.opacity < 1 {
+            let a = look.opacity
+            img = img.applyingFilter("CIColorMatrix", parameters: [
+                "inputRVector": CIVector(x: a, y: 0, z: 0, w: 0), "inputGVector": CIVector(x: 0, y: a, z: 0, w: 0),
+                "inputBVector": CIVector(x: 0, y: 0, z: a, w: 0), "inputAVector": CIVector(x: 0, y: 0, z: 0, w: a)])
+        }
+        return img.cropped(to: ext)
     }
 
     /// Renders into a fresh IOSurface-backed buffer from the pool (what the virtual camera and preview get).
