@@ -28,5 +28,17 @@ public struct StudioModeState: Equatable {
         return true
     }
 
+    public mutating func setBRB(_ enabled: Bool) {
+        func update(_ scene: inout MixScene) {
+            var overlays = scene.overlays ?? MixOverlays()
+            var card = overlays.brbCard ?? MixOverlays.BRBCard()
+            card.enabled = enabled ? true : nil
+            overlays.brbCard = card
+            scene.overlays = overlays
+        }
+        update(&liveScene)
+        update(&draftScene)
+    }
+
     public mutating func discardDraft() { draftScene = liveScene }
 }

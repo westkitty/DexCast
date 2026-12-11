@@ -341,6 +341,23 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     }
 
     private var zoomOutputItem: NSMenuItem?
+    private var brbItem: NSMenuItem?
+
+    @objc private func editOverlays() {
+        guard let window else { return }
+        OverlaySheet().show(in: window, overlays: scene.overlays) { [weak self] value in
+            guard let self else { return }
+            var overlays = value
+            overlays.brbCard?.enabled = self.scene.overlays?.brbCard?.enabled
+            self.scene.overlays = overlays
+            self.applyScene()
+        }
+    }
+
+    @objc private func toggleBRB() {
+        studio.setBRB(studio.liveScene.overlays?.brbCard?.enabled != true)
+        applyScene()
+    }
     @objc private func toggleZoomOutput() { setZoomOutput(!zoomOutput) }
 
     // MARK: window
@@ -665,6 +682,8 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
 
     private func syncControls() {
         updateStudioControls()
+        brbItem?.state = studio.liveScene.overlays?.brbCard?.enabled == true ? .on : .off
+        overlay.showsBRB = scene.overlays?.brbCard?.enabled == true
         layoutPicker.selectItem(at: MixLayout.allCases.firstIndex(of: scene.layout) ?? 0)
         cornerPicker.selectedSegment = PipCorner.allCases.firstIndex(of: scene.corner) ?? 3
         cornerPicker.isEnabled = scene.layout == .pip
@@ -711,6 +730,7 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     /// v8.5: plain words for what Zoom gets right now, e.g. "Picture-in-picture — SM-G996U, SM-X910".
     private func receiving() -> String {
         let scene = studio.liveScene
+        if scene.overlays?.brbCard?.enabled == true { return "Be right back" }
         let names = scene.visible().compactMap { $0 }.map { id -> String in
             let l = choices.first { $0.id == id }?.label ?? id
             return l.replacingOccurrences(of: "Android: ", with: "").replacingOccurrences(of: "Mac: ", with: "")
@@ -1132,11 +1152,16 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         let outputItem = item("Pause Zoom output", #selector(toggleZoomOutput), target: self)
         outputItem.toolTip = "Pause or resume sending the mixer picture to Zoom"
         zoomOutputItem = outputItem
+        let editOverlaysItem = item("Overlays & BRB…", #selector(editOverlays), target: self)
+        editOverlaysItem.toolTip = "Edit the lower third, watermark, and Be Right Back card"
+        let brb = item("Be Right Back", #selector(toggleBRB), "b", [.command, .option], target: self)
+        brb.toolTip = "Cover or restore the live picture while cameras stay connected"
+        brbItem = brb
         top("Studio", [
             item("Studio Mode", #selector(toggleStudio), "s", [.command, .shift], target: self),
             item("Go Live", #selector(goLive), "\r", [.command, .shift], target: self),
             item("Discard Draft", #selector(discardDraft), target: self),
-            .separator(), outputItem,
+            .separator(), editOverlaysItem, brb, outputItem,
         ])
         top("Tile", [
             item("Select Next Tile", #selector(selectNextTile), "]", target: self),
@@ -1694,7 +1719,12 @@ final class MixerEditOverlay: NSView {
         }
     }
 
+    var showsBRB = false {
+        didSet { needsDisplay = true }
+    }
+
     override func draw(_ dirtyRect: NSRect) {
+        guard !showsBRB else { return }
         drawEmptyHints()
         drawHoldBadges()
         drawSelection()
@@ -1912,6 +1942,24 @@ enum MixerSelfTest {
                 check("match color moves rendered pixels toward the main camera", abs(got - 135) < 50, "got \(got), started at 65")
             } else { check("match color renders", false) }
         } else { check("match color has camera statistics", false) }
+
+        var overlayScene = c
+        overlayScene.overlays = MixOverlays(lowerThird: .init(title: "DexCast", subtitle: "Lower third"))
+        e.setScene(overlayScene, now: 206)
+        if let lower = e.render(e.compose(now: 206) { frames[$0] }) {
+            let plate = pixel(lower, 54, 1020)
+            check("lower third composites over camera pixels", plate.r < 110 && plate.b > 15)
+            check("lower third leaves the middle of the camera visible", near(pixel(lower, 960, 540), red))
+        } else { check("lower third renders", false) }
+        overlayScene.overlays?.brbCard = .init(headline: "Be right back", enabled: true)
+        e.setScene(overlayScene, now: 207)
+        if let card = e.render(e.compose(now: 207) { frames[$0] }) {
+            let p = pixel(card, 100, 100)
+            check("Be Right Back covers the camera", p.r < 45 && p.b > 15)
+        } else { check("Be Right Back renders", false) }
+        overlayScene.overlays?.brbCard?.enabled = nil
+        e.setScene(overlayScene, now: 208)
+        expect("camera picture returns after Be Right Back", e.render(e.compose(now: 208) { frames[$0] }), [(960, 540, red)])
 
         // Throughput (2x2, all four inputs).
         let start = CACurrentMediaTime()

@@ -13,6 +13,7 @@ final class MixerEngine {
     let width = MixGeometry.outputWidth
     let height = MixGeometry.outputHeight
     private let ctx: CIContext
+    private lazy var overlays = MixerOverlays(width: width, height: height)
     private var pool: CVPixelBufferPool?
     private let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
     private(set) var scene = MixScene()
@@ -79,6 +80,7 @@ final class MixerEngine {
             case .diagonalA, .diagonalB: img = blendDiagonal(placed, over: img, sideA: tile.clip == .diagonalA)
             }
         }
+        img = overlays.composite(scene.overlays, over: img)
         if let from = fadeFrom {
             let p = MixGeometry.fadeProgress(elapsed: now - fadeStart)
             if p >= 1 {

@@ -291,6 +291,7 @@ public struct MixScene: Equatable, Codable {
     public var params: [String: MixParams] = [:]
     /// v8.8: per-slot zoom / pan / colour / transform (missing = normal). Optional so older scenes load unchanged.
     public var looks: [Int: TileLook]? = nil
+    public var overlays: MixOverlays? = nil
 
     public var currentParams: MixParams {
         get { params[layout.rawValue] ?? MixParams() }
@@ -313,6 +314,7 @@ public struct MixScene: Equatable, Codable {
         emptyTiles = try? c.decodeIfPresent([Int].self, forKey: .emptyTiles)
         params = (try? c.decodeIfPresent([String: MixParams].self, forKey: .params)) ?? [:]
         looks = try? c.decodeIfPresent([Int: TileLook].self, forKey: .looks)
+        overlays = try? c.decodeIfPresent(MixOverlays.self, forKey: .overlays)
     }
 
     /// Slot indexes shown, in tile order: the main first for main-based layouts, then the other filled
