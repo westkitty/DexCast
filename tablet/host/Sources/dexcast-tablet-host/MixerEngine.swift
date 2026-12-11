@@ -41,8 +41,9 @@ final class MixerEngine {
     }
 
     /// New layout/slots/program. Fades from the frame on air when the scene's transition is Fade.
-    func setScene(_ next: MixScene, now: CFTimeInterval) {
-        if scene.shouldFade(to: next), let last = lastRendered {
+    func setScene(_ next: MixScene, now: CFTimeInterval, take: Bool = false) {
+        let fade = take ? next.transition == .fade && scene != next : scene.shouldFade(to: next)
+        if fade, let last = lastRendered {
             fadeFrom = last
             fadeStart = now
         } else if next.transition == .cut {

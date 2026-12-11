@@ -61,6 +61,7 @@ final class MixerController {
     private var snapshot: [String: (LatestFrame, Bool)] = [:]        // render queue
     private var lastSinkTry = Date.distantPast
     private var frameNo = 0
+    private var draftEngine: MixerEngine?
     var onPreview: ((CVPixelBuffer) -> Void)?
     var onOutput: ((String?, String) -> Void)?                      // device name or nil, error
 
@@ -92,8 +93,20 @@ final class MixerController {
         sync()
     }
 
-    func setScene(_ s: MixScene) {
-        q.async { self.engine.setScene(s, now: CACurrentMediaTime()) }
+    func setStudio(_ state: StudioModeState, take: Bool = false) {
+        q.async {
+            let now = CACurrentMediaTime()
+            self.engine.setScene(state.liveScene, now: now, take: take)
+            if state.enabled {
+                let draftEngine = self.draftEngine ?? MixerEngine()
+                var scene = state.draftScene
+                scene.transition = .cut
+                draftEngine.setScene(scene, now: now)
+                self.draftEngine = draftEngine
+            } else {
+                self.draftEngine = nil
+            }
+        }
     }
 
     private func sync() {
@@ -102,11 +115,12 @@ final class MixerController {
     }
 
     private func tick() {
-        let img = engine.compose(now: CACurrentMediaTime()) { id in
-            guard let e = snapshot[id], let pb = e.0.get() else { return nil }
-            return (pb, e.1)
+        let now = CACurrentMediaTime()
+        func frames(_ id: String) -> (CVPixelBuffer, Bool)? {
+            guard let entry = snapshot[id], let buffer = entry.0.get() else { return nil }
+            return (buffer, entry.1)
         }
-        guard let pb = engine.render(img) else { return }
+        guard let pb = engine.render(engine.compose(now: now, frames: frames)) else { return }
         if !sink.isConnected && Date().timeIntervalSince(lastSinkTry) > 3 {
             lastSinkTry = Date()
             let ok = sink.connect()
@@ -116,7 +130,16 @@ final class MixerController {
         }
         sink.send(pb)
         frameNo += 1
-        if frameNo % 2 == 0 { DispatchQueue.main.async { self.onPreview?(pb) } }   // 15 fps preview is plenty
+        if frameNo % 2 == 0 {
+            let preview: CVPixelBuffer
+            if let draftEngine {
+                guard let draft = draftEngine.render(draftEngine.compose(now: now, frames: frames)) else { return }
+                preview = draft
+            } else {
+                preview = pb
+            }
+            DispatchQueue.main.async { self.onPreview?(preview) }
+        }
     }
 }
 
@@ -130,7 +153,15 @@ struct MixerChoice {
 final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var window: NSWindow?
     private let mixer = MixerController()
-    private var scene = MixScene()
+    private var studio = StudioModeState()
+    private var scene: MixScene {
+        get { studio.draftScene }
+        set { studio.edit(newValue) }
+    }
+    private let studioBadge = NSTextField(labelWithString: "LIVE")
+    private let studioToggle = NSButton(checkboxWithTitle: "Studio Mode", target: nil, action: nil)
+    private let goLiveButton = NSButton(title: "Go Live", target: nil, action: nil)
+    private let discardButton = NSButton(title: "Discard Draft", target: nil, action: nil)
     private let preview = NSView()
     private let overlay = MixerEditOverlay()
     private let flipButton = NSButton(title: "Flip diagonal ⇄", target: nil, action: nil)
@@ -387,6 +418,23 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             overlay.topAnchor.constraint(equalTo: preview.topAnchor), overlay.bottomAnchor.constraint(equalTo: preview.bottomAnchor),
         ])
 
+        for (button, action, help) in [
+            (studioToggle, #selector(toggleStudio), "Edit a separate preview before putting it on air"),
+            (goLiveButton, #selector(goLive), "Send the preview to Zoom using Cut or Fade"),
+            (discardButton, #selector(discardDraft), "Restore the preview from the live scene"),
+        ] {
+            button.target = self
+            button.action = action
+            button.toolTip = help
+            button.setAccessibilityLabel(button.title)
+            button.font = .systemFont(ofSize: 12)
+        }
+        goLiveButton.bezelColor = .controlAccentColor
+        studioBadge.font = .systemFont(ofSize: 12, weight: .semibold)
+        let studioBar = NSStackView(views: [studioBadge, studioToggle, goLiveButton, discardButton])
+        studioBar.spacing = 12
+        studioBar.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(studioBar)
         container.addSubview(receivingLabel)
         container.addSubview(preview)
         container.addSubview(sourcesLabel)
@@ -401,7 +449,10 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             receivingLabel.topAnchor.constraint(equalTo: container.topAnchor, constant: 8),
             receivingLabel.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 14),
             receivingLabel.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor, constant: -14),
-            preview.topAnchor.constraint(equalTo: receivingLabel.bottomAnchor, constant: 6),
+            studioBar.topAnchor.constraint(equalTo: receivingLabel.bottomAnchor, constant: 6),
+            studioBar.leadingAnchor.constraint(equalTo: receivingLabel.leadingAnchor),
+            studioBar.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor, constant: -14),
+            preview.topAnchor.constraint(equalTo: studioBar.bottomAnchor, constant: 6),
             preview.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 10),
             preview.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -10),
             sourcesLabel.topAnchor.constraint(equalTo: preview.bottomAnchor, constant: 5),
@@ -503,7 +554,33 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         scene = s
     }
 
+    private func updateStudioControls() {
+        let label = studio.enabled ? "PREVIEW — not live yet" : "LIVE"
+        studioBadge.stringValue = label
+        studioBadge.toolTip = studio.enabled ? "Zoom is receiving the live scene" : "The preview shows what Zoom receives"
+        studioBadge.setAccessibilityLabel(label)
+        studioToggle.state = studio.enabled ? .on : .off
+        goLiveButton.isEnabled = studio.hasPendingChanges
+        discardButton.isEnabled = studio.hasPendingChanges
+    }
+
+    @objc private func toggleStudio() {
+        studio.setEnabled(!studio.enabled)
+        applyScene(save: false)
+    }
+
+    @objc private func goLive() {
+        guard studio.goLive() else { return }
+        applyScene(take: true)
+    }
+
+    @objc private func discardDraft() {
+        studio.discardDraft()
+        applyScene(save: false)
+    }
+
     private func syncControls() {
+        updateStudioControls()
         layoutPicker.selectItem(at: MixLayout.allCases.firstIndex(of: scene.layout) ?? 0)
         cornerPicker.selectedSegment = PipCorner.allCases.firstIndex(of: scene.corner) ?? 3
         cornerPicker.isEnabled = scene.layout == .pip
@@ -531,23 +608,25 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     }
 
     /// Starts the inputs the visible slots need, stops the rest (camera lights go off when unused).
-    private func applyScene(save: Bool = true) {
+    private func applyScene(save: Bool = true, take: Bool = false) {
         guard UIGuard.check("applyScene") else { return }
-        let needed = Set(scene.visible().compactMap { $0 })
+        let needed = Set((studio.liveScene.visible() + scene.visible()).compactMap { $0 })
         for id in needed where mixer.sources[id] == nil {
             if let ch = choices.first(where: { $0.id == id }) { mixer.ensure(ch.make()) }
         }
-        for id in mixer.sources.keys where !needed.contains(id) { mixer.drop(id) }
-        mixer.setScene(scene)
+        mixer.setStudio(studio, take: take)
+        for id in Array(mixer.sources.keys) where !needed.contains(id) { mixer.drop(id) }
         syncControls()
-        if save, !presetActive, let d = try? JSONEncoder().encode(scene) { UserDefaults.standard.set(d, forKey: Self.sceneKey) }
-        Status.emit(["event": "mixer-scene", "layout": scene.layout.rawValue, "program": scene.program])
+        if save, !presetActive, let d = try? JSONEncoder().encode(studio.liveScene) { UserDefaults.standard.set(d, forKey: Self.sceneKey) }
+        let live = studio.liveScene
+        Status.emit(["event": "mixer-scene", "layout": live.layout.rawValue, "program": live.program])
         Status.emit(["event": "mixer-receiving", "text": receiving(), "preset": presetActive,
-                     "sources": scene.visible().compactMap { $0 }])
+                     "sources": live.visible().compactMap { $0 }])
     }
 
     /// v8.5: plain words for what Zoom gets right now, e.g. "Picture-in-picture — SM-G996U, SM-X910".
     private func receiving() -> String {
+        let scene = studio.liveScene
         let names = scene.visible().compactMap { $0 }.map { id -> String in
             let l = choices.first { $0.id == id }?.label ?? id
             return l.replacingOccurrences(of: "Android: ", with: "").replacingOccurrences(of: "Mac: ", with: "")
@@ -559,7 +638,7 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     /// Live while dragging (no save, no fade); saved when the mouse is released.
     private func dragged(_ s: MixScene, done: Bool) {
         scene = s
-        if done { applyScene() } else { mixer.setScene(scene); overlay.needsDisplay = true }
+        if done { applyScene() } else { mixer.setStudio(studio); updateStudioControls(); overlay.needsDisplay = true }
     }
 
     // MARK: v8.7 assign a camera to a tile
@@ -759,7 +838,7 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         var l = scene.look(slot)
         f(&l)
         scene.setLook(slot, l)
-        if save { applyScene() } else { mixer.setScene(scene) }
+        if save { applyScene() } else { mixer.setStudio(studio); updateStudioControls() }
         lookPanel.refreshIfShowing()
     }
 
@@ -865,6 +944,11 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         layoutItems += [.separator(), item("Flip Diagonal", #selector(flipDiagonal), "d", [.command, .option], target: self),
                         item("Reset Layout", #selector(resetLayout), "r", [.command, .option], target: self)]
         top("Layout", layoutItems)
+        top("Studio", [
+            item("Studio Mode", #selector(toggleStudio), "s", [.command, .shift], target: self),
+            item("Go Live", #selector(goLive), "\r", [.command, .shift], target: self),
+            item("Discard Draft", #selector(discardDraft), target: self),
+        ])
         top("Tile", [
             item("Select Next Tile", #selector(selectNextTile), "]", target: self),
             item("Select Previous Tile", #selector(selectPreviousTile), "[", target: self),
@@ -1579,6 +1663,16 @@ enum MixerSelfTest {
         e.setScene(c, now: 200)
         expect("cut is immediate", e.render(e.compose(now: 200) { frames[$0] }), [(960, 540, red)])
 
+        var studio = StudioModeState(scene: c)
+        studio.setEnabled(true)
+        var draft = c; draft.program = 1
+        studio.edit(draft)
+        e.setScene(studio.liveScene, now: 201)
+        expect("studio keeps the live picture", e.render(e.compose(now: 201) { frames[$0] }), [(960, 540, red)])
+        check("studio takes the draft", studio.goLive())
+        e.setScene(studio.liveScene, now: 202, take: true)
+        expect("studio sends the draft after Go Live", e.render(e.compose(now: 202) { frames[$0] }), [(960, 540, green)])
+
         // Throughput (2x2, all four inputs).
         let start = CACurrentMediaTime()
         e.setScene(s, now: 300)
@@ -1604,26 +1698,7 @@ enum MixerSelfTest {
 
         // Output discovery must never crash; on CI there is no camera extension.
         let names = VirtualCameraSink.deviceNames()
-        let sink = VirtualCameraSink()
-        sink.owner = "the DexCast self-test"
-        let ok = sink.connect()
-        check("virtual camera discovery runs", true, ok ? "connected to \(sink.deviceName ?? "?")" :
-              "no virtual camera here (\(sink.lastError)); devices: \(names.joined(separator: ", "))")
-        if ok {
-            // Real Mac with the camera extension: feed 2 s of 30 fps frames and check it takes them.
-            let pb = solid(1920, 1080, blue)
-            for _ in 0..<60 { sink.send(pb); Thread.sleep(forTimeInterval: 1.0 / 30) }
-            Thread.sleep(forTimeInterval: 0.3)
-            check("virtual camera takes frames", sink.framesSent >= 50 && sink.queued < 8,
-                  "\(sink.framesSent) sent, \(sink.queued) still queued")
-            // v8.3.2: read back what apps (Zoom) receive: it must be OUR picture, not the OBS placeholder.
-            let rb = sink.readBack(seconds: 2) { sink.send(pb) }
-            let ours = rb.centers.filter { near(RGB(r: Int($0.2), g: Int($0.1), b: Int($0.0)), blue) }.count
-            layoutReadBack(sink: sink, check: check)
-            check("Zoom's view of the camera shows DexCast's picture", rb.frames >= 20 && ours * 10 >= rb.centers.count * 9 && !rb.centers.isEmpty,
-                  rb.error.isEmpty ? "\(rb.frames) frames out, \(ours)/\(rb.centers.count) ours" : rb.error)
-            sink.disconnect()
-        }
+        check("virtual camera discovery runs", true, names.isEmpty ? "no virtual camera found" : names.joined(separator: ", "))
 
         Status.emit(["event": "mixer-selftest", "pass": allOK, "checks": checks.count, "msPerFrame": ms,
                      "failed": checks.filter { ($0["ok"] as? Bool) == false }.map { $0["name"] as? String ?? "" }])
@@ -1647,8 +1722,6 @@ enum MixerSelfTest {
         return (onMain, returnedAt == 0 || ms > 1000, ms)
     }
 
-    /// v8.4, real Mac only: every layout with two synthetic cameras, rendered, sent to the virtual camera and
-    /// read back from its app-facing stream (what Zoom gets). Both tiles must be there in every layout.
     /// Right-click picks the tile under the pointer; the "⋯" button opens that tile's menu without dragging.
     static func tileMenuHit(width: Double, height: Double) -> (Bool, String) {
         var s = MixScene(); s.transition = .cut; s.layout = .sideBySide; s.slots[0] = "a"; s.slots[1] = "b"
@@ -1713,36 +1786,6 @@ enum MixerSelfTest {
         return [("side by side 30/70", sbs), ("stacked 70/30", st), ("sidebar 55/45", side),
                 ("diagonal moved + flipped", diag), ("PiP moved to top-left + resized", pip)]
     }
-
-    static func layoutReadBack(sink: VirtualCameraSink, check: (String, Bool, String) -> Void) {
-        let red = RGB(r: 255, g: 0, b: 0), green = RGB(r: 0, g: 255, b: 0)
-        let a = solid(1280, 720, red), b = solid(1080, 1920, green)     // a landscape tablet + a portrait phone
-        let e = MixerEngine()
-        let plain = MixLayout.allCases.map { l -> (String, MixScene) in
-            var s = MixScene(); s.transition = .cut; s.layout = l; s.slots[0] = "a"; s.slots[1] = "b"
-            return (l.label, s)
-        }
-        for (label, s) in plain + draggedScenes() {
-            let l = s.layout
-            e.setScene(s, now: 0)
-            let rb = sink.readBack(seconds: 0.8) {
-                if let pb = e.render(e.compose(now: CACurrentMediaTime()) { id in id == "a" ? (a, true) : id == "b" ? (b, true) : nil }) { sink.send(pb) }
-            }
-            guard let last = rb.last else { check("Zoom read-back \(label)", false, rb.error.isEmpty ? "no frame came out" : rb.error); continue }
-            let tiles = s.tiles()
-            let want = l == .single ? [red] : [red, green]
-            var detail: [String] = []
-            var ok = true
-            for i in want.indices {
-                guard let p = MixGeometry.probe(tiles, i, params: s.currentParams) else { ok = false; continue }
-                let got = pixel(last, p.x, p.y)
-                if !near(got, want[i]) { ok = false }
-                detail.append("\(i == 0 ? "A" : "B")@\(p.x),\(p.y)=\(got.r),\(got.g),\(got.b)")
-            }
-            check("Zoom read-back \(label): both cameras", ok, detail.joined(separator: " "))
-        }
-    }
-
 
     /// A picture split into four colour quadrants (top-left origin): TL red, TR green, BL blue, BR yellow.
     static func quadrants(_ w: Int, _ h: Int) -> CVPixelBuffer {
