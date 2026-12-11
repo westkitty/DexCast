@@ -62,3 +62,48 @@ public enum MixPanel {
         return digits
     }
 }
+
+/// v8.10: how a camera's status line reads at a glance (the colored dot in the status strip under the preview).
+public enum CameraStatusKind: Equatable {
+    case live, waiting, problem
+
+    public static func of(_ status: String) -> CameraStatusKind {
+        let s = status.lowercased()
+        for w in ["couldn't", "could not", "failed", "permission", "error", "refused", "lost", "stopped", "denied"] where s.contains(w) { return .problem }
+        for w in ["needs", "connecting", "not started", "waiting", "starting", "…", "..."] where s.contains(w) { return .waiting }
+        return .live
+    }
+}
+
+public extension MixPanel {
+    /// ⌘1 … ⌘9 for layouts 1–9 and ⌘0 for layout 10 (the order of MixLayout.allCases).
+    static func layoutKey(_ index: Int) -> String? {
+        guard index >= 0, index < 10 else { return nil }
+        return index == 9 ? "0" : String(index + 1)
+    }
+
+    /// The next (step 1) or previous (step -1) tile for keyboard selection, wrapping around; nil when no tiles.
+    static func step(from current: Int?, through slots: [Int], by step: Int) -> Int? {
+        guard !slots.isEmpty else { return nil }
+        guard let c = current, let i = slots.firstIndex(of: c) else { return step >= 0 ? slots.first : slots.last }
+        let n = slots.count
+        return slots[((i + step) % n + n) % n]
+    }
+}
+
+/// v8.10: per-group resets for the "Adjust this feed" panel.
+public extension TileLook {
+    mutating func resetCrop() { cropLeft = 0; cropRight = 0; cropTop = 0; cropBottom = 0 }
+}
+
+/// v8.10: how a slider value reads in the "Adjust this feed" panel.
+public enum LookReadout {
+    case percent, degrees, factor
+    public func text(_ v: Double) -> String {
+        switch self {
+        case .percent: return "\(Int((v * 100).rounded())) %"
+        case .degrees: return "\(Int(v.rounded()))°"
+        case .factor: return String(format: "%.2f", v)
+        }
+    }
+}

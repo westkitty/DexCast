@@ -1,4 +1,4 @@
-# DexCast — design notes (Impeccable `document`, 0.8.9)
+# DexCast — design notes (Impeccable `document`, 0.8.9; updated 0.8.10)
 
 Native first: AppKit (mixer) and SwiftUI (main window) use system colors (`labelColor`, `secondaryLabelColor`),
 system fonts and standard controls (pop-up buttons, segmented controls, NSMenu). Android uses the shared `BigUi`
@@ -26,3 +26,15 @@ Color, mixing and transform… (sliders) → Quick color → Transform → Hide 
 ## States
 Empty tile shows "Empty tile · Click ⋯ to pick a camera" in the preview only (Zoom still gets black).
 Disabled controls: Corner only for PiP; Flip diagonal only for Diagonal; empty slots can't be put on air.
+
+## 0.8.10 additions
+- Icons: SF Symbols via `Symbols.line` (video.fill, checkmark.circle.fill, exclamationmark.triangle.fill, circle.fill
+  dots), tinted with palette colors; plain text if a symbol is missing. No emoji in status lines.
+- Camera status sits on one line right under the preview: green dot = live, yellow = connecting / waiting,
+  orange = problem (`CameraStatusKind`). Full text in the tooltip.
+- Keyboard (menu bar): ⌘1…⌘9, ⌘0 layouts; ⌥⌘D flip diagonal; ⌥⌘R reset layout; ⌘] / ⌘[ select tile (accent outline in
+  the preview only); ⌘K tile ⋯ menu; ⌘E Adjust this feed; ⌥⌘M make main; ⌘= / ⌘- zoom; ⌥⌘0 reset zoom; Edit menu
+  (⌘V in the pairing box). No ⌘Q (quitting would stop the Zoom camera).
+- ⋯ button 28 pt with a 5 pt click margin.
+- Adjust this feed: groups Color and mixing / Framing and rotation / Position and zoom / Crop, each with a reset;
+  ↺ per slider; tabular-digit readouts (%, °, gamma as 1.00); framing uses the same 4-choice list as the ⋯ menu.

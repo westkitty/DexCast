@@ -169,6 +169,7 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             var list = savedAndroid()
             if !list.contains(name) { list.append(name); UserDefaults.standard.set(list, forKey: Self.androidKey) }
         }
+        NSApp.mainMenu = makeMainMenu()
         if !headless { buildWindow() }
         browseAndroid()
         rebuildChoices()
@@ -239,7 +240,7 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
                               styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         self.window = window
         window.isReleasedWhenClosed = false
-        window.title = "DexCast Webcam Mixer 0.8.9"
+        window.title = "DexCast Webcam Mixer 0.8.10"
         window.delegate = self
         window.minSize = NSSize(width: MixWindowFit.minW, height: MixWindowFit.minH)
         window.collectionBehavior.insert(.moveToActiveSpace)
@@ -262,6 +263,7 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         • Drag a picture to move it. Scroll or pinch to zoom. Double-click to reset.
         • Hold ⌥ Option and drag to move a picture-in-picture window. Drag its edges to resize.
         • Click ⋯ or right-click a tile to pick its camera, color, framing, crop and more.
+        • Keyboard: ⌘1 … ⌘0 pick a layout, ⌘] picks the next tile, ⌘K opens its ⋯ menu.
         """)
         hint.font = .systemFont(ofSize: 12)
         hint.textColor = .secondaryLabelColor
@@ -278,7 +280,7 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         root.addArrangedSubview(row([flipButton, resetButton]))
         root.addArrangedSubview(row([label("Main / on air"), programPicker]))
         root.addArrangedSubview(hint)
-        layoutPicker.setAccessibilityLabel("Layout"); layoutPicker.toolTip = "Pick one of the ten layouts"
+        layoutPicker.setAccessibilityLabel("Layout"); layoutPicker.toolTip = "Pick one of the ten layouts (⌘1 … ⌘9, ⌘0)"
         cornerPicker.setAccessibilityLabel("Picture-in-picture corner")
         for (k, name) in ["top left", "top right", "bottom left", "bottom right"].enumerated() where k < cornerPicker.segmentCount {
             cornerPicker.setToolTip("Small windows in the \(name) corner", forSegment: k)
@@ -322,11 +324,16 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
 
         outputLabel.font = .systemFont(ofSize: 12, weight: .semibold)
         outputLabel.preferredMaxLayoutWidth = 700
+        // v8.10: per-camera status sits right under the preview (one line, colored dots), not at the bottom of the scroll.
         sourcesLabel.font = .systemFont(ofSize: 12)
         sourcesLabel.textColor = .secondaryLabelColor
-        sourcesLabel.preferredMaxLayoutWidth = 700
+        sourcesLabel.lineBreakMode = .byTruncatingTail
+        sourcesLabel.maximumNumberOfLines = 1
+        sourcesLabel.cell?.wraps = false
+        sourcesLabel.translatesAutoresizingMaskIntoConstraints = false
+        sourcesLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        sourcesLabel.setAccessibilityLabel("Camera status")
         root.addArrangedSubview(outputLabel)
-        root.addArrangedSubview(sourcesLabel)
 
         let scroll = NSScrollView()
         scroll.translatesAutoresizingMaskIntoConstraints = false
@@ -363,6 +370,12 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         overlay.sourceSize = { [weak self] slot in self?.sourceSize(slot: slot) }
         lookPanel.look = { [weak self] slot in self?.scene.look(slot) ?? TileLook() }
         lookPanel.apply = { [weak self] slot, l in self?.scene.setLook(slot, l); self?.applyScene() }
+        lookPanel.framing = { [weak self] slot in self?.scene.framing[slot] }
+        lookPanel.setFraming = { [weak self] slot, c in
+            guard let self = self else { return }
+            c.apply(to: &self.scene, slot: slot)
+            self.applyScene()
+        }
         lookPanel.title = { [weak self] slot in
             guard let self = self else { return "Tile" }
             let id = self.scene.slots[safe: slot] ?? nil
@@ -376,6 +389,7 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
 
         container.addSubview(receivingLabel)
         container.addSubview(preview)
+        container.addSubview(sourcesLabel)
         container.addSubview(scroll)
         let docH = max(root.fittingSize.height, 120)
         let prefer = scroll.heightAnchor.constraint(equalToConstant: min(docH, 330))
@@ -390,7 +404,10 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             preview.topAnchor.constraint(equalTo: receivingLabel.bottomAnchor, constant: 6),
             preview.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 10),
             preview.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -10),
-            scroll.topAnchor.constraint(equalTo: preview.bottomAnchor, constant: 6),
+            sourcesLabel.topAnchor.constraint(equalTo: preview.bottomAnchor, constant: 5),
+            sourcesLabel.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 14),
+            sourcesLabel.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor, constant: -14),
+            scroll.topAnchor.constraint(equalTo: sourcesLabel.bottomAnchor, constant: 4),
             scroll.leadingAnchor.constraint(equalTo: container.leadingAnchor),
             scroll.trailingAnchor.constraint(equalTo: container.trailingAnchor),
             scroll.bottomAnchor.constraint(equalTo: container.bottomAnchor),
@@ -502,7 +519,8 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         flipButton.isEnabled = scene.layout == .diagonal
         resetButton.isEnabled = !scene.currentParams.isEmpty
         overlay.needsDisplay = true
-        receivingLabel.stringValue = "📺 Zoom receives: " + receiving()
+        receivingLabel.attributedStringValue = Symbols.line("video.fill", .controlAccentColor, "Zoom receives: " + receiving(),
+                                                            font: .systemFont(ofSize: 13, weight: .semibold))
         overlay.emptySlots = Set(TileAssign.tiles(scene).filter { scene.slots[$0.slot] == nil }.map { $0.slot })
         overlay.needsDisplay = true
         for (i, p) in slotPopups.enumerated() {
@@ -815,6 +833,109 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
 
     @objc private func addEmptyTileAction(_ item: NSMenuItem) { TileAssign.addEmptyTile(&scene); applyScene() }
 
+    // MARK: v8.10 keyboard: menu bar with layout shortcuts and tile commands
+
+    /// The menu bar. ⌘1…⌘9 and ⌘0 pick the ten layouts; ⌘] / ⌘[ pick a tile; ⌘K opens its ⋯ menu.
+    /// There is an Edit menu so ⌘V works in the pairing-code box. No ⌘Q: quitting would turn the Zoom camera off.
+    func makeMainMenu() -> NSMenu {
+        let bar = NSMenu()
+        func top(_ title: String, _ items: [NSMenuItem]) {
+            let m = NSMenu(title: title)
+            items.forEach { m.addItem($0) }
+            let i = NSMenuItem(title: title, action: nil, keyEquivalent: ""); i.submenu = m; bar.addItem(i)
+        }
+        func item(_ t: String, _ a: Selector?, _ k: String = "", _ mods: NSEvent.ModifierFlags = [.command], target: AnyObject? = nil) -> NSMenuItem {
+            let i = NSMenuItem(title: t, action: a, keyEquivalent: k); i.keyEquivalentModifierMask = mods; i.target = target; return i
+        }
+        top("Webcam Mixer", [
+            item("Hide Webcam Mixer", #selector(NSApplication.hide(_:)), "h"),
+            .separator(),
+            item("Close Window (the mix keeps running)", #selector(NSWindow.performClose(_:)), "w"),
+            item("Quit Mixer (turns the Zoom camera off)", #selector(NSApplication.terminate(_:)), ""),
+        ])
+        top("Edit", [
+            item("Undo", Selector(("undo:")), "z"), item("Redo", Selector(("redo:")), "z", [.command, .shift]), .separator(),
+            item("Cut", #selector(NSText.cut(_:)), "x"), item("Copy", #selector(NSText.copy(_:)), "c"),
+            item("Paste", #selector(NSText.paste(_:)), "v"), item("Select All", #selector(NSText.selectAll(_:)), "a"),
+        ])
+        var layoutItems: [NSMenuItem] = []
+        for (n, l) in MixLayout.allCases.enumerated() {
+            let i = item(l.label, #selector(pickLayout(_:)), MixPanel.layoutKey(n) ?? "", target: self); i.tag = n; layoutItems.append(i)
+        }
+        layoutItems += [.separator(), item("Flip Diagonal", #selector(flipDiagonal), "d", [.command, .option], target: self),
+                        item("Reset Layout", #selector(resetLayout), "r", [.command, .option], target: self)]
+        top("Layout", layoutItems)
+        top("Tile", [
+            item("Select Next Tile", #selector(selectNextTile), "]", target: self),
+            item("Select Previous Tile", #selector(selectPreviousTile), "[", target: self),
+            .separator(),
+            item("Open Tile Menu (⋯)", #selector(openTileMenuFromKeyboard), "k", target: self),
+            item("Adjust This Feed… (sliders)", #selector(adjustSelectedFeed), "e", target: self),
+            item("Make Main / On Air", #selector(makeSelectedMain), "m", [.command, .option], target: self),
+            .separator(),
+            item("Zoom In", #selector(zoomSelectedIn), "=", target: self),
+            item("Zoom Out", #selector(zoomSelectedOut), "-", target: self),
+            item("Reset Zoom and Position", #selector(resetSelectedZoom), "0", [.command, .option], target: self),
+        ])
+        let win = NSMenu(title: "Window")
+        win.addItem(item("Minimize", #selector(NSWindow.performMiniaturize(_:)), "m"))
+        let wi = NSMenuItem(title: "Window", action: nil, keyEquivalent: ""); wi.submenu = win; bar.addItem(wi)
+        NSApp.windowsMenu = win
+        return bar
+    }
+
+    /// The tile keyboard commands act on: the one picked with ⌘] / ⌘[, else the main tile, else the first.
+    private var activeSlot: Int? {
+        let shown = TileAssign.tiles(scene).map { $0.slot }
+        if let s = overlay.selectedSlot, shown.contains(s) { return s }
+        if shown.contains(scene.program) { return scene.program }
+        return shown.first
+    }
+
+    private func announce(_ slot: Int) {
+        var name = "empty"
+        if let id = scene.slots[safe: slot] ?? nil { name = sourceTitle(id, choices.first(where: { $0.id == id })?.label ?? id) }
+        let text = "Tile \(Self.slotNames[safe: slot] ?? "?"): " + name
+        overlay.showBadge(slot: slot, text: text)
+        overlay.setAccessibilityValue(text)
+        NSAccessibility.post(element: overlay, notification: .valueChanged)
+    }
+
+    @objc private func pickLayout(_ item: NSMenuItem) {
+        guard MixLayout.allCases.indices.contains(item.tag) else { return }
+        scene.layout = MixLayout.allCases[item.tag]
+        applyScene()
+    }
+    private func stepTile(_ by: Int) {
+        guard let s = MixPanel.step(from: overlay.selectedSlot, through: TileAssign.tiles(scene).map { $0.slot }, by: by) else { NSSound.beep(); return }
+        overlay.selectedSlot = s
+        announce(s)
+    }
+    @objc private func selectNextTile() { stepTile(1) }
+    @objc private func selectPreviousTile() { stepTile(-1) }
+    @objc private func openTileMenuFromKeyboard() {
+        guard let slot = activeSlot, let ref = TileAssign.tiles(scene).first(where: { $0.slot == slot }) else { NSSound.beep(); return }
+        overlay.selectedSlot = slot
+        let b = TileAssign.button(ref, in: scene), c = overlay.map.point(x: b.x, y: b.y)
+        showTileMenu(slot: slot, at: NSPoint(x: c.x, y: c.y))
+    }
+    @objc private func adjustSelectedFeed() {
+        guard let slot = activeSlot, scene.slots[safe: slot] ?? nil != nil else { NSSound.beep(); return }
+        lookPanel.show(slot: slot, near: window)
+    }
+    @objc private func makeSelectedMain() {
+        guard let slot = activeSlot else { return }
+        TileAssign.makeMain(&scene, slot: slot)
+        applyScene()
+    }
+    private func zoomSelected(_ f: Double) {
+        guard let slot = activeSlot, scene.slots[safe: slot] ?? nil != nil, let r = tileRect(slot: slot) else { NSSound.beep(); return }
+        zoomTile(slot: slot, factor: f, x: r.midX, y: r.midY, done: true)
+    }
+    @objc private func zoomSelectedIn() { zoomSelected(1.25) }
+    @objc private func zoomSelectedOut() { zoomSelected(0.8) }
+    @objc private func resetSelectedZoom() { if let s = activeSlot { resetZoom(slot: s) } }
+
     @objc private func flipDiagonal() { MixEdit.flipDiagonal(&scene); applyScene() }
     @objc private func resetLayout() { scene.resetLayout(); applyScene() }
 
@@ -958,25 +1079,38 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
 
     private func showOutput(_ name: String?, _ err: String) {
         guard UIGuard.check("showOutput") else { return }
+        let font = NSFont.systemFont(ofSize: 12, weight: .semibold)
         if let n = name {
-            outputLabel.stringValue = "✅ Output camera: “\(n)”. In Zoom, Brave Talk or Jitsi choose “\(n)” as the camera."
-            outputLabel.textColor = .systemGreen
+            outputLabel.attributedStringValue = Symbols.line("checkmark.circle.fill", .systemGreen,
+                "Output camera: “\(n)”. In Zoom, Brave Talk or Jitsi choose “\(n)” as the camera.", font: font, textColor: .systemGreen)
         } else if err == "no-virtual-camera" {
-            outputLabel.stringValue = """
-            ⚠️ No virtual camera on this Mac yet, so only this preview shows the mix. One-time setup (free): \
+            outputLabel.attributedStringValue = Symbols.line("exclamationmark.triangle.fill", .systemOrange, """
+            No virtual camera on this Mac yet, so only this preview shows the mix. One-time setup (free): \
             install OBS Studio, open it, click “Start Virtual Camera”, allow it in System Settings → General → \
             Login Items & Extensions → Camera Extensions, then stop it and quit OBS. DexCast finds it by itself (OBS doesn't need to run).
-            """
-            outputLabel.textColor = .systemOrange
+            """, font: font, textColor: .systemOrange)
         } else {
-            outputLabel.stringValue = "⚠️ Output: \(err)"
-            outputLabel.textColor = .systemOrange
+            outputLabel.attributedStringValue = Symbols.line("exclamationmark.triangle.fill", .systemOrange, "Output: \(err)", font: font, textColor: .systemOrange)
         }
     }
 
     private func refreshSources() {
-        let lines = mixer.sources.values.sorted { $0.name < $1.name }.map { "• \($0.name): \($0.status)" }
-        sourcesLabel.stringValue = lines.isEmpty ? "No camera in use yet. Click ⋯ on a tile to pick one." : lines.joined(separator: "\n")
+        let list = mixer.sources.values.sorted { $0.name < $1.name }
+        guard !list.isEmpty else {
+            sourcesLabel.attributedStringValue = Symbols.line("video.slash", .secondaryLabelColor, "No camera in use yet. Click ⋯ on a tile to pick one.",
+                                                              font: .systemFont(ofSize: 12), textColor: .secondaryLabelColor)
+            sourcesLabel.toolTip = nil
+            return
+        }
+        let out = NSMutableAttributedString()
+        for (n, src) in list.enumerated() {
+            let color: NSColor
+            switch CameraStatusKind.of(src.status) { case .live: color = .systemGreen; case .waiting: color = .systemYellow; case .problem: color = .systemOrange }
+            if n > 0 { out.append(NSAttributedString(string: "    ")) }
+            out.append(Symbols.line("circle.fill", color, "\(src.name): \(src.status)", font: .systemFont(ofSize: 12), textColor: .secondaryLabelColor, symbolScale: 0.6))
+        }
+        sourcesLabel.attributedStringValue = out
+        sourcesLabel.toolTip = list.map { "\($0.name): \($0.status)" }.joined(separator: "\n")
     }
 }
 
@@ -1000,7 +1134,7 @@ final class MixerEditOverlay: NSView {
     var emptySlots: Set<Int> = []
     private var hoverTile: MixTileRef?
     private var buttonDown: Int?
-    static let buttonPoints = 22.0
+    static let buttonPoints = 28.0      // v8.10: was 22; the click area reaches a few points past the circle
     /// v8.8: drag the picture inside a tile to move it; scroll / pinch to zoom it. (slot, start point in output px)
     private var panSlot: Int?
     private var panStart = (x: 0.0, y: 0.0)
@@ -1034,7 +1168,7 @@ final class MixerEditOverlay: NSView {
         guard m.contains(x: Double(p.x), y: Double(p.y)) else { return nil }
         let hit = TileAssign.tiles(scene()).filter { ref in
             let b = TileAssign.button(ref, in: scene()), c = m.point(x: b.x, y: b.y)
-            return hypot(Double(p.x) - c.x, Double(p.y) - c.y) <= Self.buttonPoints / 2 + 2
+            return hypot(Double(p.x) - c.x, Double(p.y) - c.y) <= Self.buttonPoints / 2 + 5
         }
         return hit.last                       // topmost tile's button
     }
@@ -1162,8 +1296,23 @@ final class MixerEditOverlay: NSView {
         onZoom?(ref.slot, factor, n.x * Double(MixGeometry.outputWidth), n.y * Double(MixGeometry.outputHeight), done)
     }
 
-    func showZoomBadge(slot: Int, zoom: Double) {
-        zoomBadge = (slot, "\(Int((zoom * 100).rounded())) %", Date().addingTimeInterval(1.2))
+    func showZoomBadge(slot: Int, zoom: Double) { showBadge(slot: slot, text: "\(Int((zoom * 100).rounded())) %") }
+
+    /// v8.10: tile picked with the keyboard (outlined in the preview only; Zoom never sees it). nil = none.
+    var selectedSlot: Int? { didSet { needsDisplay = true } }
+
+    private func drawSelection() {
+        guard dragging == nil, let slot = selectedSlot, let r = tileRect(slot, in: scene()) else { return }
+        let m = map
+        let W = Double(MixGeometry.outputWidth), H = Double(MixGeometry.outputHeight)
+        let a = m.point(x: r.x / W, y: r.y / H), b = m.point(x: (r.x + r.w) / W, y: (r.y + r.h) / H)
+        let rect = NSRect(x: CGFloat(a.x), y: CGFloat(a.y), width: CGFloat(b.x - a.x), height: CGFloat(b.y - a.y)).insetBy(dx: 2, dy: 2)
+        let path = NSBezierPath(rect: rect); path.lineWidth = 3
+        NSColor.controlAccentColor.setStroke(); path.stroke()
+    }
+
+    func showBadge(slot: Int, text: String) {
+        zoomBadge = (slot, text, Date().addingTimeInterval(1.2))
         needsDisplay = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.25) { [weak self] in
             if let b = self?.zoomBadge, b.until <= Date() { self?.zoomBadge = nil; self?.needsDisplay = true }
@@ -1189,7 +1338,7 @@ final class MixerEditOverlay: NSView {
     }
 
     private func local(_ e: NSEvent) -> NSPoint { convert(e.locationInWindow, from: nil) }
-    override func mouseDown(with e: NSEvent) { pointerDown(local(e), control: e.modifierFlags.contains(.control), moveTile: e.modifierFlags.contains(.option)) }
+    override func mouseDown(with e: NSEvent) { selectedSlot = nil; pointerDown(local(e), control: e.modifierFlags.contains(.control), moveTile: e.modifierFlags.contains(.option)) }
     override func rightMouseDown(with e: NSEvent) { pointerMenu(local(e)) }
     override func mouseDragged(with e: NSEvent) { pointerDragged(local(e)) }
     override func mouseMoved(with e: NSEvent) { pointerMoved(local(e)) }
@@ -1210,7 +1359,7 @@ final class MixerEditOverlay: NSView {
             NSColor.white.withAlphaComponent(0.85).setStroke(); circle.lineWidth = 1; circle.stroke()
             NSColor.white.setFill()
             for k in -1...1 {
-                let d = NSBezierPath(ovalIn: NSRect(x: CGFloat(c.x) + CGFloat(k) * 6 - 2, y: CGFloat(c.y) - 2, width: 4, height: 4)); d.fill()
+                let d = NSBezierPath(ovalIn: NSRect(x: CGFloat(c.x) + CGFloat(k) * 7 - 2.25, y: CGFloat(c.y) - 2.25, width: 4.5, height: 4.5)); d.fill()
             }
         }
     }
@@ -1245,6 +1394,7 @@ final class MixerEditOverlay: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         drawEmptyHints()
+        drawSelection()
         drawTileButtons()
         drawZoomBadge()
         guard let h = dragging ?? hover else { return }

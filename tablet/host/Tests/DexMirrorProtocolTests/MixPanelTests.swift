@@ -51,3 +51,52 @@ final class MixPanelTests: XCTestCase {
         XCTAssertNil(MixPanel.pairCode("١٢٣٤٥٦"), "only plain 0-9")
     }
 }
+
+final class MixPanelRound2Tests: XCTestCase {
+    func testCameraStatusKinds() {
+        XCTAssertEqual(CameraStatusKind.of("on"), .live)
+        XCTAssertEqual(CameraStatusKind.of("Streaming 1920×1080 30 fps"), .live)
+        XCTAssertEqual(CameraStatusKind.of("connecting…"), .waiting)
+        XCTAssertEqual(CameraStatusKind.of("not started"), .waiting)
+        XCTAssertEqual(CameraStatusKind.of("needs the pairing code shown on the phone/tablet"), .waiting)
+        XCTAssertEqual(CameraStatusKind.of("camera permission is off (System Settings → …)"), .problem)
+        XCTAssertEqual(CameraStatusKind.of("needs Screen Recording permission (System Settings)"), .problem)
+        XCTAssertEqual(CameraStatusKind.of("couldn't open FaceTime HD Camera"), .problem)
+        XCTAssertEqual(CameraStatusKind.of("stopped"), .problem)
+    }
+
+    func testLayoutKeysCoverAllTenLayoutsOnce() {
+        let keys = MixLayout.allCases.indices.compactMap { MixPanel.layoutKey($0) }
+        XCTAssertEqual(keys, ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"])
+        XCTAssertEqual(Set(keys).count, MixLayout.allCases.count)
+        XCTAssertNil(MixPanel.layoutKey(10))
+    }
+
+    func testTileStepWraps() {
+        let tiles = [0, 3, 5]
+        XCTAssertEqual(MixPanel.step(from: nil, through: tiles, by: 1), 0)
+        XCTAssertEqual(MixPanel.step(from: nil, through: tiles, by: -1), 5)
+        XCTAssertEqual(MixPanel.step(from: 0, through: tiles, by: 1), 3)
+        XCTAssertEqual(MixPanel.step(from: 5, through: tiles, by: 1), 0)
+        XCTAssertEqual(MixPanel.step(from: 0, through: tiles, by: -1), 5)
+        XCTAssertEqual(MixPanel.step(from: 7, through: tiles, by: 1), 0, "a slot that's no longer shown starts over")
+        XCTAssertNil(MixPanel.step(from: 0, through: [], by: 1))
+    }
+}
+
+final class LookPanelLogicTests: XCTestCase {
+    func testReadouts() {
+        XCTAssertEqual(LookReadout.percent.text(-0.155), "-16 %")
+        XCTAssertEqual(LookReadout.percent.text(1), "100 %")
+        XCTAssertEqual(LookReadout.degrees.text(-45.4), "-45°")
+        XCTAssertEqual(LookReadout.factor.text(1), "1.00")
+        XCTAssertEqual(LookReadout.factor.text(2.345), "2.35")
+    }
+
+    func testResetCropLeavesTheRest() {
+        var l = TileLook(); l.cropLeft = 0.2; l.cropBottom = 0.1; l.zoom = 2; l.brightness = 0.3
+        l.resetCrop()
+        XCTAssertFalse(l.hasCrop)
+        XCTAssertEqual(l.zoom, 2); XCTAssertEqual(l.brightness, 0.3)
+    }
+}
