@@ -100,3 +100,18 @@ final class LookPanelLogicTests: XCTestCase {
         XCTAssertEqual(l.zoom, 2); XCTAssertEqual(l.brightness, 0.3)
     }
 }
+
+final class DisplayFrameWireTests: XCTestCase {
+    func testFrameIsOptionalOnTheWire() throws {
+        let old = #"{"stream":1,"name":"LG","width":1920,"height":1080,"builtin":false}"#
+        let d = try JSONDecoder().decode(ControlMessage.Display.self, from: Data(old.utf8))
+        XCTAssertNil(d.frameX)
+        let enc = String(decoding: try JSONEncoder().encode(d), as: UTF8.self)
+        XCTAssertFalse(enc.contains("frame"), "older tablets see exactly the old fields")
+        let withFrame = ControlMessage.Display(stream: 1, name: "LG", width: 1920, height: 1080, builtin: false,
+                                               frameX: 1470, frameY: -200, frameW: 1920, frameH: 1080)
+        let back = try JSONDecoder().decode(ControlMessage.Display.self, from: try JSONEncoder().encode(withFrame))
+        XCTAssertEqual(back, withFrame)
+        XCTAssertEqual(back.frameX, 1470)
+    }
+}

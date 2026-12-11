@@ -240,7 +240,7 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
                               styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         self.window = window
         window.isReleasedWhenClosed = false
-        window.title = "DexCast Webcam Mixer 0.8.10"
+        window.title = "DexCast Webcam Mixer 0.8.11"
         window.delegate = self
         window.minSize = NSSize(width: MixWindowFit.minW, height: MixWindowFit.minH)
         window.collectionBehavior.insert(.moveToActiveSpace)

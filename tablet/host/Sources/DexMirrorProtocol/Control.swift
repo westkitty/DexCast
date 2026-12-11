@@ -97,8 +97,16 @@ public enum ControlMessage: Equatable {
         public var width: Int
         public var height: Int
         public var builtin: Bool
-        public init(stream: UInt8, name: String, width: Int, height: Int, builtin: Bool) {
+        /// v8.11: where the display sits in the Mac's arrangement (global points, top-left origin like CGDisplayBounds).
+        /// Optional, so older tablets and hosts keep working; the tablet uses it for "swipe toward the other screen".
+        public var frameX: Double?
+        public var frameY: Double?
+        public var frameW: Double?
+        public var frameH: Double?
+        public init(stream: UInt8, name: String, width: Int, height: Int, builtin: Bool,
+                    frameX: Double? = nil, frameY: Double? = nil, frameW: Double? = nil, frameH: Double? = nil) {
             self.stream = stream; self.name = name; self.width = width; self.height = height; self.builtin = builtin
+            self.frameX = frameX; self.frameY = frameY; self.frameW = frameW; self.frameH = frameH
         }
     }
 

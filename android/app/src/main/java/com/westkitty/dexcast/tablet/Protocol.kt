@@ -212,7 +212,9 @@ class StreamDeframer(private val lengthBytes: Int, private val maxMessage: Int =
     }
 }
 
-data class DisplayInfo(val stream: Int, val name: String, val width: Int, val height: Int, val builtin: Boolean)
+data class DisplayInfo(val stream: Int, val name: String, val width: Int, val height: Int, val builtin: Boolean,
+                       /** v8.11: place in the Mac's arrangement (global points); null from older hosts. */
+                       val frameX: Double? = null, val frameY: Double? = null, val frameW: Double? = null, val frameH: Double? = null)
 
 data class Welcome(
     val session: Long, val udpPort: Int, val tcpVideoPort: Int, val codec: String, val fps: Int,
@@ -252,7 +254,9 @@ object Control {
         val ds: JSONArray = w.getJSONArray("displays")
         val displays = (0 until ds.length()).map {
             val d = ds.getJSONObject(it)
-            DisplayInfo(d.getInt("stream"), d.getString("name"), d.getInt("width"), d.getInt("height"), d.getBoolean("builtin"))
+            fun opt(k: String): Double? = if (d.has(k) && !d.isNull(k)) d.getDouble(k) else null
+            DisplayInfo(d.getInt("stream"), d.getString("name"), d.getInt("width"), d.getInt("height"), d.getBoolean("builtin"),
+                opt("frameX"), opt("frameY"), opt("frameW"), opt("frameH"))
         }
         // The token is an unsigned 64-bit decimal string.
         val token = java.lang.Long.parseUnsignedLong(w.getString("session"))

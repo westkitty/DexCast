@@ -23,6 +23,7 @@ Tablet → Mac
 
 Mac → Tablet
 - `{"type":"welcome","welcome":{"session":"<uint64 decimal>","udpPort":47102,"tcpVideoPort":47101,"codec":"hevc","fps":60,"displays":[{"stream":0,"name":"…","width":2560,"height":1600,"builtin":true}]}}`
+  - v8.11: each display may also carry `frameX`, `frameY`, `frameW`, `frameH` (its place in the Mac arrangement, global points, top-left origin). Optional; the tablet uses them so a four-finger swipe goes toward the monitor on that side, and toggles between the two screens when they are missing.
 - `{"type":"reject","reason":"…"}` then close
 - `{"type":"pong","t":<echoed>,"host":<host µs>}`
 - `{"type":"state","mode":"single","stream":0}`

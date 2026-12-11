@@ -59,6 +59,11 @@ class MainActivity : Activity() {
     private val surfaces = arrayOfNulls<AspectSurfaceView>(2)
     private val surfaceReady = BooleanArray(2)
     private lateinit var overlay: TextView
+    /** v8.11: short pill at the top ("Display 2 · External (LG)") after a four-finger swipe, and the one-time tip. */
+    private lateinit var switchPill: TextView
+    private val monitorSwipe by lazy { MonitorSwipe(minTravelPx = dp(140).toFloat()) }
+    private var swipeTipShown = false
+    private val hidePill = Runnable { switchPill.animate().alpha(0f).setDuration(200).withEndAction { switchPill.visibility = View.GONE }.start() }
     private lateinit var controls: LinearLayout
     private lateinit var controlsScroller: View
     private lateinit var statusText: TextView
@@ -257,7 +262,8 @@ class MainActivity : Activity() {
             }
         })
         videoRow.setOnTouchListener { _, ev ->
-            if (controllingMac()) onControlTouch(ev) else onVideoTouch(ev, gestures)
+            // v8.11: a four-finger swipe switches Mac monitors in both touch modes, before anything reaches the Mac.
+            if (!onMonitorSwipe(ev, gestures)) { if (controllingMac()) onControlTouch(ev) else onVideoTouch(ev, gestures) }
             true
         }
         videoRow.setOnGenericMotionListener { _, ev -> onPenHover(ev) }
@@ -271,6 +277,19 @@ class MainActivity : Activity() {
             visibility = View.GONE
         }
         root.addView(overlay, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.START).apply { setMargins(dp(16), dp(16), 0, 0) })
+
+        switchPill = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            background = rounded(Color.argb(205, 16, 16, 20))
+            setPadding(dp(22), dp(12), dp(22), dp(12))
+            gravity = Gravity.CENTER
+            visibility = View.GONE
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        root.addView(switchPill, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply { setMargins(0, dp(24), 0, 0) })
 
         controls = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -363,7 +382,7 @@ class MainActivity : Activity() {
         form.addView(label("While mirroring, the blue DexCast pill opens the toolbar (drag it anywhere). With Touch: Control your finger is the Mac's mouse: " +
             "tap = click, drag = drag, hold = right-click, two fingers = scroll or pinch to zoom, two-finger tap = right-click, " +
             "three-finger swipe up = Mission Control, down = App Exposé, left/right = switch Spaces. The S Pen draws with pressure and tilt. " +
-            "With Touch: View: two-finger swipe = other screen, double-tap = both screens. Reconnects by itself if Wi-Fi drops.", 17f, Color.rgb(170, 170, 170)).apply { setPadding(0, dp(24), 0, 0) })
+            "Four-finger swipe toward the other screen = switch Mac monitors (works in both touch modes, never touches your Zoom camera). With Touch: View: two-finger swipe = other screen, double-tap = both screens. Reconnects by itself if Wi-Fi drops.", 17f, Color.rgb(170, 170, 170)).apply { setPadding(0, dp(24), 0, 0) })
         connectPanel.addView(form)
         root.addView(connectPanel, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
     }
@@ -556,6 +575,10 @@ class MainActivity : Activity() {
         both = keepBoth; primary = keep
         if (keepBoth || keep != 0) conn?.select(keepBoth, keep)
         applyLayout()
+        if (w.displays.size > 1 && !swipeTipShown) {
+            swipeTipShown = true
+            showPill("Tip: swipe with four fingers toward the other screen to switch", 3500)
+        }
         ensureDecoder(0)
         if (keepBoth) ensureDecoder(1)
         main.removeCallbacks(statsTick)
@@ -621,6 +644,64 @@ class MainActivity : Activity() {
     }
 
     // ---------------------------------------------------------------- Switching
+
+    // ---------------------------------------------------------------- v8.11 four-finger monitor swipe
+
+    private fun showPill(text: String, ms: Long = 1600) {
+        main.removeCallbacks(hidePill)
+        switchPill.text = text
+        switchPill.contentDescription = text
+        switchPill.animate().cancel()
+        switchPill.alpha = 1f
+        switchPill.visibility = View.VISIBLE
+        main.postDelayed(hidePill, ms)
+    }
+
+    /** Returns true while the touch belongs to the four-finger swipe (nothing is sent to the Mac meanwhile). */
+    private fun onMonitorSwipe(ev: MotionEvent, gestures: GestureDetector): Boolean {
+        val lifting = ev.actionMasked == MotionEvent.ACTION_POINTER_UP || ev.actionMasked == MotionEvent.ACTION_UP
+        val down = when (ev.actionMasked) {
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> 0
+            else -> if (lifting) ev.pointerCount - 1 else ev.pointerCount
+        }
+        var cx = 0f; var cy = 0f; var n = 0
+        for (i in 0 until ev.pointerCount) {
+            if (lifting && i == ev.actionIndex) continue
+            cx += ev.getX(i); cy += ev.getY(i); n++
+        }
+        if (n > 0) { cx /= n; cy /= n }
+        val wasActive = monitorSwipe.active
+        val dir = monitorSwipe.onTouch(down, cx, cy)
+        if (!wasActive && monitorSwipe.active) {
+            // Four fingers just landed: cancel whatever 1-, 2- or 3-finger gesture had started, here and on the Mac.
+            main.removeCallbacks(longPress)
+            if (controllingMac()) sendOuts(mapper.onEvent(A.CANCEL, emptyList(), ev.eventTime))
+            else {
+                val cancel = MotionEvent.obtain(ev).apply { action = MotionEvent.ACTION_CANCEL }
+                gestures.onTouchEvent(cancel); cancel.recycle()
+                twoFinger = false; twoHandled = true
+            }
+        }
+        if (dir != null) switchToward(dir)
+        return wasActive || monitorSwipe.active
+    }
+
+    private fun switchToward(dir: MonitorSwipe.Dir) {
+        val w = welcome ?: return
+        when (val p = MonitorPicker.pick(primary, dir, w.displays)) {
+            is MonitorPicker.Pick.Go -> {
+                if (both) setBoth(false)
+                selectScreen(p.stream)
+                w.displays.firstOrNull { it.stream == p.stream }?.let { showPill("${MonitorPicker.arrow(dir)}  ${MonitorPicker.label(it, w.displays)}") }
+            }
+            is MonitorPicker.Pick.NoneThatWay -> {
+                val cur = w.displays.firstOrNull { it.stream == primary }
+                val where = p.otherWay?.let { " · the other screen is ${MonitorPicker.arrow(it)} ${MonitorPicker.word(it)}" } ?: ""
+                showPill((cur?.let { MonitorPicker.label(it, w.displays) } ?: "This screen") + where)
+            }
+            MonitorPicker.Pick.NoOther -> showPill("Only one Mac screen is connected")
+        }
+    }
 
     private fun flipScreen() {
         val w = welcome ?: return
