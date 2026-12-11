@@ -4,9 +4,6 @@ import android.content.Context
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
-import android.os.Build
-import android.os.Handler
-import android.os.Looper
 import android.util.Log
 
 /** A phone or tablet with DexCast's Phone-and-tablet screen open, found on this Wi-Fi. */
@@ -23,11 +20,17 @@ class PeerNsd(context: Context, private val myId: String, private val myName: St
     private val nsd = context.getSystemService(Context.NSD_SERVICE) as NsdManager
     private val wifi = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
     private val multicast = wifi.createMulticastLock("dexcast-peer-mdns").apply { setReferenceCounted(false) }
-    private val main = Handler(Looper.getMainLooper())
-    private val found = LinkedHashMap<String, PeerDevice>()   // serviceName -> device
-    private val toResolve = ArrayDeque<NsdServiceInfo>()
-    private var resolving = false
-    private var discovery: NsdManager.DiscoveryListener? = null
+    private val scan = LanServiceDiscovery(nsd, PeerDefaults.SERVICE_TYPE, { discoverProblem = it }) { services ->
+        onChange(services.mapNotNull { info ->
+            val address = dexCastAddress(info) ?: return@mapNotNull null
+            val attrs = info.attributes
+            val id = attrs[PeerDefaults.ATTR_ID]?.toString(Charsets.UTF_8) ?: return@mapNotNull null
+            if (!PeerId.isValid(id) || id == myId) return@mapNotNull null
+            val name = cleanPeerName(attrs[PeerDefaults.ATTR_NAME]?.toString(Charsets.UTF_8))
+                ?: info.serviceName.removePrefix("DexCast ").ifBlank { "Android device" }
+            PeerDevice(id, name, address, info.port)
+        }.distinctBy { it.id })
+    }
     private var registration: NsdManager.RegistrationListener? = null
 
     private var started = false
@@ -37,7 +40,7 @@ class PeerNsd(context: Context, private val myId: String, private val myName: St
         started = true
         multicast.acquire()
         if (advertise) register(invitePort)
-        if (discover) discover()
+        if (discover) scan.start()
     }
 
     private fun register(invitePort: Int) {
@@ -60,56 +63,13 @@ class PeerNsd(context: Context, private val myId: String, private val myName: St
         catch (e: Exception) { Log.w("DexPeer", "register", e); advertiseProblem = "Couldn't announce this device: ${e.message}" }
     }
 
-    private fun discover() {
-        val l = object : NsdManager.DiscoveryListener {
-            override fun onDiscoveryStarted(serviceType: String) { discoverProblem = "" }
-            override fun onDiscoveryStopped(serviceType: String) {}
-            override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
-                discoverProblem = "Wi-Fi search failed (error $errorCode). Type the other device's address instead."
-            }
-            override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {}
-            override fun onServiceFound(info: NsdServiceInfo) { main.post { toResolve.addLast(info); resolveNext() } }
-            override fun onServiceLost(info: NsdServiceInfo) { main.post { if (found.remove(info.serviceName) != null) publish() } }
-        }
-        discovery = l
-        try { nsd.discoverServices(PeerDefaults.SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, l) }
-        catch (e: Exception) { Log.w("DexPeer", "discover", e); discoverProblem = "Wi-Fi search failed: ${e.message}" }
-    }
-
     fun stop() {
-        discovery?.let { try { nsd.stopServiceDiscovery(it) } catch (_: Exception) {} }
+        scan.stop()
         registration?.let { try { nsd.unregisterService(it) } catch (_: Exception) {} }
-        discovery = null; registration = null; started = false
+        registration = null
+        started = false
         if (multicast.isHeld) multicast.release()
-        found.clear(); toResolve.clear(); resolving = false
     }
-
-    // NsdManager resolves one service at a time.
-    @Suppress("DEPRECATION")
-    private fun resolveNext() {
-        if (resolving) return
-        val next = toResolve.removeFirstOrNull() ?: return
-        resolving = true
-        nsd.resolveService(next, object : NsdManager.ResolveListener {
-            override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) { main.post { resolving = false; resolveNext() } }
-            override fun onServiceResolved(info: NsdServiceInfo) {
-                // v7.2: Android 14+ can list several addresses (IPv6 link-local first); prefer IPv4 on the LAN.
-                val all = if (Build.VERSION.SDK_INT >= 34) info.hostAddresses else listOfNotNull(info.host)
-                val ip = preferredLanAddress(all.ifEmpty { listOfNotNull(info.host) })?.hostAddress
-                val attrs = info.attributes ?: emptyMap()
-                val id = attrs[PeerDefaults.ATTR_ID]?.toString(Charsets.UTF_8)
-                val name = cleanPeerName(attrs[PeerDefaults.ATTR_NAME]?.toString(Charsets.UTF_8))
-                    ?: info.serviceName.removePrefix("DexCast ").ifBlank { "Android device" }
-                main.post {
-                    resolving = false
-                    if (ip != null && PeerId.isValid(id) && id != myId) { found[info.serviceName] = PeerDevice(id!!, name, ip, info.port); publish() }
-                    resolveNext()
-                }
-            }
-        })
-    }
-
-    private fun publish() = onChange(found.values.distinctBy { it.id })
 
     companion object {
         /** v7.2: shown on screen (no logs on the phone): why this device may be invisible / blind on Wi-Fi. */

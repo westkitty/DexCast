@@ -365,3 +365,8 @@ The mixer holds stale source frames for up to 20 seconds. Its Android camera
 connections retry after 1, 2, 4, 8 and then 10 seconds. A fresh frame resets the
 delay. Studio drafts, color matching, and overlays are local mixer state and
 require no protocol changes. The video packet version remains 1.
+
+The Mac screen host can retain pairing tokens for several Android devices while
+serving one screen-viewing session at a time. Pairing a new device keeps the
+existing devices' tokens. The existing Forget action clears the Mac screen
+host's saved pairings. Phone remotes use their separate trust file.

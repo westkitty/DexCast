@@ -82,6 +82,13 @@ public struct DeviceTrustStore {
         try? ViewerTrustFile.save(TrustedTablet(token: tok, host: ip, bonjour: bonjour, name: n), at: url(for: bonjour))
     }
 
+    /// Keep the address and suppress migration of the same rejected legacy record.
+    public func markPairingRequired(_ bonjour: String, rejectedToken: String) {
+        guard var saved = load(bonjour), saved.token == rejectedToken else { return }
+        saved.requiresPairing = true
+        try? ViewerTrustFile.save(saved, at: url(for: bonjour))
+    }
+
     public func forget(_ bonjour: String) {
         try? FileManager.default.removeItem(at: url(for: bonjour))
     }

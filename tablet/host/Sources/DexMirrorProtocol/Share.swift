@@ -158,8 +158,15 @@ public enum DeviceToken {
 
 /// One trusted Mac (or tablet, depending on who stores it). In-memory; persistence is separate.
 public final class DeviceTrust {
-    public private(set) var token: String?
-    public init(token: String? = nil) { self.token = token.flatMap { DeviceToken.isWellFormed($0) ? $0 : nil } }
+    public private(set) var tokens: [String]
+    public var token: String? { tokens.last }
+    private let capacity: Int
+
+    public init(token: String? = nil, previous: [String] = [], capacity: Int = 1) {
+        self.capacity = max(1, capacity)
+        let saved = previous + [token].compactMap { $0 }
+        tokens = Array(saved.filter(DeviceToken.isWellFormed).suffix(self.capacity))
+    }
 
     public enum HelloResult: Equatable {
         case accepted(token: String, issuedNew: Bool)
@@ -171,21 +178,21 @@ public final class DeviceTrust {
     /// `gate` is only consulted when no valid device token is presented (first pairing or re-pair).
     public func accept(deviceToken: String?, pairCode: String?, gate: PairingGate, now: Double) -> HelloResult {
         if let t = deviceToken, !t.isEmpty {
-            if DeviceToken.equals(t, token) { return .accepted(token: token!, issuedNew: false) }
+            if let known = tokens.first(where: { DeviceToken.equals(t, $0) }) { return .accepted(token: known, issuedNew: false) }
             // Unknown token: fall through to the pairing code if one was also sent (re-pair).
             if pairCode == nil || pairCode?.isEmpty == true { return .unknownDevice }
         }
         switch gate.check(pairCode ?? "", now: now) {
         case .accepted:
             let t = DeviceToken.generate()
-            token = t
+            tokens = Array((tokens + [t]).suffix(capacity))
             return .accepted(token: t, issuedNew: true)
         case .rejected: return .rejected
         case .lockedOut: return .lockedOut
         }
     }
 
-    public func forget() { token = nil }
+    public func forget() { tokens.removeAll() }
 }
 
 /// Saved on the Mac so View Tablet works after a relaunch with no code and no IP typed.
@@ -194,8 +201,10 @@ public struct TrustedTablet: Equatable, Codable {
     public var host: String?
     public var bonjour: String?
     public var name: String?
-    public init(token: String, host: String? = nil, bonjour: String? = nil, name: String? = nil) {
+    public var requiresPairing: Bool?
+    public init(token: String, host: String? = nil, bonjour: String? = nil, name: String? = nil, requiresPairing: Bool? = nil) {
         self.token = token; self.host = host; self.bonjour = bonjour; self.name = name
+        self.requiresPairing = requiresPairing
     }
 }
 

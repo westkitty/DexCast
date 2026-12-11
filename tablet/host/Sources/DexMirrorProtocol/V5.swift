@@ -209,7 +209,12 @@ public enum HostTrustFile {
     public struct Record: Codable, Equatable {
         public var token: String
         public var name: String?
-        public init(token: String, name: String? = nil) { self.token = token; self.name = name }
+        public var previousTokens: [String]?
+        public init(token: String, name: String? = nil, previousTokens: [String]? = nil) {
+            self.token = token
+            self.name = name
+            self.previousTokens = previousTokens
+        }
     }
 
     public static func load() -> Record? {

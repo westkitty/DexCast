@@ -184,7 +184,7 @@ object PeerReceiver {
         if (cause == ReconnectPolicy.Cause.USER) return
         if (cause == ReconnectPolicy.Cause.REJECTED && s != null) {
             when {
-                reason == "unknown device" -> { dropToken(s.id); codeNote = "${s.name} doesn't know this device any more. Type the code shown on it." }
+                reason.equals("unknown device", ignoreCase = true) -> { dropToken(s.id); codeNote = "Pair with ${s.name} again. Enter the code shown on that device." }
                 reason.startsWith("wrong pairing code") -> codeNote = "That code didn't match. Look at ${s.name} and try again."
                 reason.startsWith("too many") -> codeNote = "Too many wrong codes. Wait 30 seconds, then try again."
                 else -> { lostReason = "${s.name} said: $reason"; set(State.LOST); return }

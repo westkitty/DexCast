@@ -144,7 +144,7 @@ final class TabletMirrorController: ObservableObject {
         }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: path)
-        var args = ["--codec", codec]
+        var args = ["--managed", "--codec", codec]
         if let wid = castWindowID { args += ["--window", String(wid)] }
         else if extend { args.append("--extend") }
         if !sendAudio { args.append("--no-audio") }
@@ -170,6 +170,7 @@ final class TabletMirrorController: ObservableObject {
                 self.running = false
                 self.clientName = ""
                 self.streamLines = []
+                self.pairCode = "—"
                 if proc.terminationStatus != 0 && self.lastError.isEmpty {
                     self.lastError = "Tablet host exited (code \(proc.terminationStatus))."
                 }
@@ -232,7 +233,9 @@ final class TabletMirrorController: ObservableObject {
             streamLines = []
             statusLine = "Waiting for the tablet"
         case "pairing-rejected":
-            lastError = "A device tried a wrong pairing code."
+            lastError = j["reason"] as? String == "unknown device"
+                ? "This device needs to pair again. Enter the code shown here on the Android device."
+                : "The pairing code didn't match. Enter the code shown here."
         case "needs-permission":
             if (j["permission"] as? String) == "accessibility" {
                 accessibilityGranted = false
@@ -375,17 +378,12 @@ struct TabletView: View {
             }
 
             HStack(spacing: 10) {
-                Menu {
-                    Button("Whole screen") { tablet.castWindow(nil) }
-                    Divider()
-                    ForEach(CastableWindow.list()) { w in
-                        Button(w.title) { tablet.castWindow(w) }
-                    }
+                Button {
+                    CastableWindow.choose(using: tablet)
                 } label: {
-                    Label(tablet.castWindowID == nil ? "Cast: whole screen" : "Cast: \(tablet.castWindowName)", systemImage: "macwindow")
+                    Label("Choose what to cast…", systemImage: "macwindow")
                 }
-                .frame(width: 280)
-                .help("Cast one window instead of the whole screen. The tablet reconnects when you switch.")
+                .help("Choose the whole screen or a window")
                 Button(action: { tablet.toggleRecording() }) {
                     Label(tablet.recording ? "Stop Recording" : "Record", systemImage: tablet.recording ? "stop.circle.fill" : "record.circle")
                 }
@@ -401,8 +399,8 @@ struct TabletView: View {
                     Button("Allow tablet touch & S Pen control (Accessibility)…") { tablet.requestAccessibility() }
                 }
                 if !tablet.trustedTabletName.isEmpty {
-                    Text("Trusted tablet: \(tablet.trustedTabletName)").font(.system(size: 12)).foregroundColor(.secondary)
-                    Button("Forget tablet") { tablet.forgetTablet() }
+                    Text("Last paired: \(tablet.trustedTabletName)").font(.system(size: 12)).foregroundColor(.secondary)
+                    Button("Forget Android pairings") { tablet.forgetTablet() }
                 }
             }
             .onAppear { tablet.refreshAccessibility() }
@@ -423,8 +421,8 @@ struct TabletView: View {
                 }
             }
 
-            Text("On the tablet, open DexCast Tablet, pick this Mac (or type its IP), and enter the pairing code. Latency and real-device behaviour are untested.")
-                .font(.system(size: 11))
+            Text("On your Android device, open DexCast → View my Mac. Choose this Mac and enter the pairing code.")
+                .font(.system(size: 12))
                 .foregroundColor(.secondary)
         }
         .padding(20)
@@ -439,6 +437,7 @@ fileprivate struct TrustedTabletRecord: Codable {
     var host: String?
     var bonjour: String?
     var name: String?
+    var requiresPairing: Bool?
     static var base: URL {
         let b = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
@@ -510,7 +509,7 @@ final class TabletViewerController: ObservableObject {
     init(deviceKey: String) {
         self.deviceKey = deviceKey
         host = UserDefaults.standard.string(forKey: k("tabletViewerHost")) ?? ""
-        code = UserDefaults.standard.string(forKey: k("tabletViewerCode")) ?? ""
+        code = ""
         if let a = UserDefaults.standard.object(forKey: k("tabletAutoConnect")) as? Bool { autoConnect = a }
         refreshPairing()
         if !deviceKey.isEmpty { DispatchQueue.main.async { self.startBrowsing() } }
@@ -543,7 +542,7 @@ final class TabletViewerController: ObservableObject {
         tabletVisible = present
         if !present { suppressedUntilGone = false; return }
         // Never auto-open while the Webcam Mixer is watching this same device (v8.3: other devices are fine).
-        if autoConnect, trusted != nil, process == nil, !suppressedUntilGone,
+        if autoConnect, let trusted, trusted.requiresPairing != true, process == nil, !suppressedUntilGone,
            !WebcamMixerController.shared.uses(deviceKey) {   // v8.5: the mixer (Zoom's camera) has it
             appendLog("auto-connect: \(want ?? "tablet") is sharing")
             start()
@@ -551,7 +550,7 @@ final class TabletViewerController: ObservableObject {
     }
 
     func refreshPairing() {
-        if let t = TrustedTabletRecord.load(deviceKey) {
+        if let t = TrustedTabletRecord.load(deviceKey), t.requiresPairing != true {
             paired = true
             pairedName = t.name ?? t.bonjour ?? "tablet"
             if host.trimmingCharacters(in: .whitespaces).isEmpty, let h = t.host { host = h }
@@ -590,7 +589,7 @@ final class TabletViewerController: ObservableObject {
         let c = code.trimmingCharacters(in: .whitespacesAndNewlines)
         let saved = TrustedTabletRecord.load(deviceKey)
         let hasCode = c.count == 6 && c.allSatisfy(\.isNumber)
-        if saved == nil && !hasCode {
+        if (saved == nil || saved?.requiresPairing == true) && !hasCode {
             lastError = "First time: type the 6-digit code shown on the tablet. After that, View Tablet is enough."
             showSetupFields = true
             return
@@ -599,7 +598,6 @@ final class TabletViewerController: ObservableObject {
         let remembered = saved?.host ?? UserDefaults.standard.string(forKey: k("tabletViewerLastIP")) ?? ""
         let h = typed.isEmpty ? remembered : typed
         UserDefaults.standard.set(typed, forKey: k("tabletViewerHost"))
-        if hasCode { UserDefaults.standard.set(c, forKey: k("tabletViewerCode")) }
 
         // Prefer the nested DexCastViewer.app so the viewer has its own bundle id
         // (local.andrew.dexcast.viewer). Falling back to the bare binary only works
@@ -617,7 +615,7 @@ final class TabletViewerController: ObservableObject {
             lastError = "Tablet viewer isn't in this app. Use the CI-built DexCast.app (it includes Contents/Helpers/DexCastViewer.app)."
             return
         }
-        if hasCode { args += ["--pair-code", c] }
+        if hasCode && (saved == nil || saved?.requiresPairing == true) { args += ["--pair-code", c] }
         // The helper loads the device token from Application Support itself so it isn't on the command line.
         if !h.isEmpty { args += ["--host", h] }
         args += ["--bonjour", deviceKey]                 // v8.3: always this device, never "whichever answers"
@@ -723,6 +721,7 @@ final class TabletViewerController: ObservableObject {
             case "viewer-connected":
                 statusLine = "Viewing \(j["name"] as? String ?? "tablet")"
                 lastError = ""
+                code = ""
                 refreshPairing()
             case "viewer-trusted":
                 refreshPairing()
@@ -753,7 +752,9 @@ final class TabletViewerController: ObservableObject {
             case "pairing-rejected":
                 let reason = (j["reason"] as? String ?? "")
                 if reason.contains("unknown") {
-                    lastError = "This Mac is no longer trusted (the tablet may have forgotten it). Tap Forget this tablet, then pair once with the code."
+                    refreshPairing()
+                    code = ""
+                    lastError = "Pair \(displayName) again. Enter the new code shown on the device."
                 } else {
                     lastError = "Wrong pairing code. The viewer stopped so it doesn't lock the tablet out. Check the code and try again."
                 }
@@ -761,8 +762,10 @@ final class TabletViewerController: ObservableObject {
                 showSetupFields = true
                 stopping = true
             case "error":
-                lastError = j["message"] as? String ?? "Error"
-                statusLine = lastError
+                if !statusLine.hasPrefix("Pairing failed") {
+                    lastError = j["message"] as? String ?? "Error"
+                    statusLine = lastError
+                }
             case "viewer-stats":
                 let fps = j["fps"] as? Int ?? 0
                 let mbps = j["mbps"] as? Double ?? 0
@@ -866,6 +869,34 @@ struct TabletViewerPanel: View {
 struct CastableWindow: Identifiable, Hashable {
     let id: UInt32
     let title: String
+
+    static func choose(using tablet: TabletMirrorController) {
+        let windows = list()
+        let picker = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 360, height: 28))
+        // Distinct titles keep windows with the same name independently selectable.
+        picker.addItem(withTitle: "Whole screen")
+        picker.menu?.autoenablesItems = false
+        for (index, window) in windows.enumerated() {
+            let count = windows.filter { $0.title == window.title }.count
+            let label = count > 1 ? "\(window.title) (window \(index + 1))" : window.title
+            picker.addItem(withTitle: label)
+        }
+        picker.setAccessibilityLabel("Screen or window to cast")
+        picker.toolTip = "Select what DexCast sends to the Android device"
+        if let selection = windows.firstIndex(where: { Int($0.id) == tablet.castWindowID }) {
+            picker.selectItem(at: selection + 1)
+        }
+        let alert = NSAlert()
+        alert.messageText = "Choose what to cast"
+        alert.accessoryView = picker
+        alert.addButton(withTitle: "Cast")
+        alert.addButton(withTitle: "Cancel")
+        alert.window.initialFirstResponder = picker
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let index = picker.indexOfSelectedItem - 1
+        tablet.castWindow(windows.indices.contains(index) ? windows[index] : nil)
+    }
 
     static func list() -> [CastableWindow] {
         guard let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return [] }

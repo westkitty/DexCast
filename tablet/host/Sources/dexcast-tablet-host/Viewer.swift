@@ -77,7 +77,7 @@ struct ViewerOptions {
                 ? ViewerTrustFile.load().flatMap { DeviceTrustStore.trustworthy($0) ? $0 : nil }
                 : store.load(o.bonjourName)
             if let saved = saved, DeviceToken.isWellFormed(saved.token) {
-                o.trust = saved.token
+                if saved.requiresPairing != true { o.trust = saved.token }
                 if o.host == nil, let h = saved.host, !h.isEmpty { o.host = h }
                 if o.bonjourName.isEmpty { o.bonjourName = saved.bonjour ?? "" }
             }
@@ -319,7 +319,7 @@ final class ViewerSession {
         let scale = NSScreen.main?.backingScaleFactor ?? 2
         send(.hello(.init(proto: Proto14.helloProto,
                           pairCode: opts.pairCode.isEmpty ? nil : opts.pairCode,
-                          deviceToken: opts.trust.isEmpty ? nil : opts.trust,
+                          deviceToken: opts.pairCode.isEmpty && !opts.trust.isEmpty ? opts.trust : nil,
                           name: opts.viewerLabel ?? (Host.current().localizedName ?? "Mac"),
                           maxWidth: Int(screen.width * scale), maxHeight: Int(screen.height * scale),
                           maxFps: 120, transport: .udp,
@@ -394,8 +394,14 @@ final class ViewerSession {
             stop()
         case .reject(let reason):
             noRetry = true
+            let pairAgain = reason.caseInsensitiveCompare("unknown device") == .orderedSame
+            if pairAgain, !opts.bonjourName.isEmpty, !opts.trust.isEmpty {
+                DeviceTrustStore().markPairingRequired(opts.bonjourName, rejectedToken: opts.trust)
+            }
             Status.emit(["event": "pairing-rejected", "reason": reason])
-            onFatal?("The tablet refused the connection: \(reason). Check the pairing code shown on the tablet.")
+            let message = pairAgain ? "Pair this device again. Open DexCast on it and enter the new 6-digit code." :
+                "The device refused the connection: \(reason). Check the 6-digit code shown on it."
+            onFatal?(message)
             stop()
         case .pong(let t, _):
             rttMs = Double(HostClock.nowUs() - t) / 1000

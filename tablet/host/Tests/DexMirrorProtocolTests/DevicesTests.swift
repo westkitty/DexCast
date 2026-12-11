@@ -46,6 +46,35 @@ final class DevicesTests: XCTestCase {
         XCTAssertEqual(s.load("DexCast SM-G996U")?.token, otherTok)
     }
 
+    func testRejectedLegacyPairingStaysInSetupAndKeepsAddress() throws {
+        let key = "DexCast SM-X910"
+        let legacy = dir.appendingPathComponent("viewer-trust.json")
+        try ViewerTrustFile.save(TrustedTablet(token: tabletTok, host: "192.168.1.20", bonjour: key, name: "SM-X910"), at: legacy)
+        let store = DeviceTrustStore(base: dir)
+        store.markPairingRequired(key, rejectedToken: phoneTok)
+        XCTAssertNotEqual(store.load(key)?.requiresPairing, true)
+        store.markPairingRequired(key, rejectedToken: tabletTok)
+        XCTAssertEqual(store.load(key)?.requiresPairing, true)
+        XCTAssertEqual(store.load(key)?.host, "192.168.1.20")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: legacy.path))
+        store.remember(bonjour: key, token: otherTok)
+        XCTAssertNotEqual(store.load(key)?.requiresPairing, true)
+        XCTAssertEqual(store.load(key)?.token, otherTok)
+    }
+
+    func testSecondIncomingViewerDoesNotReplaceFirstPairing() {
+        let gate = PairingGate(code: "123456")
+        let host = DeviceTrust(token: tabletTok, capacity: 8)
+        guard case .accepted(let phone, true) = host.accept(deviceToken: nil, pairCode: "123456", gate: gate, now: 0) else {
+            return XCTFail("The phone should pair")
+        }
+        let restarted = DeviceTrust(token: phone, previous: Array(host.tokens.dropLast()), capacity: 8)
+        XCTAssertEqual(restarted.accept(deviceToken: tabletTok, pairCode: nil, gate: gate, now: 1),
+                       .accepted(token: tabletTok, issuedNew: false))
+        XCTAssertEqual(restarted.accept(deviceToken: phone, pairCode: nil, gate: gate, now: 2),
+                       .accepted(token: phone, issuedNew: false))
+    }
+
     func testForgettingOrLosingOneDeviceLeavesTheOther() {
         let s = DeviceTrustStore(base: dir)
         s.remember(bonjour: "DexCast SM-X910", token: tabletTok, name: "SM-X910")

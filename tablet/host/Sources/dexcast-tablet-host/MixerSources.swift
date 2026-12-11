@@ -130,14 +130,17 @@ final class AndroidCameraSource: MixerSource {
     /// v8.3: the same per-device pairing as View Tablet (one token per phone/tablet, never shared).
     static func savedTrust(_ bonjour: String) -> TrustedTablet? { DeviceTrustStore().load(bonjour) }
 
-    static func isPaired(_ bonjour: String) -> Bool { savedTrust(bonjour) != nil }
+    static func isPaired(_ bonjour: String) -> Bool {
+        guard let trust = savedTrust(bonjour) else { return false }
+        return trust.requiresPairing != true
+    }
 
     func start() {
         stopSession()
         var o = ViewerOptions()
         o.bonjourName = bonjour
         if let t = Self.savedTrust(bonjour) {
-            o.trust = t.token
+            if t.requiresPairing != true { o.trust = t.token }
             o.host = t.host
         }
         if !pairCode.isEmpty { o.pairCode = pairCode }
@@ -157,11 +160,15 @@ final class AndroidCameraSource: MixerSource {
             guard let self, self.session === s else { return }
             self.cameraState = state
         }
-        s.onTitle = { [weak self] t in self?.set(t.components(separatedBy: " — ").last ?? t) }
+        s.onTitle = { [weak self, weak s] t in
+            guard let self, self.session === s else { return }
+            if t.hasSuffix(" — connected") { self.pairCode = "" }
+            self.set(t.components(separatedBy: " — ").last ?? t)
+        }
         s.onFatal = { [weak self] msg in
             guard let self = self else { return }
             self.set(msg)
-            if msg.contains("refused") { self.needCode() }
+            if msg.contains("refused") || msg.hasPrefix("Pair this device again") { self.needCode() }
         }
         session = s
         set("connecting…")

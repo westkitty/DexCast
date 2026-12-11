@@ -47,3 +47,9 @@ Disabled controls: Corner only for PiP; Flip diagonal only for Diagonal; empty s
 - Be Right Back (⌥⌘B) acts on the live output immediately. Cameras keep running under the card. In Studio Mode the overlay sheet edits the draft.
 - The tablet control strip opens from a single pill and uses controls at least 48 dp tall. Four-finger monitor swipes are handled before the strip receives a touch.
 - The Android updater shows the connected device and installed version before running an in-place update. If the release APK is unavailable, it can check and install a matching local APK.
+
+## Connection recovery and menu tracking
+
+- The Mac status menu takes a snapshot on click. Choose what to cast opens a separate window selector so status updates can't interrupt selection.
+- Android discovery offers Search again and a manual address on the same screen. The viewing toolbar stays open until you close it.
+- A rejected pairing opens the code entry for that device. A sender keeps its current code visible while the device is waiting to connect, including after one device has forgotten its pairing.

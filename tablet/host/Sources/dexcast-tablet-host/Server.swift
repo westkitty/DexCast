@@ -62,6 +62,7 @@ final class MirrorServer {
     private var tcpVideoListener: NWListener?
     private var session: ClientSession?
     private var statsTimer: DispatchSourceTimer?
+    private var listeningCount = 0
     private var mixerRequestInFlight = false
     private var activity: NSObjectProtocol?
     /// v5: the tablet's long-lived token (protocol 1.2 rules, now for Mac -> tablet too), saved in
@@ -76,7 +77,8 @@ final class MirrorServer {
     init(options: HostOptions) {
         self.options = options
         self.gate = PairingGate(code: options.pairCode)
-        self.trust = DeviceTrust(token: HostTrustFile.load()?.token)
+        let saved = HostTrustFile.load()
+        self.trust = DeviceTrust(token: saved?.token, previous: saved?.previousTokens ?? [], capacity: 8)
     }
 
     private func tcpParameters() -> NWParameters {
@@ -95,9 +97,7 @@ final class MirrorServer {
             control.service = NWListener.Service(name: "DexCast on \(host)", type: "_dexmirror._tcp")
         }
         control.newConnectionHandler = { [weak self] c in self?.acceptControl(c) }
-        control.stateUpdateHandler = { state in
-            if case .failed(let e) = state { fail("control listener failed: \(e)") }
-        }
+        control.stateUpdateHandler = { [weak self] state in self?.listenerState(state) }
         control.start(queue: q)
         controlListener = control
 
@@ -106,23 +106,39 @@ final class MirrorServer {
         udpParams.allowLocalEndpointReuse = true
         let udp = try NWListener(using: udpParams, on: NWEndpoint.Port(rawValue: options.udpPort)!)
         udp.newConnectionHandler = { [weak self] c in self?.acceptUDP(c) }
+        udp.stateUpdateHandler = { [weak self] state in self?.listenerState(state) }
         udp.start(queue: q)
         udpListener = udp
 
         let tcpVideo = try NWListener(using: tcpParameters(), on: NWEndpoint.Port(rawValue: options.tcpVideoPort)!)
         tcpVideo.newConnectionHandler = { [weak self] c in self?.acceptTCPVideo(c) }
+        tcpVideo.stateUpdateHandler = { [weak self] state in self?.listenerState(state) }
         tcpVideo.start(queue: q)
         tcpVideoListener = tcpVideo
-
-        Status.emit(["event": "listening", "port": Int(options.controlPort), "udpPort": Int(options.udpPort),
-                     "tcpVideoPort": Int(options.tcpVideoPort), "pairCode": gate.code, "codec": options.codec.rawValue])
-        print("DexCast Tablet host listening on port \(options.controlPort). Pairing code: \(gate.code)")
 
         let t = DispatchSource.makeTimerSource(queue: q)
         t.schedule(deadline: .now() + 2, repeating: 2)
         t.setEventHandler { [weak self] in self?.emitStats() }
         t.resume()
         statsTimer = t
+    }
+
+    private func listenerState(_ state: NWListener.State) {
+        switch state {
+        case .ready:
+            listeningCount += 1
+            guard listeningCount == 3 else { return }
+            Status.emit(["event": "listening", "port": Int(options.controlPort), "udpPort": Int(options.udpPort),
+                         "tcpVideoPort": Int(options.tcpVideoPort), "pairCode": gate.code, "codec": options.codec.rawValue])
+            print("DexCast Tablet host listening on port \(options.controlPort). Pairing code: \(gate.code)")
+
+        case .failed(.posix(.EADDRINUSE)):
+            fail("Cast to Tablet is already running on this Mac. Quit the other DexCast host, then start again.")
+        case .failed(let error):
+            fail("Couldn't start Cast to Tablet: \(error)")
+        default:
+            break
+        }
     }
 
     func stop() {
@@ -213,7 +229,10 @@ final class MirrorServer {
             switch trust.accept(deviceToken: h.deviceToken, pairCode: h.pairCode, gate: gate, now: ProcessInfo.processInfo.systemUptime) {
             case .accepted(let token, let isNew):
                 issued = token
-                if isNew { HostTrustFile.save(.init(token: token, name: h.name)); Status.emit(["event": "tablet-trusted", "name": h.name]) }
+                if isNew {
+                    HostTrustFile.save(.init(token: token, name: h.name, previousTokens: Array(trust.tokens.dropLast())))
+                    Status.emit(["event": "tablet-trusted", "name": h.name])
+                }
             case .rejected:
                 Status.emit(["event": "pairing-rejected", "name": h.name])
                 send(.reject(reason: "Wrong pairing code"), on: c, thenClose: true); return

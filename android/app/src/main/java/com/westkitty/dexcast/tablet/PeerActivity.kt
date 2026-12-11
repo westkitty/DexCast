@@ -77,6 +77,12 @@ class PeerActivity : Activity() {
     private var inviting = false
     private var lastReply: PeerReply? = null
     private var senderNote = ""
+    private var lastHomeStatus: HomeStatus? = null
+    private data class HomeStatus(val running: Boolean, val viewer: String?, val camera: Boolean,
+                                  val live: Boolean, val lens: String, val code: String, val discoveryNote: String)
+
+    private fun homeStatus() = HomeStatus(ShareService.running, ShareService.peerViewer, ShareService.cameraOn,
+        ShareService.cameraLive, ShareService.cameraFacing, ShareService.pairCode, NsdProblems.text())
 
     // ---- receiver view state (the session itself lives in PeerReceiver)
     @Volatile private var decoder: VideoDecoder? = null
@@ -89,7 +95,7 @@ class PeerActivity : Activity() {
     private val tick = object : Runnable {
         override fun run() {
             if (pendingInvite && ShareService.running && target() != null) { pendingInvite = false; sendInvite() }
-            if (screen == Screen.HOME) render()
+            if (screen == Screen.HOME && lastHomeStatus != homeStatus()) render()
             main.postDelayed(this, 1000)
         }
     }
@@ -140,12 +146,23 @@ class PeerActivity : Activity() {
         super.onStart()
         visible = true
         PeerReceiverService.refresh(this)     // the service answers invites while this screen is open
-        nsd = PeerNsd(this, myId, myName, advertise = false, discover = true) { list -> peers = list; if (screen == Screen.HOME) render() }
-            .also { it.start(PeerDefaults.INVITE_PORT) }
+        searchDevices()
         PeerReceiver.observe(receiverObserver)
         PeerReceiver.attach(sink)
         syncFromReceiver()
         main.post(tick)
+    }
+
+    private fun searchDevices() {
+        nsd?.stop()
+        peers = emptyList()
+        nsd = PeerNsd(this, myId, myName, advertise = false, discover = true) { list ->
+            if (list != peers) {
+                peers = list
+                if (screen == Screen.HOME) render()
+            }
+        }.also { it.start(PeerDefaults.INVITE_PORT) }
+        if (screen == Screen.HOME) render()
     }
 
     override fun onResume() {
@@ -301,17 +318,18 @@ class PeerActivity : Activity() {
     private fun renderHome() {
         val t = target()
         val casting = ShareService.running
+        lastHomeStatus = homeStatus()
         form.addView(label("Phone and tablet", 36f).apply { typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL) })
         val watching = ShareService.peerViewer
         val status = when {
             casting && watching != null -> (if (ShareService.cameraOn) "Your camera is showing on $watching." else "Your screen is showing on $watching.")
-            casting && lastReply?.accepted == true && lastReply?.paired == false -> "On ${t?.name ?: "the other device"}, type this code:"
+            casting && lastReply?.accepted == true -> "If ${t?.name ?: "the other device"} asks to pair again, enter this code:"
             casting -> "Sharing is on. Waiting for ${t?.name ?: "the other device"} to show it."
             t != null -> "Found ${t.name}."
-            else -> "Looking for your other device…\nOn it, open DexCast Phone ↔ Tablet (or turn on Always ready there).\nBoth must be on the same Wi-Fi."
+            else -> "Looking nearby…\nOpen Phone ↔ Tablet on both devices. Use the same Wi-Fi."
         }
         form.addView(label(status, 24f, if (t != null || casting) GOOD else NOTE))
-        if (casting && watching == null && lastReply?.paired == false && ShareService.pairCode.isNotEmpty())
+        if (casting && watching == null && lastReply?.accepted == true && ShareService.pairCode.isNotEmpty())
             form.addView(label(ShareService.pairCode, 64f, CODE_COLOR).apply { typeface = Typeface.MONOSPACE })
 
         // The one primary action.
@@ -327,6 +345,10 @@ class PeerActivity : Activity() {
             }
         }
         form.addView(primary, full())
+        if (!casting) {
+            form.addView(smallButton(if (t == null) "Search again" else "Refresh devices") { searchDevices() }, full())
+            form.addView(smallButton("Enter device address…") { askAddress() }, full())
+        }
         // v8: send the camera instead of the screen (live camera view on the other device).
         if (!casting && t != null) form.addView(smallButton("Cast my camera to ${t.name}") { startCameraCasting() }.apply {
             isEnabled = !inviting; alpha = if (isEnabled) 1f else 0.5f
@@ -367,7 +389,6 @@ class PeerActivity : Activity() {
             form.addView(label(text, 18f, NOTE))
             form.addView(smallButton("Fix this") { action() }, full())
         }
-        if (!casting) form.addView(smallButton(if (t == null) "Can't find it? Type its address" else "Use a different address") { askAddress() }, full())
         NsdProblems.text().takeIf { it.isNotEmpty() }?.let { form.addView(label(it, 18f, NOTE)) }
         form.addView(label("This $kind's address: " + localAddresses().joinToString(", ").ifEmpty { "not on Wi-Fi?" }, 20f, CODE_COLOR))
         form.addView(label(if (ready) "This $kind shows the other device's screen by itself when it casts, even when DexCast is closed."
@@ -521,6 +542,7 @@ class PeerActivity : Activity() {
     private fun sendInvite() {
         val t = target()
         if (t == null) { senderNote = "Can't see your other device. Open DexCast Phone ↔ Tablet on it."; render(); return }
+        if (inviting) return
         inviting = true
         senderNote = "Asking ${t.name}…"
         render()
