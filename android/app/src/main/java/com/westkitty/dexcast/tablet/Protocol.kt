@@ -223,6 +223,50 @@ data class Welcome(
 )
 
 /** Control messages: 4-byte big-endian length + JSON object with a "type" key. */
+enum class CameraPreset(val wire: String, val width: Int, val height: Int, val fps: Int) {
+    HD30("720p30", 1280, 720, 30),
+    FULL_HD30("1080p30", 1920, 1080, 30),
+    FULL_HD60("1080p60", 1920, 1080, 60);
+
+    companion object {
+        fun parse(wire: String?) = entries.firstOrNull { it.wire == wire }
+    }
+}
+
+data class CameraSettings(
+    val lens: String? = null,
+    val aeAfLock: Boolean? = null,
+    val torch: Boolean? = null,
+    val preset: CameraPreset? = null,
+)
+
+object CameraControl {
+    const val FEATURE = "camera-control"
+    const val COMMAND = "cameraControl"
+    const val STATE = "cameraState"
+    const val CAPABILITIES = "cameraCapabilities"
+
+    fun settings(type: String, settings: CameraSettings) = JSONObject().put("type", type)
+        .put(type, JSONObject().put("lens", settings.lens).put("aeAfLock", settings.aeAfLock)
+            .put("torch", settings.torch).put("preset", settings.preset?.wire))
+
+    fun parse(message: JSONObject, type: String = COMMAND): CameraSettings? {
+        if (message.optString("type") != type) return null
+        val body = message.optJSONObject(type) ?: return CameraSettings()
+        return CameraSettings(
+            lens = CameraPlan.parseFacing(body.optString("lens")),
+            aeAfLock = body.opt("aeAfLock") as? Boolean,
+            torch = body.opt("torch") as? Boolean,
+            preset = CameraPreset.parse(body.optString("preset")),
+        )
+    }
+
+    fun capabilities(lenses: List<String>, lock: Boolean, torch: Boolean, presets: List<CameraPreset>): JSONObject =
+        JSONObject().put("type", CAPABILITIES).put(CAPABILITIES,
+            JSONObject().put("lenses", org.json.JSONArray(lenses)).put("aeAfLock", lock)
+                .put("torch", torch).put("presets", org.json.JSONArray(presets.map { it.wire })))
+}
+
 object Control {
     /** v4: set from the app's "Play Mac audio" switch. */
     @Volatile var macAudio = true

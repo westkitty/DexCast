@@ -55,6 +55,7 @@ class ShareServer(
         fun onCastStop() {}
         /** v8: the viewer (Mac mixer) asked for the front/back camera or a flip. */
         fun onCameraCommand(cmd: String) {}
+        fun onCameraSettings(settings: CameraSettings, stillCurrent: () -> Boolean) {}
     }
 
     /** Storage for files from the Mac (MediaStore Downloads/DexCast on the device, a temp dir in tests). */
@@ -72,8 +73,9 @@ class ShareServer(
     @Volatile var width = 2960
     @Volatile var height = 1848
     @Volatile var screenName = "Galaxy Tab"
+    @Volatile var cameraControls = false
 
-    private class Viewer(val socket: Socket, val out: OutputStream, val token: Long, val name: String, val isPeer: Boolean = false) {
+    private class Viewer(val socket: Socket, val out: OutputStream, val token: Long, val name: String, val isPeer: Boolean = false, val cameraControls: Boolean = false) {
         @Volatile var videoTarget: SocketAddress? = null
         @Volatile var wantsAudio = false
         val files = HashMap<String, Pair<FileReceiver, Incoming>>()
@@ -109,6 +111,11 @@ class ShareServer(
     fun sendControl(o: JSONObject): Boolean {
         val v = viewer ?: return false
         return try { send(v.out, o); true } catch (_: Exception) { false }
+    }
+
+    fun sendCameraStatus(o: JSONObject) {
+        val v = viewer ?: return
+        if (v.cameraControls) try { send(v.out, o) } catch (_: Exception) {}
     }
 
     /** Audio thread: one PCM16 packet to the viewer if it asked for audio. */
@@ -276,7 +283,11 @@ class ShareServer(
                                                        h.optString("pairCode").ifEmpty { null },
                                                        gate, System.currentTimeMillis())) {
                                 is DeviceTrust.Result.Accepted -> {
-                                    val v = Viewer(s, out, rng.nextLong(), h.optString("name", if (isPeer) "Android" else "Mac"), isPeer)
+                                    val features = h.optJSONArray("features")
+                                    val canControlCamera = cameraControls && !isPeer && features != null &&
+                                        (0 until features.length()).any { features.optString(it) == CameraControl.FEATURE }
+                                    val v = Viewer(s, out, rng.nextLong(), h.optString("name", if (isPeer) "Android" else "Mac"),
+                                        isPeer, canControlCamera)
                                     v.wantsAudio = h.optBoolean("audio", false)
                                     val old = viewer
                                     viewer = v; me = v; myToken = r.token
@@ -286,8 +297,12 @@ class ShareServer(
                                         try { send(old.out, ShareControl.reject(ShareControl.replacedReason(v.name))) } catch (_: Exception) {}
                                         try { old.socket.close() } catch (_: Exception) {}
                                     }
-                                    send(out, ShareControl.welcome(v.token, boundUdpPort, codec, fps, screenName, width, height, r.token,
-                                        if (isPeer) Proto14.SHARE_FEATURES + ProtoB.PEER_FEATURES else Proto14.SHARE_FEATURES))
+                                    val supported = Proto14.SHARE_FEATURES + when {
+                                        isPeer -> ProtoB.PEER_FEATURES
+                                        canControlCamera -> listOf(CameraControl.FEATURE)
+                                        else -> emptyList()
+                                    }
+                                    send(out, ShareControl.welcome(v.token, boundUdpPort, codec, fps, screenName, width, height, r.token, supported))
                                     if (isPeer) ServerLink(v, ProtoB.features(h.optJSONArray(ProtoB.HELLO_PEER_FEATURES))).let { l -> v.link = l; PeerBus.attach(l) }
                                     if (isPeer) listener.onPeerTrusted(r.token, r.issuedNew) else listener.onTrusted(r.token, r.issuedNew)
                                     listener.onViewerChanged(v.name)
@@ -315,6 +330,12 @@ class ShareServer(
                             return
                         }
                         PeerStop.TYPE -> if (me != null && viewer === me && me!!.isPeer) { listener.onCastStop(); return }
+                        CameraControl.COMMAND -> {
+                            val current = me
+                            if (current != null && viewer === current && current.cameraControls) {
+                                CameraControl.parse(o)?.let { listener.onCameraSettings(it) { viewer === current } }
+                            }
+                        }
                         CameraPlan.TYPE -> if (me != null && viewer === me) CameraPlan.command(o)?.let(listener::onCameraCommand)
                         "ping" -> send(out, ShareControl.pong(o.optLong("t"), System.nanoTime() / 1000))
                         "keyframe" -> if (me != null) listener.onKeyframeRequested()

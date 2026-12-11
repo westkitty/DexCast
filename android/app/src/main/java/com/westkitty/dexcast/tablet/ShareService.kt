@@ -1,5 +1,6 @@
 package com.westkitty.dexcast.tablet
 
+import android.media.MediaFormat
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -142,18 +143,18 @@ class ShareService : Service() {
                 if (srv.viewerIsPeer && !peerControlAllowed(this@ShareService)) return
                 InputService.instance?.handle(e)
             }
-            override fun onKeyframeRequested() { enc.requestKeyframe() }
+            override fun onKeyframeRequested() { encoder?.requestKeyframe() }
             override fun onViewerChanged(name: String?) {
                 viewerName = name
                 // Stay sharing after a drop so the Mac can press View Tablet again without a new capture prompt.
                 status = if (camera != null) (if (name == null) "Camera ready — it turns on when a viewer connects" else "Camera on — streaming to $name")
                          else if (name == null) "Waiting for the Mac (still sharing)" else "Sharing to $name"
-                if (camera != null) main.post { cameraForViewer(name) }
+                if (camera != null) main.post { cameraForViewer(if (srv.viewerConnected) viewerName else null) }
                 peerViewer = if (name != null && srv.viewerIsPeer) name else null
                 if (peerViewer != null) sendPeerControlStatus()
                 applyCast(CastLifecycle.onViewerChanged(forPeer, name, srv.viewerIsPeer))
                 updateNotification()
-                enc.requestKeyframe()
+                encoder?.requestKeyframe()
             }
             override fun onPairingRejected() { status = "Someone tried a wrong pairing code" }
             override fun onTrusted(token: String, issuedNew: Boolean) {
@@ -177,7 +178,7 @@ class ShareService : Service() {
                 viewerStats = StatusLight.summary(s.fps, s.latencyMs, s.lossPct)
                 val t = tuner ?: return
                 val level = t.update(s.lossPct, s.latencyMs) ?: return
-                worker.execute { applyLevel(enc, srv, level) }
+                encoder?.let { current -> worker.execute { applyLevel(current, srv, level) } }
             }
             // ---- v5 (protocol 1.4)
             override fun onAutoQuality(on: Boolean) { setAutoQuality(on) }
@@ -192,6 +193,9 @@ class ShareService : Service() {
             }
             override fun onCastStop() { applyCast(CastLifecycle.onCastStop(true)) }
             override fun onCameraCommand(cmd: String) { main.post { setCamera(cmd) } }
+            override fun onCameraSettings(settings: CameraSettings, stillCurrent: () -> Boolean) {
+                main.post { if (stillCurrent()) applyCameraSettings(settings) }
+            }
             override fun onFileSent(name: String, ok: Boolean, reason: String?) {
                 val to = peerViewer ?: "the Mac"   // v7: files also go to a phone/tablet viewer
                 lastFile = if (ok) "Sent to $to's Downloads/DexCast" else "$to refused the file: ${reason ?: "error"}"
@@ -201,7 +205,7 @@ class ShareService : Service() {
         srv.codec = enc.codecName; srv.fps = enc.fps
         srv.width = enc.width; srv.height = enc.height
         srv.screenName = if (cam != null) "${Build.MODEL ?: "Android"} camera" else Build.MODEL ?: "Galaxy Tab"
-        srv.start()
+        srv.cameraControls = cam != null
         if (cam != null) {
             // v8.1: the encoder is ready, but the camera itself only opens once a paired viewer connects.
             cameraSurface = enc.startForSurface()
@@ -212,6 +216,7 @@ class ShareService : Service() {
             wakeLock = pm.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "dexcast:camera").apply { acquire(4 * 60 * 60 * 1000L) }
         } else enc.start(p!!)
         encoder = enc; server = srv
+        srv.start()
         activeServer = srv
         running = true
         if (cam == null) watchRotation(enc, srv)
@@ -233,14 +238,15 @@ class ShareService : Service() {
         when (CameraPlan.onViewer(cameraLive, viewer)) {
             CameraPlan.Step.OPEN -> {
                 cameraLive = true
-                cam.open(cam.facing, s)
+                cam.open(cam.facing, s, encoder?.fps ?: CameraPlan.FPS)
                 cameraFacing = cam.facing
                 main.postDelayed({ encoder?.requestKeyframe() }, 400)
                 main.postDelayed({ encoder?.requestKeyframe() }, 1200)
             }
             CameraPlan.Step.CLOSE -> { cameraLive = false; cam.close() }
-            CameraPlan.Step.NONE -> return
+            CameraPlan.Step.NONE -> Unit
         }
+        publishCameraStatus()
         overlay?.refresh()
         updateNotification()
     }
@@ -248,9 +254,66 @@ class ShareService : Service() {
     /** v8: front/back/flip. Same size on both cameras (CameraPlan.pick), so the stream just continues. */
     private fun setCamera(cmd: String) {
         val cam = camera ?: return
-        val s = cameraSurface ?: return
         val next = CameraPlan.next(cam.facing, cmd) { cam.cameraId(it) != null } ?: return
-        if (cameraLive) cam.open(next, s) else cam.choose(next)
+        applyCameraSettings(CameraSettings(lens = next))
+    }
+
+    private fun publishCameraStatus() {
+        val cam = camera ?: return
+        val srv = server ?: return
+        val enc = encoder ?: return
+        val preset = CameraPreset.entries.firstOrNull { it.width == enc.width && it.height == enc.height && it.fps == enc.fps }
+        srv.sendCameraStatus(CameraControl.capabilities(cam.available(), cam.canLock(), cam.hasTorch(),
+            CameraPreset.entries.filter { cam.supports(cam.facing, it) }))
+        srv.sendCameraStatus(CameraControl.settings(CameraControl.STATE,
+            CameraSettings(cam.facing, cam.aeAfLock, cam.torch, preset)))
+    }
+
+    private fun applyCameraSettings(settings: CameraSettings) {
+        val cam = camera ?: return
+        val old = encoder ?: return
+        val srv = server ?: return
+        val lens = settings.lens?.takeIf { cam.cameraId(it) != null } ?: cam.facing
+        val active = CameraPreset.entries.firstOrNull { it.width == old.width && it.height == old.height && it.fps == old.fps }
+        val preset = settings.preset?.takeIf { cam.supports(lens, it) }
+            ?: if (lens != cam.facing && active != null && !cam.supports(lens, active)) {
+                CameraPreset.entries.firstOrNull { cam.supports(lens, it) }
+            } else null
+        val rebuild = preset != null && preset != active
+        if (rebuild && recorder != null) { publishCameraStatus(); return }
+        if (rebuild) {
+            val replacement = ScreenEncoder(preset.width, preset.height, resources.displayMetrics.densityDpi, preset.fps) { d, k, ps, cap, us ->
+                srv.sendFrame(d, k, ps, cap, us)
+                recorder?.video(d, k, cap)
+            }
+            replacement.exactSize = true
+            replacement.requiredCodec = if (old.codecName == "hevc") MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
+            val surface = try {
+                replacement.reconfigure(preset.width, preset.height, old.preset)
+                replacement.prepare()
+                replacement.startForSurface()
+            } catch (e: Exception) {
+                replacement.stop()
+                Log.w(TAG, "Couldn't change camera video size", e)
+                publishCameraStatus()
+                return
+            }
+            cam.close()
+            old.stop()
+            encoder = replacement
+            cameraSurface = surface
+            srv.width = replacement.width
+            srv.height = replacement.height
+            srv.fps = replacement.fps
+            srv.sendControl(Control13.size(replacement.width, replacement.height))
+        }
+        val target = cameraSurface ?: return
+        val currentEncoder = encoder ?: return
+        if (cameraLive && (rebuild || lens != cam.facing)) cam.open(lens, target, currentEncoder.fps)
+        else cam.choose(lens)
+        cam.setControls(settings.aeAfLock, settings.torch) {
+            main.post { if (camera === cam) publishCameraStatus() }
+        }
         cameraFacing = cam.facing
         overlay?.refresh()
         val enc = encoder

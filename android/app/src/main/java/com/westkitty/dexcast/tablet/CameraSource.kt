@@ -44,9 +44,9 @@ object CameraPlan {
     fun parseFacing(s: String?): String? = when (s) { FRONT -> FRONT; BACK -> BACK; else -> null }
 
     /** Picks a steady 30 fps auto-exposure range: exactly [30,30] if offered, else the widest range ending at 30. */
-    fun fpsRange(ranges: List<Pair<Int, Int>>): Pair<Int, Int>? =
-        ranges.firstOrNull { it.first == FPS && it.second == FPS }
-            ?: ranges.filter { it.second == FPS }.maxByOrNull { it.first }
+    fun fpsRange(ranges: List<Pair<Int, Int>>, fps: Int = FPS): Pair<Int, Int>? =
+        ranges.firstOrNull { it.first == fps && it.second == fps }
+            ?: ranges.filter { it.second == fps }.maxByOrNull { it.first }
 
     /** Control message the Mac mixer sends: {"type":"camera","facing":"front"|"back"|"flip"}. */
     const val TYPE = "camera"
@@ -88,6 +88,10 @@ class CameraSource(context: Context) {
     private val lock = Any()
     private var device: CameraDevice? = null
     private var session: CameraCaptureSession? = null
+    private var requestTarget: Surface? = null
+    @Volatile private var frameRate = CameraPlan.FPS
+    @Volatile var torch = false; private set
+    @Volatile var aeAfLock = false; private set
     /** Bumped by every open()/close(): callbacks from an older open close their camera and stay quiet. */
     private var gen = 0
     @Volatile var facing = CameraPlan.BACK; private set
@@ -100,6 +104,30 @@ class CameraSource(context: Context) {
 
     fun available(): List<String> = listOf(CameraPlan.BACK, CameraPlan.FRONT).filter { cameraId(it) != null }
 
+    private fun characteristics(f: String) = cameraId(f)?.let { mgr.getCameraCharacteristics(it) }
+
+    fun hasTorch(f: String = facing): Boolean =
+        characteristics(f)?.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+
+    fun canLock(f: String = facing): Boolean {
+        val caps = characteristics(f) ?: return false
+        return caps.get(CameraCharacteristics.CONTROL_AE_LOCK_AVAILABLE) == true &&
+            caps.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)?.contains(CaptureRequest.CONTROL_AF_MODE_AUTO) == true
+    }
+
+    private fun ranges(caps: CameraCharacteristics?) =
+        caps?.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+            ?.map { it.lower to it.upper }.orEmpty()
+
+    fun supports(f: String, preset: CameraPreset): Boolean {
+        val caps = characteristics(f) ?: return false
+        val size = CameraPlan.Size(preset.width, preset.height)
+        if (size !in sizes(f) || CameraPlan.fpsRange(ranges(caps), preset.fps) == null) return false
+        val map = caps.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return false
+        val minNanos = map.getOutputMinFrameDuration(MediaCodec::class.java, android.util.Size(size.w, size.h))
+        return minNanos == 0L || minNanos <= 1_000_000_000L / preset.fps + 1
+    }
+
     private fun sizes(f: String): Set<CameraPlan.Size> = try {
         val id = cameraId(f)
         val map = id?.let { mgr.getCameraCharacteristics(it).get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) }
@@ -110,11 +138,16 @@ class CameraSource(context: Context) {
     fun planSize(): CameraPlan.Size? = CameraPlan.pick(available().map { sizes(it) })
 
     @SuppressLint("MissingPermission")   // ShareService checks CAMERA before calling this.
-    fun open(f: String, target: Surface) {
+    fun open(f: String, target: Surface, fps: Int = CameraPlan.FPS) {
         close()
         val chosen = if (cameraId(f) != null) f else CameraPlan.other(f)
         val id = cameraId(chosen) ?: run { onError?.invoke("This device has no camera DexCast can use"); return }
+        if (facing != chosen) {
+            torch = false
+            aeAfLock = false
+        }
         facing = chosen
+        frameRate = fps
         val my = synchronized(lock) { gen }
         fun current() = synchronized(lock) { my == gen }
         try {
@@ -140,19 +173,10 @@ class CameraSource(context: Context) {
             @Suppress("DEPRECATION")
             d.createCaptureSession(listOf(target), object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(s: CameraCaptureSession) {
-                    val keep = synchronized(lock) { if (my == gen && device === d) { session = s; true } else false }
+                    val keep = synchronized(lock) { if (my == gen && device === d) { session = s; requestTarget = target; true } else false }
                     if (!keep) { s.close(); return }
                     try {
-                        val req = d.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
-                            addTarget(target)
-                            set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
-                            set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
-                            val ranges = mgr.getCameraCharacteristics(d.id)
-                                .get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
-                                ?.map { it.lower to it.upper } ?: emptyList()
-                            CameraPlan.fpsRange(ranges)?.let { set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(it.first, it.second)) }
-                        }
-                        s.setRepeatingRequest(req.build(), null, handler)
+                        repeatRequest(d, s, target, focusTrigger = aeAfLock)
                     } catch (e: Exception) { if (synchronized(lock) { my == gen }) onError?.invoke("Camera didn't start: ${e.message}") }
                 }
                 override fun onConfigureFailed(s: CameraCaptureSession) {
@@ -162,15 +186,71 @@ class CameraSource(context: Context) {
         } catch (e: Exception) { if (synchronized(lock) { my == gen }) onError?.invoke("Camera didn't start: ${e.message}") }
     }
 
+    fun setControls(lockExposureAndFocus: Boolean?, light: Boolean?, onApplied: () -> Unit) {
+        handler.post {
+            synchronized(lock) {
+                val previousLock = aeAfLock
+                val previousTorch = torch
+                aeAfLock = (lockExposureAndFocus ?: aeAfLock) && canLock()
+                torch = (light ?: torch) && hasTorch()
+                val d = device
+                val s = session
+                val target = requestTarget
+                if (d != null && s != null && target != null) {
+                    try {
+                        repeatRequest(d, s, target, focusTrigger = aeAfLock != previousLock)
+                    } catch (e: Exception) {
+                        aeAfLock = previousLock
+                        torch = previousTorch
+                        Log.w("DexCamera", "Camera rejected the settings", e)
+                    }
+                }
+            }
+            onApplied()
+        }
+    }
+
+    private fun repeatRequest(d: CameraDevice, s: CameraCaptureSession, target: Surface, focusTrigger: Boolean) {
+        val caps = mgr.getCameraCharacteristics(d.id)
+        val req = d.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+            addTarget(target)
+            set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+            val afModes = caps.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)
+            if (aeAfLock) set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
+            else if (afModes?.contains(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO) == true)
+                set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+            if (caps.get(CameraCharacteristics.CONTROL_AE_LOCK_AVAILABLE) == true)
+                set(CaptureRequest.CONTROL_AE_LOCK, aeAfLock)
+            if (caps.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true)
+                set(CaptureRequest.FLASH_MODE, if (torch) CaptureRequest.FLASH_MODE_TORCH else CaptureRequest.FLASH_MODE_OFF)
+            CameraPlan.fpsRange(ranges(caps), frameRate)?.let {
+                set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(it.first, it.second))
+            }
+        }
+        if (focusTrigger) {
+            req.set(CaptureRequest.CONTROL_AF_TRIGGER, if (aeAfLock) CaptureRequest.CONTROL_AF_TRIGGER_START
+                else CaptureRequest.CONTROL_AF_TRIGGER_CANCEL)
+            s.capture(req.build(), null, handler)
+            req.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
+        }
+        s.setRepeatingRequest(req.build(), null, handler)
+    }
+
     /** Stops capturing and frees the camera (the green privacy dot goes away). Safe to call any time. */
     fun close() {
-        val (s, d) = synchronized(lock) { gen++; val pair = session to device; session = null; device = null; pair }
+        val (s, d) = synchronized(lock) { gen++; val pair = session to device; session = null; device = null; requestTarget = null; pair }
         try { s?.close() } catch (_: Exception) {}
         try { d?.close() } catch (_: Exception) {}
     }
 
     /** Lets the service pick front/back while the camera is off (standby). */
-    fun choose(f: String) { if (cameraId(f) != null) facing = f }
+    fun choose(f: String) {
+        if (f != facing && cameraId(f) != null) {
+            facing = f
+            torch = false
+            aeAfLock = false
+        }
+    }
 
     fun release() {
         close()

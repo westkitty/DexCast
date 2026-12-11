@@ -88,6 +88,12 @@ final class AndroidCameraSource: MixerSource {
     let fills = true
     private(set) var status = "not started"
     var onStatus: ((String) -> Void)?
+    private(set) var cameraCapabilities: CameraCapabilities?
+    private(set) var cameraState = CameraSettings()
+
+    func adjustCamera(_ settings: CameraSettings) {
+        session?.sendCameraSettings(settings)
+    }
     /// The camera refused us (wrong or missing pairing code): the UI asks for the code.
     /// v8.3.1: always called on the MAIN thread (it shows an alert); the network queue is never blocked.
     var onNeedsCode: ((String) -> Void)?
@@ -126,11 +132,21 @@ final class AndroidCameraSource: MixerSource {
         }
         if !pairCode.isEmpty { o.pairCode = pairCode }
         o.viewerLabel = viewerLabel
+        o.cameraControls = true
         if o.trust.isEmpty && o.pairCode.isEmpty { set("needs the pairing code shown on the phone/tablet"); needCode(); return }
         let dec = ViewerDecoder(layer: layer)
         dec.sampleTap = { [weak self] sb in self?.pixel.decode(sb) }
         let s = ViewerSession(opts: o, decoder: dec)
         s.audioOn = false
+        s.onCameraCapabilities = { [weak self, weak s] caps in
+            guard let self, self.session === s else { return }
+            self.cameraCapabilities = caps
+            if caps == nil { self.cameraState = CameraSettings() }
+        }
+        s.onCameraState = { [weak self, weak s] state in
+            guard let self, self.session === s else { return }
+            self.cameraState = state
+        }
         // Camera gone (phone stopped, Wi-Fi drop): show black, not a frozen picture, until it's back.
         s.onStats = { [weak self] light, _ in if light == .off { self?.frame.clear() } }
         s.onTitle = { [weak self] t in self?.set(t.components(separatedBy: " — ").last ?? t) }
@@ -156,6 +172,8 @@ final class AndroidCameraSource: MixerSource {
 
     private func stopSession() {
         session?.stop(); session = nil
+        cameraCapabilities = nil
+        cameraState = CameraSettings()
         pixel.invalidate()
     }
 

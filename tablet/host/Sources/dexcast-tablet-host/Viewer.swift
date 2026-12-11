@@ -14,6 +14,7 @@ import DexMirrorProtocol
 struct ViewerOptions {
     /// v8.3: how this viewer introduces itself (the Webcam Mixer says so; the phone shows "Streaming to …").
     var viewerLabel: String? = nil
+    var cameraControls = false
     var host: String?
     var port: UInt16 = ShareDefaults.controlPort
     var pairCode = ""
@@ -110,6 +111,8 @@ final class ViewerSession {
     var onNotice: ((String) -> Void)?
     var onClipboard: ((String) -> Void)?
     /// v8.2: the sharing device's display name from its welcome (main thread).
+    var onCameraState: ((CameraSettings) -> Void)?
+    var onCameraCapabilities: ((CameraCapabilities?) -> Void)?
     var onRemoteName: ((String) -> Void)?
     private(set) var connected = false
     private var lossMeter = LossMeter()
@@ -322,7 +325,7 @@ final class ViewerSession {
                           name: opts.viewerLabel ?? (Host.current().localizedName ?? "Mac"),
                           maxWidth: Int(screen.width * scale), maxHeight: Int(screen.height * scale),
                           maxFps: 120, transport: .udp,
-                          audio: audioOn, quality: preset.rawValue, features: Proto14.features)))
+                          audio: audioOn, quality: preset.rawValue, features: Proto14.features + (opts.cameraControls ? ["camera-control"] : []))))
         receiveControl(c)
         title("pairing…")
     }
@@ -400,6 +403,10 @@ final class ViewerSession {
             rttMs = Double(HostClock.nowUs() - t) / 1000
         case .clipboard(let text):
             DispatchQueue.main.async { self.onClipboard?(text) }
+        case .cameraState(let settings) where tabletFeatures.contains("camera-control"):
+            DispatchQueue.main.async { self.onCameraState?(settings) }
+        case .cameraCapabilities(let caps) where tabletFeatures.contains("camera-control"):
+            DispatchQueue.main.async { self.onCameraCapabilities?(caps) }
         case .size(let w, let h):
             // Rotation: the tablet rebuilt its encoder. The decoder also notices from the new SPS.
             let size = CGSize(width: w, height: h)
@@ -657,6 +664,13 @@ final class ViewerSession {
     /// Input from the window (any thread).
     func sendInput(_ m: ControlMessage) { queue.async { self.send(m) } }
 
+    func sendCameraSettings(_ settings: CameraSettings) {
+        queue.async {
+            guard self.connected, self.tabletFeatures.contains("camera-control") else { return }
+            self.send(.cameraControl(settings))
+        }
+    }
+
     /// v8: an already-framed control message the enum doesn't model (e.g. the camera flip command).
     func sendRawControl(_ framed: Data) {
         queue.async { self.control?.send(content: framed, completion: .contentProcessed { _ in }) }
@@ -678,7 +692,10 @@ final class ViewerSession {
         connected = false
         for (_, e) in incoming { try? e.fh.close(); try? FileManager.default.removeItem(at: e.part) }
         incoming = [:]
-        DispatchQueue.main.async { self.onStats?(.off, "not connected") }
+        DispatchQueue.main.async {
+            self.onCameraCapabilities?(nil)
+            self.onStats?(.off, "not connected")
+        }
     }
 
     private func failedToConnect(_ e: NWError) {

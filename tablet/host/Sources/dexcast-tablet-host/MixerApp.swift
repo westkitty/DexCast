@@ -651,6 +651,62 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         return "\(kind) (\(model))"
     }
 
+    private func addCameraControls(to menu: NSMenu, slot: Int, id: String) {
+        let heading = NSMenuItem(title: "Camera controls", action: nil, keyEquivalent: "")
+        let controls = NSMenu()
+        controls.autoenablesItems = false
+        let camera = mixer.sources[id] as? AndroidCameraSource
+        let state = camera?.cameraState ?? CameraSettings()
+        let caps = camera?.cameraCapabilities
+        let canChange = canChangeCamera(id)
+        func choice(_ title: String, _ settings: CameraSettings, checked: Bool, enabled: Bool = true) {
+            guard let data = try? JSONEncoder().encode(settings) else { return }
+            addMenuItem(controls, title, #selector(adjustAndroidCamera(_:)),
+                        info: ["slot": slot, "id": id, "settings": data], checked: checked, enabled: enabled && canChange)
+            controls.items.last?.toolTip = "Set " + title.lowercased() + " on this Android camera"
+        }
+        if let caps {
+            for lens in caps.lenses ?? [] {
+                choice(lens == .front ? "Front camera" : "Back camera",
+                       CameraSettings(lens: lens), checked: state.lens == lens)
+            }
+            choice("Lock exposure and focus", CameraSettings(aeAfLock: state.aeAfLock != true),
+                   checked: state.aeAfLock == true, enabled: caps.aeAfLock == true)
+            choice("Torch", CameraSettings(torch: state.torch != true),
+                   checked: state.torch == true, enabled: caps.torch == true)
+            for preset in caps.presets ?? [] {
+                choice(preset.rawValue, CameraSettings(preset: preset), checked: state.preset == preset)
+            }
+        } else {
+            let fallback = NSMenuItem(title: "Flip camera", action: #selector(flipAndroidCamera(_:)), keyEquivalent: "")
+            fallback.target = self
+            fallback.representedObject = id
+            fallback.isEnabled = camera != nil && canChange
+            fallback.toolTip = "Switch between the front and back cameras"
+            controls.addItem(fallback)
+        }
+        if !canChange { heading.toolTip = "This camera is on air. Turn off Studio Mode to change its camera settings." }
+        heading.submenu = controls
+        menu.addItem(heading)
+    }
+
+    private func canChangeCamera(_ id: String) -> Bool {
+        !studio.enabled || !studio.liveScene.visible().contains(id)
+    }
+
+    @objc private func flipAndroidCamera(_ item: NSMenuItem) {
+        guard let id = item.representedObject as? String, canChangeCamera(id) else { return }
+        (mixer.sources[id] as? AndroidCameraSource)?.camera("flip")
+    }
+
+    @objc private func adjustAndroidCamera(_ item: NSMenuItem) {
+        guard let info = item.representedObject as? [String: Any],
+              let slot = info["slot"] as? Int, let id = info["id"] as? String,
+              scene.slots[safe: slot] == id, canChangeCamera(id), let data = info["settings"] as? Data,
+              let settings = try? JSONDecoder().decode(CameraSettings.self, from: data) else { return }
+        (mixer.sources[id] as? AndroidCameraSource)?.adjustCamera(settings)
+    }
+
     private func addMenuItem(_ menu: NSMenu, _ title: String, _ action: Selector, info: [String: Any], checked: Bool = false, enabled: Bool = true) {
         let i = NSMenuItem(title: title, action: action, keyEquivalent: "")
         i.target = self
@@ -690,6 +746,9 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         menu.addItem(.separator())
         addMenuItem(menu, "Add Android camera…", #selector(addAndroidForTile(_:)), info: ["slot": slot])
         addMenuItem(menu, "Empty / remove", #selector(assignSource(_:)), info: ["slot": slot], checked: current == nil, enabled: current != nil)
+        if let id = current, id.hasPrefix("android:") {
+            addCameraControls(to: menu, slot: slot, id: id)
+        }
         if scene.layout.hasMain, scene.layout != .single {
             menu.addItem(.separator())
             addMenuItem(menu, "Make main / on air", #selector(makeMainTile(_:)), info: ["slot": slot], checked: scene.program == slot, enabled: current != nil)

@@ -327,3 +327,19 @@ onto the viewer. Saved to Downloads/DexCast.
 
 One per line: `window <CGWindowID>`, `display`, `extend on|off`, `record on|off`, `forget`.
 `--window <id>` and `--list-windows` (JSON) are the matching command-line options.
+
+### 0.9.0 camera controls
+
+A Mac Webcam Mixer that supports remote camera controls lists `camera-control` in
+`hello.features`. A camera sender echoes it in `welcome.features` for that paired
+connection. Both sides wait for negotiation before sending new message types.
+
+- Mixer → camera: `{"type":"cameraControl","cameraControl":{"lens":"front","aeAfLock":true,"torch":false,"preset":"720p30"}}`
+- Camera → mixer: `{"type":"cameraCapabilities","cameraCapabilities":{"lenses":["front","back"],"aeAfLock":true,"torch":true,"presets":["720p30","1080p30"]}}`
+- Camera → mixer: `{"type":"cameraState","cameraState":{"lens":"back","aeAfLock":false,"torch":false,"preset":"1080p30"}}`
+
+All payload fields are optional. A missing command field leaves that setting alone.
+Lenses are `front` and `back`. Presets are `720p30`, `1080p30` and `1080p60`.
+Lock, torch and preset capabilities describe the current lens. Unsupported requests
+keep the current setting. The camera sends its current capabilities and settings
+on connect and after changes. The existing `camera` flip command remains supported.

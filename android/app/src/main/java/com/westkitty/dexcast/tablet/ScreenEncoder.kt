@@ -36,6 +36,7 @@ class ScreenEncoder(
     @Volatile var preset: QualityPreset = QualityPreset.BALANCED; private set
     /** v8 camera: encode exactly this size (the camera writes the surface at its own size; no scaling). */
     var exactSize = false
+    var requiredCodec: String? = null
 
     /** Picks HEVC, falling back to H.264, and a size the encoder supports. Call before start(). */
     fun prepare() {
@@ -49,6 +50,7 @@ class ScreenEncoder(
         )
         var lastError: Exception? = null
         for ((mime, extras, bitrate) in attempts) {
+            if (requiredCodec != null && mime != requiredCodec) continue
             var c: MediaCodec? = null
             try {
                 c = MediaCodec.createEncoderByType(mime)
@@ -61,6 +63,8 @@ class ScreenEncoder(
                     val scaled = fitEven(w, h, (w * 0.8).toInt(), (h * 0.8).toInt())
                     w = scaled.first; h = scaled.second
                 }
+                if (requiredCodec != null && !video.areSizeAndRateSupported(w, h, fps.toDouble()))
+                    error("The encoder does not support this size and frame rate")
                 val f = MediaFormat.createVideoFormat(mime, w, h).apply {
                     setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
                     setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
