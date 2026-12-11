@@ -60,6 +60,7 @@ final class MixerController {
     private(set) var sources: [String: MixerSource] = [:]           // main thread
     private var snapshot: [String: (LatestFrame, Bool)] = [:]        // render queue
     private var lastSinkTry = Date.distantPast
+    private var outputEnabled = true
     private var frameNo = 0
     private var draftEngine: MixerEngine?
     private var lastGood: [String: (buffer: CVPixelBuffer, time: CFTimeInterval)] = [:]
@@ -92,6 +93,20 @@ final class MixerController {
         sources[id]?.stop()
         sources[id] = nil
         sync()
+    }
+
+    func setOutputEnabled(_ enabled: Bool) {
+        q.async {
+            guard self.outputEnabled != enabled else { return }
+            self.outputEnabled = enabled
+            self.lastSinkTry = .distantPast
+            if !enabled {
+                self.sink.disconnect()
+                let message = "Zoom output is paused"
+                Status.emit(["event": "mixer-output", "connected": false, "error": message])
+                DispatchQueue.main.async { self.onOutput?(nil, message) }
+            }
+        }
     }
 
     func setStudio(_ state: StudioModeState, take: Bool = false) {
@@ -144,14 +159,14 @@ final class MixerController {
             frames[id] = (last.buffer, entry.1)
         }
         guard let pb = engine.render(engine.compose(now: now, holding: holding) { frames[$0] }) else { return }
-        if !sink.isConnected && Date().timeIntervalSince(lastSinkTry) > 3 {
+        if outputEnabled && !sink.isConnected && Date().timeIntervalSince(lastSinkTry) > 3 {
             lastSinkTry = Date()
             let ok = sink.connect()
             let name = sink.deviceName, err = sink.lastError
             Status.emit(["event": "mixer-output", "connected": ok, "device": name ?? "", "error": err])
             DispatchQueue.main.async { self.onOutput?(name, err) }
         }
-        sink.send(pb)
+        if outputEnabled { sink.send(pb) }
         frameNo += 1
         if frameNo % 2 == 0 {
             let preview: CVPixelBuffer
@@ -178,6 +193,8 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     private var window: NSWindow?
     private let mixer = MixerController()
     private var studio = StudioModeState()
+    private var zoomOutput = true
+    private var bridge: MixerBridge?
     private var scene: MixScene {
         get { studio.draftScene }
         set { studio.edit(newValue) }
@@ -250,6 +267,11 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         }
         mixer.onOutput = { [weak self] name, err in self?.showOutput(name, err) }
         mixer.start()
+        bridge = try? MixerBridge { [weak self] command in
+            guard let self else { return MixerState(available: false) }
+            if let command { self.handleMixerCommand(command) }
+            return self.currentMixerState()
+        }
         statusTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             self?.refreshSources()
             // Started by DexCast and DexCast is gone: stop (unless the user is working in the window).
@@ -284,7 +306,42 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         NSApp.activate(ignoringOtherApps: true)
         Status.emit(["event": "mixer-window", "open": true])
     }
-    func applicationWillTerminate(_ notification: Notification) { mixer.stop(); browser?.cancel() }
+    func applicationWillTerminate(_ notification: Notification) {
+        bridge = nil
+        mixer.stop()
+        browser?.cancel()
+    }
+
+    private func currentMixerState() -> MixerState {
+        let slots = scene.slots.indices.compactMap { slot -> MixerState.Slot? in
+            guard let id = scene.slots[slot] else { return nil }
+            let name = sourceTitle(id, choices.first { $0.id == id }?.label ?? id)
+            return MixerState.Slot(index: slot, name: name, hidden: scene.look(slot).hidden)
+        }
+        return MixerState(available: true, layout: scene.layout.rawValue, program: scene.program,
+                          slots: slots, zoomOutput: zoomOutput, preview: studio.enabled)
+    }
+
+    private func handleMixerCommand(_ command: MixerCommand) {
+        if command.action == "setZoomOutput", let enabled = command.enabled {
+            setZoomOutput(enabled)
+            return
+        }
+        var next = scene
+        guard command.apply(to: &next) else { return }
+        scene = next
+        applyScene()
+        lookPanel.refreshIfShowing()
+    }
+
+    private func setZoomOutput(_ enabled: Bool) {
+        zoomOutput = enabled
+        mixer.setOutputEnabled(enabled)
+        zoomOutputItem?.title = enabled ? "Pause Zoom output" : "Resume Zoom output"
+    }
+
+    private var zoomOutputItem: NSMenuItem?
+    @objc private func toggleZoomOutput() { setZoomOutput(!zoomOutput) }
 
     // MARK: window
 
@@ -1072,10 +1129,14 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         layoutItems += [.separator(), item("Flip Diagonal", #selector(flipDiagonal), "d", [.command, .option], target: self),
                         item("Reset Layout", #selector(resetLayout), "r", [.command, .option], target: self)]
         top("Layout", layoutItems)
+        let outputItem = item("Pause Zoom output", #selector(toggleZoomOutput), target: self)
+        outputItem.toolTip = "Pause or resume sending the mixer picture to Zoom"
+        zoomOutputItem = outputItem
         top("Studio", [
             item("Studio Mode", #selector(toggleStudio), "s", [.command, .shift], target: self),
             item("Go Live", #selector(goLive), "\r", [.command, .shift], target: self),
             item("Discard Draft", #selector(discardDraft), target: self),
+            .separator(), outputItem,
         ])
         top("Tile", [
             item("Select Next Tile", #selector(selectNextTile), "]", target: self),
@@ -1875,6 +1936,8 @@ enum MixerSelfTest {
         check("pairing-code request doesn't block the network queue", !codeBlocked, String(format: "%.0f ms", codeMs))
         check("no UI call ran off the main thread", UIGuard.violations.isEmpty, UIGuard.violations.joined(separator: ", "))
 
+        check("tablet mixer command crosses the local socket", mixerBridgeRoundTrip())
+
         // Output discovery must never crash; on CI there is no camera extension.
         let names = VirtualCameraSink.deviceNames()
         check("virtual camera discovery runs", true, names.isEmpty ? "no virtual camera found" : names.joined(separator: ", "))
@@ -1882,6 +1945,32 @@ enum MixerSelfTest {
         Status.emit(["event": "mixer-selftest", "pass": allOK, "checks": checks.count, "msPerFrame": ms,
                      "failed": checks.filter { ($0["ok"] as? Bool) == false }.map { $0["name"] as? String ?? "" }])
         return allOK
+    }
+
+    private static func mixerBridgeRoundTrip() -> Bool {
+        let name = "mx-" + String(UUID().uuidString.prefix(8))
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(name, isDirectory: true)
+        var scene = MixScene()
+        guard let bridge = try? MixerBridge(folder: folder, handler: { command in
+            command?.apply(to: &scene)
+            return MixerState(available: true, layout: scene.layout.rawValue)
+        }) else { return false }
+        defer {
+            withExtendedLifetime(bridge) {}
+            try? FileManager.default.removeItem(at: folder)
+        }
+        func pump() { RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.02)) }
+        let deadline = Date().addingTimeInterval(2)
+        let socket = folder.appendingPathComponent("control").path
+        while !FileManager.default.fileExists(atPath: socket) && Date() < deadline { pump() }
+        var replied = false
+        var layout: String?
+        MixerBridge.request(.init(action: "setLayout", layout: "pip"), folder: folder, queue: .main) { state in
+            replied = true
+            layout = state?.layout
+        }
+        while !replied && Date() < deadline { pump() }
+        return layout == "pip"
     }
 
     /// Drives AndroidCameraSource.start() (no saved pairing, no code) from a background queue, like the real

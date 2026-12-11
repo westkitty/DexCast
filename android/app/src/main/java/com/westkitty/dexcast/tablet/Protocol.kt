@@ -267,6 +267,61 @@ object CameraControl {
                 .put("torch", torch).put("presets", org.json.JSONArray(presets.map { it.wire })))
 }
 
+data class MixerSlot(val index: Int, val name: String, val hidden: Boolean)
+data class MixerState(
+    val layout: String?,
+    val program: Int?,
+    val slots: List<MixerSlot>,
+    val zoomOutput: Boolean?,
+    val preview: Boolean,
+)
+
+data class MixerCommand(val action: String, val layout: String? = null, val slot: Int? = null, val enabled: Boolean? = null)
+
+object MixerControl {
+    const val FEATURE = "mixer-controls"
+    private const val STATE = "mixerState"
+    private const val COMMAND = "mixerCommand"
+    val layouts = linkedMapOf(
+        "single" to "Single", "side-by-side" to "Side by side", "stacked" to "Stacked",
+        "pip" to "Picture-in-picture", "2x2" to "2 × 2 grid", "3x3" to "3 × 3 grid",
+        "big-strip" to "Big + strip", "sidebar" to "Main + sidebar",
+        "spotlight" to "Spotlight", "diagonal" to "Diagonal",
+    )
+    val mainLayouts = setOf("single", "pip", "big-strip", "sidebar", "spotlight")
+
+    fun command(value: MixerCommand): JSONObject = JSONObject().put("type", COMMAND).put(COMMAND,
+        JSONObject().put("action", value.action).put("layout", value.layout).put("slot", value.slot).put("enabled", value.enabled))
+
+    fun parseCommand(o: JSONObject): MixerCommand? {
+        if (o.optString("type") != COMMAND) return null
+        val body = o.optJSONObject(COMMAND) ?: return null
+        val action = body.optString("action")
+        return when (action) {
+            "setLayout" -> body.optString("layout").takeIf { it in layouts }?.let { MixerCommand(action, layout = it) }
+            "makeMain", "toggleHide" -> (body.opt("slot") as? Int)?.takeIf { it in 0..8 }?.let { MixerCommand(action, slot = it) }
+            "setZoomOutput" -> (body.opt("enabled") as? Boolean)?.let { MixerCommand(action, enabled = it) }
+            else -> null
+        }
+    }
+
+    fun isState(o: JSONObject) = o.optString("type") == STATE
+
+    fun parseState(o: JSONObject): MixerState? {
+        if (!isState(o)) return null
+        val body = o.optJSONObject(STATE) ?: return null
+        if (!body.optBoolean("available")) return null
+        val slots = body.optJSONArray("slots")
+        val feeds = (0 until minOf(slots?.length() ?: 0, 9)).mapNotNull { i ->
+            val feed = slots?.optJSONObject(i) ?: return@mapNotNull null
+            val index = (feed.opt("index") as? Int)?.takeIf { it in 0..8 } ?: return@mapNotNull null
+            MixerSlot(index, feed.optString("name").take(120), feed.optBoolean("hidden"))
+        }.distinctBy { it.index }
+        return MixerState(body.optString("layout").takeIf { it in layouts }, body.opt("program") as? Int,
+            feeds, body.opt("zoomOutput") as? Boolean, body.optBoolean("preview"))
+    }
+}
+
 object Control {
     /** v4: set from the app's "Play Mac audio" switch. */
     @Volatile var macAudio = true

@@ -343,3 +343,20 @@ Lenses are `front` and `back`. Presets are `720p30`, `1080p30` and `1080p60`.
 Lock, torch and preset capabilities describe the current lens. Unsupported requests
 keep the current setting. The camera sends its current capabilities and settings
 on connect and after changes. The existing `camera` flip command remains supported.
+
+### 0.9.0 tablet mixer controls
+
+The tablet lists `mixer-controls` in `hello.features`. The screen host echoes the
+feature in the paired viewer's welcome. A phone remote's separate control link
+does not accept these messages. The screen host relays commands through a
+same-user local socket. Only the mixer controls its video output.
+
+- Host → tablet: `{"type":"mixerState","mixerState":{"available":true,"layout":"pip","program":0,"slots":[{"index":0,"name":"Phone","hidden":false}],"zoomOutput":true,"preview":false}}`
+- Tablet → host: `{"type":"mixerCommand","mixerCommand":{"action":"setLayout","layout":"pip"}}`
+
+Other actions are `makeMain` and `toggleHide` with `slot` (0–8), and
+`setZoomOutput` with `enabled` (boolean). All payload fields are optional.
+Incomplete or invalid commands have no effect. A state with `available:false`
+means there is no running mixer. `preview:true` means scene edits are routed to
+the draft. Zoom output pause/resume takes effect immediately. Monitor selection
+continues to use the independent `select` message.

@@ -31,6 +31,8 @@ public struct CameraCapabilities: Codable, Equatable {
 /// Control-channel messages (TCP, default port 47100). Each message is a
 /// 4-byte big-endian length followed by a UTF-8 JSON object with a "type" key.
 public enum ControlMessage: Equatable {
+    case mixerState(MixerState)
+    case mixerCommand(MixerCommand)
     case cameraControl(CameraSettings)
     case cameraState(CameraSettings)
     case cameraCapabilities(CameraCapabilities)
@@ -167,6 +169,8 @@ public enum ControlMessage: Equatable {
 
     private struct Envelope: Codable {
         var type: String
+        var mixerState: MixerState?
+        var mixerCommand: MixerCommand?
         var cameraControl: CameraSettings?
         var cameraState: CameraSettings?
         var cameraCapabilities: CameraCapabilities?
@@ -219,6 +223,8 @@ public enum ControlMessage: Equatable {
     public func json() throws -> Data {
         var e = Envelope(type: "")
         switch self {
+        case .mixerState(let state): e.type = "mixerState"; e.mixerState = state
+        case .mixerCommand(let command): e.type = "mixerCommand"; e.mixerCommand = command
         case .cameraControl(let settings): e.type = "cameraControl"; e.cameraControl = settings
         case .cameraState(let settings): e.type = "cameraState"; e.cameraState = settings
         case .cameraCapabilities(let caps): e.type = "cameraCapabilities"; e.cameraCapabilities = caps
@@ -269,6 +275,8 @@ public enum ControlMessage: Equatable {
             return v
         }
         switch e.type {
+        case "mixerState": return .mixerState(e.mixerState ?? MixerState())
+        case "mixerCommand": return .mixerCommand(e.mixerCommand ?? MixerCommand())
         case "cameraControl": return .cameraControl(e.cameraControl ?? CameraSettings())
         case "cameraState": return .cameraState(e.cameraState ?? CameraSettings())
         case "cameraCapabilities": return .cameraCapabilities(e.cameraCapabilities ?? CameraCapabilities())

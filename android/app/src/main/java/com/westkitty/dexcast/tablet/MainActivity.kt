@@ -61,6 +61,16 @@ class MainActivity : Activity() {
     private lateinit var overlay: TextView
     /** v8.11: short pill at the top ("Display 2 · External (LG)") after a four-finger swipe, and the one-time tip. */
     private lateinit var switchPill: TextView
+    private lateinit var videoGestures: GestureDetector
+    private lateinit var mixerStrip: LinearLayout
+    private lateinit var mixerPill: Button
+    private lateinit var mixerButtons: android.widget.HorizontalScrollView
+    private lateinit var mixerLayout: Button
+    private lateinit var mixerMain: Button
+    private lateinit var mixerHide: Button
+    private lateinit var mixerOutput: Button
+    private var mixerState: MixerState? = null
+    private var mixerExpanded = false
     private val monitorSwipe by lazy { MonitorSwipe(minTravelPx = dp(140).toFloat()) }
     private var swipeTipShown = false
     private val hidePill = Runnable { switchPill.animate().alpha(0f).setDuration(200).withEndAction { switchPill.visibility = View.GONE }.start() }
@@ -253,7 +263,7 @@ class MainActivity : Activity() {
         slots[1]!!.visibility = View.GONE
         root.addView(videoRow, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
 
-        val gestures = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
+        videoGestures = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
             override fun onSingleTapConfirmed(e: MotionEvent): Boolean { toggleControls(); return true }
             override fun onDoubleTap(e: MotionEvent): Boolean { setBoth(!both); return true }
             override fun onFling(e1: MotionEvent?, e2: MotionEvent, vx: Float, vy: Float): Boolean {
@@ -262,8 +272,7 @@ class MainActivity : Activity() {
             }
         })
         videoRow.setOnTouchListener { _, ev ->
-            // v8.11: a four-finger swipe switches Mac monitors in both touch modes, before anything reaches the Mac.
-            if (!onMonitorSwipe(ev, gestures)) { if (controllingMac()) onControlTouch(ev) else onVideoTouch(ev, gestures) }
+            if (controllingMac()) onControlTouch(ev) else onVideoTouch(ev, videoGestures)
             true
         }
         videoRow.setOnGenericMotionListener { _, ev -> onPenHover(ev) }
@@ -384,6 +393,7 @@ class MainActivity : Activity() {
             "three-finger swipe up = Mission Control, down = App Exposé, left/right = switch Spaces. The S Pen draws with pressure and tilt. " +
             "Four-finger swipe toward the other screen = switch Mac monitors (works in both touch modes, never touches your Zoom camera). With Touch: View: two-finger swipe = other screen, double-tap = both screens. Reconnects by itself if Wi-Fi drops.", 17f, Color.rgb(170, 170, 170)).apply { setPadding(0, dp(24), 0, 0) })
         connectPanel.addView(form)
+        buildMixerStrip()
         root.addView(connectPanel, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
     }
 
@@ -414,6 +424,91 @@ class MainActivity : Activity() {
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> if (twoFinger) { twoFinger = false; return }
         }
         if (!twoFinger) gestures.onTouchEvent(ev)
+    }
+
+    private fun buildMixerStrip() {
+        fun control(title: String, help: String, action: () -> Unit): Button = button(title, action).apply {
+            minHeight = dp(48); minimumHeight = dp(48)
+            minWidth = dp(48); minimumWidth = dp(48)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+            setPadding(dp(12), dp(4), dp(12), dp(4))
+            tooltipText = help
+        }
+        mixerStrip = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.END
+            visibility = View.GONE
+        }
+        mixerPill = control("Mixer controls", "Open or close the webcam controls") {
+            mixerExpanded = !mixerExpanded
+            renderMixerStrip()
+        }
+        mixerStrip.addView(mixerPill)
+        mixerButtons = android.widget.HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                mixerLayout = control("Layout", "Pick the webcam layout") { pickMixerLayout() }
+                mixerMain = control("Main tile", "Pick the main camera") { pickMixerSlot(mixerMain, true) }
+                mixerHide = control("Show or hide", "Show or hide a camera tile") { pickMixerSlot(mixerHide, false) }
+                mixerOutput = control("Pause Zoom", "Pause or resume the picture sent to Zoom") {
+                    mixerState?.zoomOutput?.let { sendMixer(MixerCommand("setZoomOutput", enabled = !it)) }
+                }
+                listOf(mixerLayout, mixerMain, mixerHide, mixerOutput).forEach {
+                    addView(it, spaced(it, 6))
+                }
+            })
+        }
+        mixerStrip.addView(mixerButtons)
+        root.addView(mixerStrip, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM or Gravity.END).apply { setMargins(dp(8), 0, dp(8), dp(8)) })
+    }
+
+    private fun renderMixerStrip() {
+        val state = mixerState
+        mixerStrip.visibility = if (state != null) View.VISIBLE else View.GONE
+        mixerButtons.visibility = if (state != null && mixerExpanded) View.VISIBLE else View.GONE
+        mixerPill.text = if (mixerExpanded) {
+            if (state?.preview == true) "Mixer preview · Close" else "Close mixer controls"
+        } else "Mixer controls"
+        mixerPill.contentDescription = mixerPill.text
+        mixerMain.isEnabled = state?.layout in MixerControl.mainLayouts && !state?.slots.isNullOrEmpty()
+        mixerHide.isEnabled = !state?.slots.isNullOrEmpty()
+        mixerOutput.isEnabled = state?.zoomOutput != null
+        mixerOutput.text = if (state?.zoomOutput == false) "Resume Zoom" else "Pause Zoom"
+        mixerOutput.contentDescription = mixerOutput.text
+    }
+
+    private fun sendMixer(command: MixerCommand) {
+        conn?.sendIf(MixerControl.FEATURE, MixerControl.command(command))
+    }
+
+    private fun pickMixerLayout() {
+        val popup = android.widget.PopupMenu(this, mixerLayout)
+        for ((id, title) in MixerControl.layouts) {
+            popup.menu.add(1, android.view.Menu.NONE, android.view.Menu.NONE, title).apply {
+                isCheckable = true
+                isChecked = mixerState?.layout == id
+                setOnMenuItemClickListener { sendMixer(MixerCommand("setLayout", layout = id)); true }
+            }
+        }
+        popup.show()
+    }
+
+    private fun pickMixerSlot(anchor: Button, main: Boolean) {
+        val state = mixerState ?: return
+        val popup = android.widget.PopupMenu(this, anchor)
+        for (slot in state.slots) {
+            val label = ('A' + slot.index) + "  " + slot.name
+            val title = if (main) label else (if (slot.hidden) "Show " else "Hide ") + label
+            popup.menu.add(title).apply {
+                if (main) { isCheckable = true; isChecked = slot.index == state.program }
+                setOnMenuItemClickListener {
+                    sendMixer(MixerCommand(if (main) "makeMain" else "toggleHide", slot = slot.index)); true
+                }
+            }
+        }
+        popup.show()
     }
 
     private fun showHosts(hosts: List<Pair<String, String>>) {
@@ -504,7 +599,9 @@ class MainActivity : Activity() {
             Math.round(refresh), t.usb, ConnListener(gen),
             token = prefs.getString("hostToken", null),
             proto = if (legacyProto) 3 else Proto14.HELLO_PROTO,
-            wake = true, autoQuality = quality == null).also { it.start() }
+            wake = true, autoQuality = quality == null,
+            helloExtras = if (legacyProto) null else org.json.JSONObject()
+                .put("features", org.json.JSONArray(listOf(MixerControl.FEATURE)))).also { it.start() }
     }
 
     /** Closes the current connection without triggering a reconnect. */
@@ -548,6 +645,15 @@ class MainActivity : Activity() {
             if (current()) main.post { if (current()) handleTrust(token, mac, mode, features) }
         }
         override fun onAudio(p: AudioPacket) { if (current()) recorder?.audio(p.payload, p.channels, p.sampleRate) }
+        override fun onControl(o: org.json.JSONObject) {
+            if (current() && MixerControl.isState(o)) main.post {
+                if (current() && conn?.has(MixerControl.FEATURE) == true) {
+                    mixerState = MixerControl.parseState(o)
+                    if (mixerState == null) mixerExpanded = false
+                    renderMixerStrip()
+                }
+            }
+        }
         override fun onRestart(reason: String) { if (current()) main.post { if (current()) statusText.text = reason } }
     }
 
@@ -630,6 +736,10 @@ class MainActivity : Activity() {
         main.removeCallbacks(statsTick)
         releaseDecoder(0); releaseDecoder(1)
         welcome = null
+        mixerState = null
+        mixerExpanded = false
+        renderMixerStrip()
+        monitorSwipe.onTouch(0, 0f, 0f)
     }
 
     private fun showConnectPanel(reason: String) {
@@ -655,6 +765,22 @@ class MainActivity : Activity() {
         switchPill.alpha = 1f
         switchPill.visibility = View.VISIBLE
         main.postDelayed(hidePill, ms)
+    }
+
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        if (welcome != null && ::videoGestures.isInitialized) {
+            val wasActive = monitorSwipe.active
+            if (onMonitorSwipe(event, videoGestures)) {
+                if (!wasActive) {
+                    // Cancel a button press if the four fingers first contacted the control strip.
+                    val cancel = MotionEvent.obtain(event).apply { action = MotionEvent.ACTION_CANCEL }
+                    super.dispatchTouchEvent(cancel)
+                    cancel.recycle()
+                }
+                return true
+            }
+        }
+        return super.dispatchTouchEvent(event)
     }
 
     /** Returns true while the touch belongs to the four-finger swipe (nothing is sent to the Mac meanwhile). */
