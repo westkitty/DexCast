@@ -418,7 +418,7 @@ struct TabletView: View {
 
             if !tablet.streamLines.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("HOST STATS").font(.system(size: 9, weight: .bold)).foregroundColor(.secondary)
+                    Text("HOST STATS").font(.system(size: 11, weight: .bold)).foregroundColor(.secondary)
                     ForEach(tablet.streamLines, id: \.self) { Text($0).font(.system(size: 11, design: .monospaced)) }
                 }
             }
@@ -843,10 +843,10 @@ struct TabletViewerPanel: View {
             }
             if !viewer.logLines.isEmpty {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("VIEWER LOG").font(.system(size: 9, weight: .bold)).foregroundColor(.secondary)
+                    Text("VIEWER LOG").font(.system(size: 11, weight: .bold)).foregroundColor(.secondary)
                     ScrollView {
                         VStack(alignment: .leading, spacing: 1) {
-                            ForEach(viewer.logLines, id: \.self) { Text($0).font(.system(size: 10, design: .monospaced)) }
+                            ForEach(viewer.logLines, id: \.self) { Text($0).font(.system(size: 11, design: .monospaced)) }
                         }
                     }
                     .frame(maxHeight: 120)

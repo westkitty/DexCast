@@ -25,6 +25,7 @@ class CameraActivity : Activity() {
     private lateinit var form: LinearLayout
     private var pendingFacing: String? = null
     private var note = ""
+    private var lastKey: String? = null
     private val tick = object : Runnable { override fun run() { render(); main.postDelayed(this, 1000) } }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -35,7 +36,7 @@ class CameraActivity : Activity() {
         setContentView(scroll)
     }
 
-    override fun onResume() { super.onResume(); main.post(tick) }
+    override fun onResume() { super.onResume(); lastKey = null; main.post(tick) }
     override fun onPause() { main.removeCallbacks(tick); super.onPause() }
 
     private fun render() {
@@ -43,6 +44,13 @@ class CameraActivity : Activity() {
         // Keep the screen on while the camera streams from this screen (some phones pause the camera when asleep).
         if (camOn) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        // v8.9: rebuild only when something shown changes. Rebuilding every second reset TalkBack focus and could
+        // swallow a tap that landed between two rebuilds.
+        val key = listOf(camOn, ShareService.running, ShareService.cameraLive, ShareService.cameraFacing,
+            ShareService.peerViewer, ShareService.viewerName, ShareService.status, ShareService.detail,
+            ShareService.pairCode, note).joinToString("\u0001")
+        if (key == lastKey) return
+        lastKey = key
         form.removeAllViews()
         form.addView(ui.title("Camera"))
         when {

@@ -71,12 +71,12 @@ final class LookPanelController: NSObject, NSWindowDelegate {
         heading.font = .systemFont(ofSize: 14, weight: .semibold)
         root.addArrangedSubview(heading)
         let tip = NSTextField(wrappingLabelWithString: "Drag the picture in the mixer to move it; scroll or pinch to zoom. Double-click puts zoom and position back.")
-        tip.font = .systemFont(ofSize: 11); tip.textColor = .secondaryLabelColor; tip.preferredMaxLayoutWidth = 380
+        tip.font = .systemFont(ofSize: 12); tip.textColor = .secondaryLabelColor; tip.preferredMaxLayoutWidth = 380
         root.addArrangedSubview(tip)
 
-        root.addArrangedSubview(section("Colour"))
+        root.addArrangedSubview(section("Color"))
         for r in Self.colorRows { root.addArrangedSubview(sliderRow(r)) }
-        root.addArrangedSubview(buttons([("Reset colour", #selector(resetColor))]))
+        root.addArrangedSubview(buttons([("Reset color", #selector(resetColor))]))
 
         root.addArrangedSubview(section("Transform"))
         fitPicker.target = self; fitPicker.action = #selector(fitChanged)
@@ -129,7 +129,7 @@ final class LookPanelController: NSObject, NSWindowDelegate {
         s.identifier = NSUserInterfaceItemIdentifier(r.key)
         s.widthAnchor.constraint(equalToConstant: 190).isActive = true
         let v = NSTextField(labelWithString: "")
-        v.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        v.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
         v.alignment = .right
         v.widthAnchor.constraint(equalToConstant: 52).isActive = true
         sliders[r.key] = s; values[r.key] = v

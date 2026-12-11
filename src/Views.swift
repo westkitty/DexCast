@@ -176,7 +176,7 @@ struct SidebarView: View {
                         .font(.system(size: 18, weight: .bold))
                         .foregroundColor(.primary)
                     Text("Sit With Dexter")
-                        .font(.system(size: 10, weight: .semibold))
+                        .font(.system(size: 12, weight: .semibold))
                         .foregroundColor(.secondary)
                 }
             }
@@ -235,7 +235,7 @@ struct SidebarView: View {
                 .padding(.vertical, 4)
             
             Text("QUICK CAST")
-                .font(.system(size: 9, weight: .bold))
+                .font(.system(size: 11, weight: .bold))
                 .foregroundColor(.secondary)
                 .padding(.horizontal, 4)
             
@@ -245,7 +245,7 @@ struct SidebarView: View {
             }
             
             Text("FIRE STICK (LEGACY)")
-                .font(.system(size: 9, weight: .bold))
+                .font(.system(size: 11, weight: .bold))
                 .foregroundColor(.secondary)
                 .padding(.horizontal, 4)
             
@@ -273,7 +273,7 @@ struct SidebarView: View {
             
             Group {
                 Text("SYSTEM TOOLS")
-                    .font(.system(size: 9, weight: .bold))
+                    .font(.system(size: 11, weight: .bold))
                     .foregroundColor(.secondary)
                     .padding(.horizontal, 4)
                 
@@ -337,7 +337,7 @@ struct HeaderView: View {
             
             VStack(alignment: .trailing, spacing: 2) {
                 Text("Active Profile")
-                    .font(.system(size: 9, weight: .bold))
+                    .font(.system(size: 11, weight: .bold))
                     .foregroundColor(.secondary)
                 Text(profileName)
                     .font(.system(size: 13, weight: .bold))
@@ -403,7 +403,7 @@ struct DashboardView: View {
             
             VStack(alignment: .leading, spacing: 10) {
                 Text("STREAM ROUTING PREFERENCE")
-                    .font(.system(size: 10, weight: .bold))
+                    .font(.system(size: 12, weight: .bold))
                     .foregroundColor(.secondary)
                     .padding(.horizontal, 4)
                 
@@ -433,7 +433,7 @@ struct DashboardView: View {
             
             VStack(alignment: .leading, spacing: 10) {
                 Text("SYSTEM CONNECTION GATES")
-                    .font(.system(size: 10, weight: .bold))
+                    .font(.system(size: 12, weight: .bold))
                     .foregroundColor(.secondary)
                     .padding(.horizontal, 4)
                 
@@ -477,7 +477,7 @@ struct DashboardView: View {
             
             VStack(alignment: .leading, spacing: 8) {
                 Text("TROUBLESHOOTING TIP")
-                    .font(.system(size: 9, weight: .bold))
+                    .font(.system(size: 11, weight: .bold))
                     .foregroundColor(.secondary)
                 
                 if state.adbAuthorized == "unauthorized" {
@@ -508,7 +508,7 @@ struct DashboardView: View {
                     Image(systemName: "square.3.stack.3d")
                         .foregroundColor(.orange)
                     Text("WIRELESS 3-SCREEN WORKSPACE GUIDE")
-                        .font(.system(size: 9, weight: .bold))
+                        .font(.system(size: 11, weight: .bold))
                         .foregroundColor(.secondary)
                 }
                 
@@ -518,27 +518,27 @@ struct DashboardView: View {
                         .foregroundColor(.primary)
                     
                     Text("1. Extended Tablet Screen:")
-                        .font(.system(size: 10, weight: .semibold))
+                        .font(.system(size: 12, weight: .semibold))
                         .foregroundColor(.orange)
                         .padding(.top, 2)
                     Text("On your Galaxy Tab S9 Ultra, swipe down quick settings and turn on 'Second Screen'. On your Mac, open Control Center → Screen Mirroring → select your Tablet, and ensure it is set to 'Extend Desktop'.")
-                        .font(.system(size: 10.5))
+                        .font(.system(size: 12))
                         .foregroundColor(.secondary)
                     
                     Text("2. Extended TV Screen:")
-                        .font(.system(size: 10, weight: .semibold))
+                        .font(.system(size: 12, weight: .semibold))
                         .foregroundColor(.orange)
                         .padding(.top, 2)
                     Text("In the 'STREAM ROUTING PREFERENCE' picker above, select 'Virtual TV Screen'. This will automatically create an independent virtual screen on your Mac.")
-                        .font(.system(size: 10.5))
+                        .font(.system(size: 12))
                         .foregroundColor(.secondary)
                     
                     Text("3. Launch casting:")
-                        .font(.system(size: 10, weight: .semibold))
+                        .font(.system(size: 12, weight: .semibold))
                         .foregroundColor(.orange)
                         .padding(.top, 2)
                     Text("Click 'Sit With Dexter' (or press Cmd+Option+D). The TV will now display the virtual screen. Arrange display alignments in macOS System Settings → Displays.")
-                        .font(.system(size: 10.5))
+                        .font(.system(size: 12))
                         .foregroundColor(.secondary)
                 }
             }
@@ -580,7 +580,7 @@ struct SetupWizardView: View {
                     
                     VStack(alignment: .leading, spacing: 2) {
                         Text("STEP \(wizardSteps[wizardStep].id)")
-                            .font(.system(size: 10, weight: .bold))
+                            .font(.system(size: 12, weight: .bold))
                             .foregroundColor(.secondary)
                         Text(wizardSteps[wizardStep].title)
                             .font(.system(size: 18, weight: .bold))
@@ -649,10 +649,10 @@ struct SetupWizardView: View {
                     Button(action: { wizardStep = idx }) {
                         VStack(alignment: .leading, spacing: 4) {
                             Text("\(idx + 1)")
-                                .font(.system(size: 10, weight: .bold))
+                                .font(.system(size: 12, weight: .bold))
                                 .foregroundColor(wizardStep == idx ? .orange : .secondary)
                             Text(wizardSteps[idx].desc)
-                                .font(.system(size: 10))
+                                .font(.system(size: 11))
                                 .foregroundColor(wizardStep == idx ? .white : .secondary)
                                 .lineLimit(1)
                         }

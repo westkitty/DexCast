@@ -133,7 +133,7 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     private var scene = MixScene()
     private let preview = NSView()
     private let overlay = MixerEditOverlay()
-    private let flipButton = NSButton(title: "Flip diagonal  / ↔ \\", target: nil, action: nil)
+    private let flipButton = NSButton(title: "Flip diagonal ⇄", target: nil, action: nil)
     private let resetButton = NSButton(title: "Reset layout", target: nil, action: nil)
     private let receivingLabel = NSTextField(wrappingLabelWithString: "")
     /// v8.5: started by DexCast without a window; a preset ("single:NAME") overrides the scene until the window opens.
@@ -147,6 +147,8 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     private static let slotNames = ["A", "B", "C", "D", "E", "F", "G", "H", "I"]
     private let programPicker = NSSegmentedControl(labels: MixerAppDelegate.slotNames, trackingMode: .selectOne, target: nil, action: nil)
     private var slotPopups: [NSPopUpButton] = []
+    /// v8.9: rows of slot pickers; rows a layout can't use are hidden.
+    private var slotRows: [NSStackView] = []
     private let outputLabel = NSTextField(wrappingLabelWithString: "Looking for the virtual camera…")
     private let sourcesLabel = NSTextField(wrappingLabelWithString: "")
     private var choices: [MixerChoice] = []
@@ -237,7 +239,7 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
                               styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         self.window = window
         window.isReleasedWhenClosed = false
-        window.title = "DexCast Webcam Mixer 0.8.8"
+        window.title = "DexCast Webcam Mixer 0.8.9"
         window.delegate = self
         window.minSize = NSSize(width: MixWindowFit.minW, height: MixWindowFit.minH)
         window.collectionBehavior.insert(.moveToActiveSpace)
@@ -255,20 +257,36 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
 
         flipButton.target = self; flipButton.action = #selector(flipDiagonal)
         resetButton.target = self; resetButton.action = #selector(resetLayout)
-        let hint = NSTextField(wrappingLabelWithString: "In the preview: drag a picture to move it inside its tile; scroll or pinch on it to zoom in or pull out (double-click puts it back). Hold ⌥ Option and drag to move a picture-in-picture window; drag its edges or corners to resize it, and drag the split lines or the diagonal. Right-click a tile or click its ⋯ for colour, zoom, rotate, flip, crop, hide and more. Everything is saved.")
-        hint.font = .systemFont(ofSize: 11)
+        // v8.9: three short lines instead of one 64-word paragraph (easier to scan; same facts).
+        let hint = NSTextField(wrappingLabelWithString: """
+        • Drag a picture to move it. Scroll or pinch to zoom. Double-click to reset.
+        • Hold ⌥ Option and drag to move a picture-in-picture window. Drag its edges to resize.
+        • Click ⋯ or right-click a tile to pick its camera, color, framing, crop and more.
+        """)
+        hint.font = .systemFont(ofSize: 12)
         hint.textColor = .secondaryLabelColor
         hint.preferredMaxLayoutWidth = 700
-        root.addArrangedSubview(hint)
-        root.addArrangedSubview(row([flipButton, resetButton]))
+        hint.setAccessibilityLabel("How to use the preview")
 
         layoutPicker.addItems(withTitles: MixLayout.allCases.map { $0.label })
         layoutPicker.target = self; layoutPicker.action = #selector(layoutChanged)
         cornerPicker.target = self; cornerPicker.action = #selector(cornerChanged)
         transitionPicker.target = self; transitionPicker.action = #selector(transitionChanged)
         programPicker.target = self; programPicker.action = #selector(programChanged)
+        // v8.9: the layout row comes first (the main choice); the layout's own buttons sit right under it.
         root.addArrangedSubview(row([label("Layout"), layoutPicker, label("Corner (PiP)"), cornerPicker, label("Switch"), transitionPicker]))
+        root.addArrangedSubview(row([flipButton, resetButton]))
         root.addArrangedSubview(row([label("Main / on air"), programPicker]))
+        root.addArrangedSubview(hint)
+        layoutPicker.setAccessibilityLabel("Layout"); layoutPicker.toolTip = "Pick one of the ten layouts"
+        cornerPicker.setAccessibilityLabel("Picture-in-picture corner")
+        for (k, name) in ["top left", "top right", "bottom left", "bottom right"].enumerated() where k < cornerPicker.segmentCount {
+            cornerPicker.setToolTip("Small windows in the \(name) corner", forSegment: k)
+        }
+        transitionPicker.setAccessibilityLabel("Switch style"); transitionPicker.toolTip = "Cut switches at once; Fade blends"
+        programPicker.setAccessibilityLabel("Main tile, on air"); programPicker.toolTip = "Which tile is the big one"
+        flipButton.toolTip = "Turn the diagonal line the other way (/ or \\)"
+        resetButton.toolTip = "Put the split lines and small windows back where they started"
 
         // Nine slots (A–I) in three rows; each has Auto / Fill / Fit framing (Fit = whole picture, bars if needed).
         for rowStart in stride(from: 0, to: MixScene.slotCount, by: 3) {
@@ -278,20 +296,28 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
                 p.tag = i
                 p.target = self; p.action = #selector(slotChanged(_:))
                 p.widthAnchor.constraint(equalToConstant: 170).isActive = true
+                p.setAccessibilityLabel("Tile \(Self.slotNames[i]) camera"); p.toolTip = "Camera in tile \(Self.slotNames[i])"
                 slotPopups.append(p)
                 let f = NSPopUpButton(frame: .zero, pullsDown: false)
                 f.addItems(withTitles: ["Auto", "Fill", "Fit"])
                 f.tag = i
+                f.setAccessibilityLabel("Tile \(Self.slotNames[i]) framing")
+                f.toolTip = "Auto picks for you · Fill crops the edges · Fit shows the whole picture"
                 f.target = self; f.action = #selector(framingChanged(_:))
                 framingPopups.append(f)
                 slotViews += [label(Self.slotNames[i]), p, f]
             }
-            root.addArrangedSubview(row(slotViews))
+            let r = row(slotViews)
+            slotRows.append(r)
+            root.addArrangedSubview(r)
         }
 
         let add = NSButton(title: "Add Android camera…", target: self, action: #selector(addAndroid(_:)))
         let flip = NSButton(title: "Flip Android camera (front/back)", target: self, action: #selector(flipAndroid(_:)))
         let refresh = NSButton(title: "Refresh cameras", target: self, action: #selector(refreshChoices))
+        add.toolTip = "Add a phone or tablet that has DexCast → Camera running"
+        flip.toolTip = "Switch the phone or tablet between its front and back camera"
+        refresh.toolTip = "Look again for cameras plugged in or turned on"
         root.addArrangedSubview(row([add, flip, refresh]))
 
         outputLabel.font = .systemFont(ofSize: 12, weight: .semibold)
@@ -326,6 +352,9 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         preview.layer?.contentsGravity = .resizeAspect          // same fit MixViewMap uses for mouse positions
         preview.translatesAutoresizingMaskIntoConstraints = false
         overlay.translatesAutoresizingMaskIntoConstraints = false
+        overlay.setAccessibilityElement(true)
+        overlay.setAccessibilityRole(.group)
+        overlay.setAccessibilityLabel("Mixer preview. Right-click a tile for its menu.")
         overlay.scene = { [weak self] in self?.scene ?? MixScene() }
         overlay.onChange = { [weak self] s, done in self?.dragged(s, done: done) }
         overlay.onMenu = { [weak self] slot, point in self?.showTileMenu(slot: slot, at: point) }
@@ -465,6 +494,11 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         transitionPicker.selectedSegment = scene.transition == .cut ? 0 : 1
         programPicker.selectedSegment = scene.program
         programPicker.isEnabled = scene.layout.hasMain
+        // v8.9: an empty slot can't be "on air" (picking one used to show black); unused rows of pickers hide.
+        for k in 0..<programPicker.segmentCount { programPicker.setEnabled(scene.slots[safe: k].flatMap { $0 } != nil, forSegment: k) }
+        let rows = MixPanel.visibleRows(scene.slots)
+        for (r, rowView) in slotRows.enumerated() { rowView.isHidden = r >= rows }
+        for (k, f) in framingPopups.enumerated() { f.isEnabled = scene.slots[safe: k].flatMap { $0 } != nil }
         flipButton.isEnabled = scene.layout == .diagonal
         resetButton.isEnabled = !scene.currentParams.isEmpty
         overlay.needsDisplay = true
@@ -564,10 +598,17 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             addMenuItem(menu, "Make main / on air", #selector(makeMainTile(_:)), info: ["slot": slot], checked: scene.program == slot, enabled: current != nil)
         }
         menu.addItem(.separator())
-        let f = scene.framing[slot] ?? .auto
-        for (name, v) in [("Framing: Auto", MixFraming.auto), ("Framing: Fill", .fill), ("Framing: Fit", .fit)] {
-            addMenuItem(menu, name, #selector(frameTile(_:)), info: ["slot": slot, "framing": v.rawValue], checked: f == v, enabled: current != nil)
+        // v8.9: one Framing list (0.8.8 had Framing: … here and a second Fit: … list under Transform).
+        let nowFraming = TileFramingChoice.current(look: scene.look(slot), framing: scene.framing[slot])
+        let framingMenu = NSMenu()
+        framingMenu.autoenablesItems = false
+        for c in TileFramingChoice.allCases {
+            addMenuItem(framingMenu, c.title, #selector(frameTile(_:)), info: ["slot": slot, "choice": c.rawValue], checked: nowFraming == c, enabled: current != nil)
         }
+        let framingItem = NSMenuItem(title: "Framing (\(nowFraming.title.components(separatedBy: " (").first ?? ""))", action: nil, keyEquivalent: "")
+        framingItem.submenu = framingMenu
+        framingItem.isEnabled = current != nil
+        menu.addItem(framingItem)
         // v8.8: zoom, colour and transform for this feed.
         let look = scene.look(slot)
         menu.addItem(.separator())
@@ -585,26 +626,22 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         let zoomItem = NSMenuItem(title: "Zoom (now \(Int((look.zoom * 100).rounded())) %)", action: nil, keyEquivalent: "")
         zoomItem.submenu = zoomMenu
         menu.addItem(zoomItem)
-        addMenuItem(menu, "Colour and mixing…", #selector(openLookPanel(_:)), info: ["slot": slot], checked: look.hasColor || look.opacity < 1, enabled: current != nil)
+        addMenuItem(menu, "Color, mixing and transform… (sliders)", #selector(openLookPanel(_:)), info: ["slot": slot], checked: look.hasColor || look.opacity < 1, enabled: current != nil)
         let colorMenu = NSMenu()
         colorMenu.autoenablesItems = false
         for (name, key, v) in [("Brighter", "brightness", 0.15), ("Darker", "brightness", -0.15), ("More contrast", "contrast", 0.2),
-                               ("Less contrast", "contrast", -0.2), ("More colour", "saturation", 0.25), ("Less colour", "saturation", -0.25),
+                               ("Less contrast", "contrast", -0.2), ("More color", "saturation", 0.25), ("Less color", "saturation", -0.25),
                                ("Black and white", "saturation", -1.0), ("Warmer", "warmth", 0.3), ("Cooler", "warmth", -0.3)] {
             addMenuItem(colorMenu, name, #selector(colorStep(_:)), info: ["slot": slot, "key": key, "delta": v, "absolute": name == "Black and white"], enabled: current != nil)
         }
         colorMenu.addItem(.separator())
-        addMenuItem(colorMenu, "Reset colour", #selector(resetColorItem(_:)), info: ["slot": slot], enabled: look.hasColor || look.opacity < 1)
-        let colorItem = NSMenuItem(title: "Quick colour", action: nil, keyEquivalent: "")
+        addMenuItem(colorMenu, "Reset color", #selector(resetColorItem(_:)), info: ["slot": slot], enabled: look.hasColor || look.opacity < 1)
+        let colorItem = NSMenuItem(title: "Quick color", action: nil, keyEquivalent: "")
         colorItem.submenu = colorMenu
         menu.addItem(colorItem)
 
         let tMenu = NSMenu()
         tMenu.autoenablesItems = false
-        for (name, v) in [("Fit: Auto", LookFit.scene), ("Fit: Fill (crop edges)", .fill), ("Fit: Fit (whole picture)", .fit), ("Fit: Stretch", .stretch)] {
-            addMenuItem(tMenu, name, #selector(fitTile(_:)), info: ["slot": slot, "fit": v.rawValue], checked: look.fit == v, enabled: current != nil)
-        }
-        tMenu.addItem(.separator())
         addMenuItem(tMenu, "Rotate 90° right", #selector(rotateTile(_:)), info: ["slot": slot, "by": 90], enabled: current != nil)
         addMenuItem(tMenu, "Rotate 90° left", #selector(rotateTile(_:)), info: ["slot": slot, "by": 270], enabled: current != nil)
         addMenuItem(tMenu, "Flip horizontal (mirror)", #selector(flipTile(_:)), info: ["slot": slot, "h": true], checked: look.flipH, enabled: current != nil)
@@ -627,8 +664,7 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         tItem.submenu = tMenu
         menu.addItem(tItem)
         addMenuItem(menu, look.hidden ? "Show this feed" : "Hide this feed", #selector(hideTile(_:)), info: ["slot": slot], checked: look.hidden, enabled: current != nil)
-        addMenuItem(menu, "Adjust this feed… (sliders)", #selector(openLookPanel(_:)), info: ["slot": slot], enabled: current != nil)
-        addMenuItem(menu, "Reset this feed (zoom, colour, transform)", #selector(resetLookItem(_:)), info: ["slot": slot], enabled: !look.isDefault)
+        addMenuItem(menu, "Reset this feed (zoom, color, transform)", #selector(resetLookItem(_:)), info: ["slot": slot], enabled: !look.isDefault)
         let shown = TileAssign.tiles(scene).count
         if scene.layout != .single, shown < scene.layout.slots, shown < MixScene.slotCount {
             menu.addItem(.separator())
@@ -677,11 +713,15 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     }
 
     @objc private func frameTile(_ item: NSMenuItem) {
-        guard let info = item.representedObject as? [String: Any], let slot = info["slot"] as? Int,
-              let raw = info["framing"] as? String else { return }
-        let v = MixFraming(rawValue: raw) ?? .auto
-        scene.framing[slot] = v == .auto ? nil : v
+        guard let info = item.representedObject as? [String: Any], let slot = info["slot"] as? Int else { return }
+        if let raw = info["choice"] as? String, let c = TileFramingChoice(rawValue: raw) {
+            c.apply(to: &scene, slot: slot)
+        } else if let raw = info["framing"] as? String {
+            let v = MixFraming(rawValue: raw) ?? .auto
+            scene.framing[slot] = v == .auto ? nil : v
+        } else { return }
         applyScene()
+        lookPanel.refreshIfShowing()
     }
 
     // MARK: v8.8 per-feed zoom / colour / transform
@@ -748,10 +788,6 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         }
     }
     @objc private func resetColorItem(_ item: NSMenuItem) { if let s = slotOf(item) { editLook(s) { $0.resetColor() } } }
-    @objc private func fitTile(_ item: NSMenuItem) {
-        guard let info = item.representedObject as? [String: Any], let slot = info["slot"] as? Int, let raw = info["fit"] as? String else { return }
-        editLook(slot) { $0.fit = LookFit(rawValue: raw) ?? .scene }
-    }
     @objc private func rotateTile(_ item: NSMenuItem) {
         guard let info = item.representedObject as? [String: Any], let slot = info["slot"] as? Int, let by = info["by"] as? Int else { return }
         editLook(slot) { $0.rotation = ($0.rotation + by) % 360 }
@@ -880,13 +916,22 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         a.informativeText = "Type the 6-digit code shown on \(name) (DexCast → Camera). Only needed the first time."
         let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 160, height: 24))
         field.placeholderString = "123456"
+        field.setAccessibilityLabel("6-digit pairing code")
         a.accessoryView = field
         a.addButton(withTitle: "Pair")
         a.addButton(withTitle: "Cancel")
-        guard a.runModal() == .alertFirstButtonReturn else { return false }
-        let code = field.stringValue.trimmingCharacters(in: .whitespaces)
-        guard code.count == 6, code.allSatisfy(\.isNumber) else { return false }
-        src.pairCode = code
+        a.window.initialFirstResponder = field
+        // v8.9: a wrong code used to close the box silently; now it says what's wrong and asks again.
+        var code: String?
+        while code == nil {
+            guard a.runModal() == .alertFirstButtonReturn else { return false }
+            code = MixPanel.pairCode(field.stringValue)
+            if code == nil {
+                a.informativeText = "That code needs exactly 6 numbers (for example 123456). Check \(name) (DexCast → Camera) and type it again."
+                field.stringValue = ""
+            }
+        }
+        src.pairCode = code!
         if mixer.sources[src.id] != nil { src.start() }
         return true
     }
@@ -931,7 +976,7 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
 
     private func refreshSources() {
         let lines = mixer.sources.values.sorted { $0.name < $1.name }.map { "• \($0.name): \($0.status)" }
-        sourcesLabel.stringValue = lines.isEmpty ? "Pick a camera for slot A." : lines.joined(separator: "\n")
+        sourcesLabel.stringValue = lines.isEmpty ? "No camera in use yet. Click ⋯ on a tile to pick one." : lines.joined(separator: "\n")
     }
 }
 
@@ -1181,7 +1226,25 @@ final class MixerEditOverlay: NSView {
         text.draw(at: NSPoint(x: box.minX + 8, y: box.minY + 4))
     }
 
+    /// v8.9: an empty tile says what to do (only in this preview; Zoom still gets a plain black tile).
+    private func drawEmptyHints() {
+        guard dragging == nil, !emptySlots.isEmpty else { return }
+        let m = map, s = scene()
+        for ref in TileAssign.tiles(s) where emptySlots.contains(ref.slot) {
+            let a = m.point(x: ref.rect.x, y: ref.rect.y), b = m.point(x: ref.rect.x + ref.rect.w, y: ref.rect.y + ref.rect.h)
+            let box = NSRect(x: CGFloat(a.x), y: CGFloat(a.y), width: CGFloat(b.x - a.x), height: CGFloat(b.y - a.y))
+            guard box.width > 90, box.height > 40 else { continue }
+            let size: CGFloat = box.width > 260 ? 14 : 12
+            let para = NSMutableParagraphStyle(); para.alignment = .center
+            let text = NSAttributedString(string: "Empty tile\nClick ⋯ to pick a camera", attributes: [
+                .font: NSFont.systemFont(ofSize: size, weight: .medium), .foregroundColor: NSColor.white.withAlphaComponent(0.8), .paragraphStyle: para])
+            let h = text.boundingRect(with: NSSize(width: box.width - 16, height: box.height), options: [.usesLineFragmentOrigin]).height
+            text.draw(with: NSRect(x: box.minX + 8, y: box.midY - h / 2, width: box.width - 16, height: h), options: [.usesLineFragmentOrigin])
+        }
+    }
+
     override func draw(_ dirtyRect: NSRect) {
+        drawEmptyHints()
         drawTileButtons()
         drawZoomBadge()
         guard let h = dragging ?? hover else { return }

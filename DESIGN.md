@@ -1,0 +1,28 @@
+# DexCast — design notes (Impeccable `document`, 0.8.9)
+
+Native first: AppKit (mixer) and SwiftUI (main window) use system colors (`labelColor`, `secondaryLabelColor`),
+system fonts and standard controls (pop-up buttons, segmented controls, NSMenu). Android uses the shared `BigUi`
+helpers: large sp text, 64–96 dp buttons, one big primary button per screen.
+
+## Type
+- macOS floor: **12 pt** for any sentence a person must read; 11 pt only for small caps section labels and log lines.
+  Labels 12 pt medium; status 12–13 pt semibold; headings 14–22 pt.
+- Android floor: 18 sp body, 20–26 sp buttons, 30+ sp status.
+
+## Copy
+- Plain words, US spelling ("color"), sentence case, verbs on buttons.
+- Help text is at most three short lines, one idea each. No paragraph walls.
+- Errors say what is wrong and what to do next (e.g. pairing code: "needs exactly 6 numbers… type it again").
+
+## Mixer layout order (top to bottom)
+1. "Zoom receives:" status (always visible) 2. Preview (scales with the window) 3. Layout row (layout, PiP corner,
+Cut/Fade) 4. Layout buttons (Flip diagonal, Reset layout) 5. Main / on air 6. Three-line how-to 7. Slot pickers
+(only rows in use plus one free row) 8. Camera buttons 9. Output camera + per-source status.
+
+## Tile menu (⋯ / right-click)
+Camera list → Add Android camera / Empty → Make main → **Framing** (one list: Auto, Fill, Fit, Stretch) → Zoom →
+Color, mixing and transform… (sliders) → Quick color → Transform → Hide / Reset feed → Add an empty tile.
+
+## States
+Empty tile shows "Empty tile · Click ⋯ to pick a camera" in the preview only (Zoom still gets black).
+Disabled controls: Corner only for PiP; Flip diagonal only for Diagonal; empty slots can't be put on air.
