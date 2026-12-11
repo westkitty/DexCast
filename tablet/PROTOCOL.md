@@ -360,3 +360,8 @@ Incomplete or invalid commands have no effect. A state with `available:false`
 means there is no running mixer. `preview:true` means scene edits are routed to
 the draft. Zoom output pause/resume takes effect immediately. Monitor selection
 continues to use the independent `select` message.
+
+The mixer holds stale source frames for up to 20 seconds. Its Android camera
+connections retry after 1, 2, 4, 8 and then 10 seconds. A fresh frame resets the
+delay. Studio drafts, color matching, and overlays are local mixer state and
+require no protocol changes. The video packet version remains 1.

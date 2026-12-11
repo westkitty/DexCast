@@ -85,10 +85,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         legacy.submenu = lsub
         menu.addItem(legacy)
         menu.addItem(NSMenuItem.separator())
+        let update = item("Update Android device…", #selector(updateAndroidDevice))
+        update.toolTip = "Install the matching DexCast version on a connected Android device"
+        menu.addItem(update)
         menu.addItem(item("Open DexCast Dashboard", #selector(openDashboard), "o"))
         menu.addItem(item("Quit", #selector(quitApp), "q"))
     }
 
+    @objc func updateAndroidDevice() { Task { @MainActor in AndroidUpdater.shared.start() } }
     @objc func toggleViewer() { TabletViewerController.shared.toggle() }
     @objc func setMirror() { TabletMirrorController.shared.setExtend(false) }
     @objc func setExtendMode() { TabletMirrorController.shared.setExtend(true) }

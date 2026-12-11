@@ -167,7 +167,7 @@ final class WebcamMixerController: ObservableObject {
                                : (o["error"] as? String ?? "error").replacingOccurrences(of: "busy: ", with: ""))
             case "mixer-receiving":
                 receiving = o["text"] as? String ?? ""
-                usedNow = o["sources"] as? [String]
+                usedNow = (o["activeSources"] ?? o["sources"]) as? [String]
             case "mixer-window":
                 windowOpen = o["open"] as? Bool ?? false
             default: break

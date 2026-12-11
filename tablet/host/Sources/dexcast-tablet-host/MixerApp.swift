@@ -338,6 +338,7 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         zoomOutput = enabled
         mixer.setOutputEnabled(enabled)
         zoomOutputItem?.title = enabled ? "Pause Zoom output" : "Resume Zoom output"
+        updateStudioControls()
     }
 
     private var zoomOutputItem: NSMenuItem?
@@ -656,9 +657,9 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     }
 
     private func updateStudioControls() {
-        let label = studio.enabled ? "PREVIEW — not live yet" : "LIVE"
+        let label = studio.enabled ? "PREVIEW — not live yet" : (zoomOutput ? "LIVE" : "OUTPUT PAUSED")
         studioBadge.stringValue = label
-        studioBadge.toolTip = studio.enabled ? "Zoom is receiving the live scene" : "The preview shows what Zoom receives"
+        studioBadge.toolTip = zoomOutput ? (studio.enabled ? "The live scene is on air" : "The preview shows what Zoom receives") : "Zoom output is paused"
         studioBadge.setAccessibilityLabel(label)
         studioToggle.state = studio.enabled ? .on : .off
         goLiveButton.isEnabled = studio.hasPendingChanges
@@ -724,7 +725,7 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         let live = studio.liveScene
         Status.emit(["event": "mixer-scene", "layout": live.layout.rawValue, "program": live.program])
         Status.emit(["event": "mixer-receiving", "text": receiving(), "preset": presetActive,
-                     "sources": live.visible().compactMap { $0 }])
+                     "sources": live.visible().compactMap { $0 }, "activeSources": needed.sorted()])
     }
 
     /// v8.5: plain words for what Zoom gets right now, e.g. "Picture-in-picture — SM-G996U, SM-X910".
@@ -1356,7 +1357,7 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     }
 
     @objc private func flipAndroid(_ sender: NSButton) {
-        let live = mixer.sources.values.compactMap { $0 as? AndroidCameraSource }
+        let live = mixer.sources.values.compactMap { $0 as? AndroidCameraSource }.filter { canChangeCamera($0.id) }
         if live.count == 1 { live[0].camera("flip"); return }
         let menu = NSMenu()
         for s in live {
@@ -1369,7 +1370,7 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     }
 
     @objc private func flipOne(_ item: NSMenuItem) {
-        guard let id = item.representedObject as? String else { return }
+        guard let id = item.representedObject as? String, canChangeCamera(id) else { return }
         (mixer.sources[id] as? AndroidCameraSource)?.camera("flip")
     }
 

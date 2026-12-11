@@ -1,0 +1,66 @@
+name: DexCast release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    uses: ./.github/workflows/tablet-mirror.yml
+    with:
+      require-android-signing: true
+    secrets: inherit
+
+  publish:
+    name: Verify and publish matching apps
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: DexCast-macOS-signed
+          path: release
+      - uses: actions/download-artifact@v4
+        with:
+          name: DexCastTablet-debug-apk
+          path: android-apk
+      - name: Check package versions and checksums
+        run: |
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          export EXPECTED_VERSION="${GITHUB_REF_NAME#v}"
+          tools="$(find "$ANDROID_HOME/build-tools" -name aapt -type f | sort -V | tail -1)"
+          test -x "$tools"
+          mv android-apk/app-debug.apk release/DexCast-Android.apk
+          "$tools" dump badging release/DexCast-Android.apk > android-version.txt
+          python3 - <<'PY'
+          import os
+          import plistlib
+          import re
+          from pathlib import Path
+          from zipfile import ZipFile
+
+          version = os.environ["EXPECTED_VERSION"]
+          with ZipFile("release/DexCast-macOS-signed.zip") as app:
+              mac = plistlib.loads(app.read("DexCast.app/Contents/Info.plist"))
+              viewer = plistlib.loads(app.read("DexCast.app/Contents/Helpers/DexCastViewer.app/Contents/Info.plist"))
+          badging = Path("android-version.txt").read_text().splitlines()[0]
+          apk = re.search(r"^package: name='com\.westkitty\.dexcast\.tablet' .*versionName='([^']+)'", badging)
+          if apk is None or any(bundle["CFBundleShortVersionString"] != version for bundle in (mac, viewer)) or apk[1] != version:
+              raise SystemExit(f"Mac, viewer, Android and the tag must all be version {version}")
+          print(f"Mac, viewer, Android and tag versions match at {version}")
+          PY
+          "$(dirname "$tools")/apksigner" verify release/DexCast-Android.apk
+          cd release
+          sha256sum DexCast-macOS-signed.zip DexCast-Android.apk > SHA256SUMS.txt
+      - name: Attach files to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
+            release/DexCast-macOS-signed.zip release/DexCast-Android.apk release/SHA256SUMS.txt

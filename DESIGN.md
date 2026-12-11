@@ -1,4 +1,4 @@
-# DexCast — design notes (Impeccable `document`, 0.8.9; updated 0.8.10)
+# DexCast — design notes (0.9.0)
 
 Native first: AppKit (mixer) and SwiftUI (main window) use system colors (`labelColor`, `secondaryLabelColor`),
 system fonts and standard controls (pop-up buttons, segmented controls, NSMenu). Android uses the shared `BigUi`
@@ -38,3 +38,12 @@ Disabled controls: Corner only for PiP; Flip diagonal only for Diagonal; empty s
 - ⋯ button 28 pt with a 5 pt click margin.
 - Adjust this feed: groups Color and mixing / Framing and rotation / Position and zoom / Crop, each with a reset;
   ↺ per slider; tabular-digit readouts (%, °, gamma as 1.00); framing uses the same 4-choice list as the ⋯ menu.
+
+## 0.9.0 additions
+
+- The preview header shows LIVE or PREVIEW. Studio Mode (⇧⌘S) prepares a draft. Go Live (⇧⌘Return) uses the draft's Cut or Fade setting. Discard Draft restores the live scene. Turning Studio Mode off also discards its draft.
+- A stalled camera holds its last picture for up to 20 seconds. The preview labels that tile Reconnecting. The label stays in the preview.
+- Camera controls reflect the paired device's capabilities and last reported settings. Hardware settings for a camera on air are locked while Studio Mode is on.
+- Be Right Back (⌥⌘B) acts on the live output immediately. Cameras keep running under the card. In Studio Mode the overlay sheet edits the draft.
+- The tablet control strip opens from a single pill and uses controls at least 48 dp tall. Four-finger monitor swipes are handled before the strip receives a touch.
+- The Android updater shows the connected device and installed version before running an in-place update. If the release APK is unavailable, it can check and install a matching local APK.

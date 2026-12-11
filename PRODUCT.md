@@ -1,4 +1,4 @@
-# DexCast — product context (Impeccable `init`, 0.8.9)
+# DexCast — product context (0.9.0)
 
 **What it is:** one Mac app (plus an Android app) that turns Andrew's phone (Galaxy S21, SM-G996U), tablet
 (Galaxy Tab S9 Ultra, SM-X910), the Mac's own cameras and the Mac screen into **one webcam** for Zoom, Brave Talk and
@@ -23,3 +23,16 @@ everyday words, short lines, few words on screen and one clear action per step (
 Mixer is the only owner of "OBS Virtual Camera"; 10 layouts; direct drag of pictures, split lines, diagonal and
 ⌥-drag PiP windows; scroll / pinch zoom; ⋯ / right-click tile menu; per-feed color and transform; saved scenes load
 unchanged; one DexCast copy in /Applications.
+
+## 0.9.0 controls
+
+- In the Webcam Mixer, turn on Studio Mode to edit a preview. Use Go Live to send it to the call, or Discard Draft to start from the live scene.
+- Open an Android camera tile's menu for lens, exposure and focus, torch, and video size. Available controls depend on the camera. Match color to main is also in the Adjust panel.
+- Open the tablet's Mixer controls pill while mirroring to pick a layout, make a tile main, show or hide a feed, or pause or resume Zoom output. Four-finger monitor swipes still select the mirror display.
+- Choose Overlays & BRB in the Studio menu to edit the lower third, watermark, and break card.
+- Choose Update Android device in the DexCast menu to check the version on a device connected to ADB. An in-place update requires an APK signed with the same key as the installed Android app.
+
+Tag releases require the existing Mac signing secrets and a stable Android distribution key.
+Set the repository secrets `ANDROID_SIGNING_KEYSTORE_BASE64`, `ANDROID_SIGNING_STORE_PASSWORD`,
+`ANDROID_SIGNING_KEY_ALIAS`, and `ANDROID_SIGNING_KEY_PASSWORD` before tagging.
+Use the same Android key for each release to support in-place updates.
