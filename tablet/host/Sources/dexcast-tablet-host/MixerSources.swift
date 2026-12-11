@@ -5,6 +5,7 @@ import AVFoundation
 import CoreMedia
 import VideoToolbox
 import ScreenCaptureKit
+import QuartzCore
 import DexMirrorProtocol
 
 // v8 Webcam Mixer inputs: an Android camera (the same share stream as View Tablet, decoded to pixels),
@@ -13,10 +14,19 @@ import DexMirrorProtocol
 /// The newest frame from one input; the mixer reads it 30 times a second.
 final class LatestFrame {
     private let lock = NSLock()
-    private var buffer: CVPixelBuffer?
-    func put(_ pb: CVPixelBuffer) { lock.lock(); buffer = pb; lock.unlock() }
-    func get() -> CVPixelBuffer? { lock.lock(); defer { lock.unlock() }; return buffer }
-    func clear() { lock.lock(); buffer = nil; lock.unlock() }
+    private var sample: (buffer: CVPixelBuffer, time: CFTimeInterval)?
+    func put(_ pb: CVPixelBuffer) {
+        lock.lock(); defer { lock.unlock() }
+        sample = (pb, CACurrentMediaTime())
+    }
+
+    func latest() -> (buffer: CVPixelBuffer, time: CFTimeInterval)? {
+        lock.lock(); defer { lock.unlock() }
+        return sample
+    }
+
+    func get() -> CVPixelBuffer? { latest()?.buffer }
+    func clear() { lock.lock(); sample = nil; lock.unlock() }
 }
 
 protocol MixerSource: AnyObject {
@@ -147,8 +157,6 @@ final class AndroidCameraSource: MixerSource {
             guard let self, self.session === s else { return }
             self.cameraState = state
         }
-        // Camera gone (phone stopped, Wi-Fi drop): show black, not a frozen picture, until it's back.
-        s.onStats = { [weak self] light, _ in if light == .off { self?.frame.clear() } }
         s.onTitle = { [weak self] t in self?.set(t.components(separatedBy: " — ").last ?? t) }
         s.onFatal = { [weak self] msg in
             guard let self = self else { return }

@@ -29,6 +29,11 @@ class ShareService : Service() {
     /** v8: set when this share is a camera (webcam) instead of the screen. */
     private var camera: CameraSource? = null
     private var cameraSurface: android.view.Surface? = null
+    @Volatile private var cameraRetry = 0
+    @Volatile private var cameraFrameReady = false
+    private val retryCamera = Runnable {
+        if (server?.viewerConnected == true && !cameraLive) cameraForViewer(viewerName)
+    }
     private var wakeLock: android.os.PowerManager.WakeLock? = null
     private var encoder: ScreenEncoder? = null
     private var server: ShareServer? = null
@@ -116,6 +121,21 @@ class ShareService : Service() {
         // v8.1: a camera that stopped (another app took it, hardware error) ends the camera share, so no
         // indicator ever claims CAMERA ON for a camera that isn't running.
         cam?.onError = { msg -> main.post { if (camera === cam) fail(msg) } }
+        cam?.onFrame = { cameraFrameReady = true; cameraRetry = 0 }
+        cam?.onInterrupted = { main.post {
+            if (camera === cam && cameraLive) {
+                cam.close()
+                cameraFrameReady = false
+                cameraLive = false
+                status = "Camera interrupted. Reconnecting…"
+                overlay?.refresh()
+                updateNotification()
+                val delay = (1_000L shl cameraRetry).coerceAtMost(10_000L)
+                cameraRetry = (cameraRetry + 1).coerceAtMost(4)
+                main.removeCallbacks(retryCamera)
+                main.postDelayed(retryCamera, delay)
+            }
+        } }
 
         val screen = getSystemService(WindowManager::class.java).screenBounds()
         val bounds = if (camSize != null) android.graphics.Rect(0, 0, camSize.w, camSize.h) else screen
@@ -129,7 +149,7 @@ class ShareService : Service() {
         lateinit var srv: ShareServer
         val enc = ScreenEncoder(bounds.width(), bounds.height(), resources.displayMetrics.densityDpi,
             fps = if (cam != null) CameraPlan.FPS else 60) { d, k, ps, cap, encUs ->
-            srv.sendFrame(d, k, ps, cap, encUs)
+            if (cam == null || cameraFrameReady) srv.sendFrame(d, k, ps, cap, encUs)
             recorder?.video(d, k, cap)
         }
         enc.exactSize = cam != null
@@ -235,15 +255,22 @@ class ShareService : Service() {
     private fun cameraForViewer(viewer: String?) {
         val cam = camera ?: return
         val s = cameraSurface ?: return
+        if (viewer == null) {
+            main.removeCallbacks(retryCamera)
+            cameraRetry = 0
+        }
         when (CameraPlan.onViewer(cameraLive, viewer)) {
             CameraPlan.Step.OPEN -> {
+                main.removeCallbacks(retryCamera)
+                cameraFrameReady = false
                 cameraLive = true
+                status = "Camera on — streaming to $viewer"
                 cam.open(cam.facing, s, encoder?.fps ?: CameraPlan.FPS)
                 cameraFacing = cam.facing
                 main.postDelayed({ encoder?.requestKeyframe() }, 400)
                 main.postDelayed({ encoder?.requestKeyframe() }, 1200)
             }
-            CameraPlan.Step.CLOSE -> { cameraLive = false; cam.close() }
+            CameraPlan.Step.CLOSE -> { cam.close(); cameraFrameReady = false; cameraLive = false }
             CameraPlan.Step.NONE -> Unit
         }
         publishCameraStatus()
@@ -283,7 +310,7 @@ class ShareService : Service() {
         if (rebuild && recorder != null) { publishCameraStatus(); return }
         if (rebuild) {
             val replacement = ScreenEncoder(preset.width, preset.height, resources.displayMetrics.densityDpi, preset.fps) { d, k, ps, cap, us ->
-                srv.sendFrame(d, k, ps, cap, us)
+                if (cameraFrameReady) srv.sendFrame(d, k, ps, cap, us)
                 recorder?.video(d, k, cap)
             }
             replacement.exactSize = true
@@ -309,8 +336,10 @@ class ShareService : Service() {
         }
         val target = cameraSurface ?: return
         val currentEncoder = encoder ?: return
-        if (cameraLive && (rebuild || lens != cam.facing)) cam.open(lens, target, currentEncoder.fps)
-        else cam.choose(lens)
+        if (cameraLive && (rebuild || lens != cam.facing)) {
+            cameraFrameReady = false
+            cam.open(lens, target, currentEncoder.fps)
+        } else cam.choose(lens)
         cam.setControls(settings.aeAfLock, settings.torch) {
             main.post { if (camera === cam) publishCameraStatus() }
         }
@@ -461,6 +490,7 @@ class ShareService : Service() {
     }
 
     override fun onDestroy() {
+        main.removeCallbacks(retryCamera)
         running = false
         forPeer = false
         main.removeCallbacks(autoStop)

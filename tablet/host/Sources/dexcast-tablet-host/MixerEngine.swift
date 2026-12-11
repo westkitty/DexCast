@@ -55,7 +55,7 @@ final class MixerEngine {
     var fading: Bool { fadeFrom != nil }
 
     /// One output picture from whatever each input has right now. `frames(id)` = newest pixels and fill/fit.
-    func compose(now: CFTimeInterval, frames: (String) -> (CVPixelBuffer, Bool)?) -> CIImage {
+    func compose(now: CFTimeInterval, holding: Set<String> = [], frames: (String) -> (CVPixelBuffer, Bool)?) -> CIImage {
         let canvas = CGRect(x: 0, y: 0, width: width, height: height)
         var img = CIImage(color: CIColor(red: 0, green: 0, blue: 0)).cropped(to: canvas)
         let order = scene.visibleSlots()
@@ -68,6 +68,12 @@ final class MixerEngine {
             var placed = placeLook(CIImage(cvPixelBuffer: entry.0), look: look,
                                    mode: LookGeometry.mode(look, framing: scene.framing[slot], sourcePrefersFill: entry.1), in: tile.rect)
             placed = grade(placed, look)
+            if holding.contains(id) {
+                let extent = placed.extent
+                placed = placed.clampedToExtent().applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: 5])
+                    .cropped(to: extent)
+                    .applyingFilter("CIColorControls", parameters: [kCIInputBrightnessKey: -0.13, kCIInputSaturationKey: 0.7])
+            }
             switch tile.clip {
             case .rect: img = placed.composited(over: img)
             case .diagonalA, .diagonalB: img = blendDiagonal(placed, over: img, sideA: tile.clip == .diagonalA)

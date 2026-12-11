@@ -167,6 +167,7 @@ final class ViewerSession {
     private var hostTarget: (host: String, port: UInt16)?
     private var triedBonjour = false
     private var gotReady = false
+    private var reconnect = ReconnectPolicy()
 
     private func begin() {
         guard !stopped else { return }
@@ -233,10 +234,7 @@ final class ViewerSession {
                 self.title("no tablet found — start sharing on the tablet")
                 Status.emit(["event": "error", "message": "No sharing tablet found on this Wi-Fi. On the tablet open DexCast → \"Share this screen to my Mac\" → Start. Or type the tablet's IP address (shown on the tablet)."])
                 // Keep looking: the tablet may start sharing a moment later.
-                self.queue.asyncAfter(deadline: .now() + 2) { [weak self] in
-                    guard let self = self, gen == self.generation, self.control == nil, !self.stopped else { return }
-                    self.begin()
-                }
+                self.scheduleRetry()
             }
         }
     }
@@ -605,6 +603,7 @@ final class ViewerSession {
                 for ev in self.reassembler.push(d) {
                     switch ev {
                     case .frame(let f):
+                        self.reconnect.reset()
                         self.framesThisSecond += 1
                         self.lossMeter.delivered()
                         self.decoder.decode(f.data, ptsUs: Int64(f.captureUs))
@@ -722,7 +721,16 @@ final class ViewerSession {
         default:
             Status.log("viewer: \(why); reconnecting")
             title("\(why) — reconnecting…")
-            queue.asyncAfter(deadline: .now() + 1) { [weak self] in self?.begin() }
+            scheduleRetry()
+        }
+    }
+
+    private func scheduleRetry() {
+        let gen = generation
+        let delay = opts.cameraControls ? reconnect.nextDelay() : 1
+        queue.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, gen == self.generation, self.control == nil, !self.stopped else { return }
+            self.begin()
         }
     }
 

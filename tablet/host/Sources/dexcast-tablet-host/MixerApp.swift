@@ -62,7 +62,8 @@ final class MixerController {
     private var lastSinkTry = Date.distantPast
     private var frameNo = 0
     private var draftEngine: MixerEngine?
-    var onPreview: ((CVPixelBuffer) -> Void)?
+    private var lastGood: [String: (buffer: CVPixelBuffer, time: CFTimeInterval)] = [:]
+    var onPreview: ((CVPixelBuffer, Set<String>) -> Void)?
     var onOutput: ((String?, String) -> Void)?                      // device name or nil, error
 
     func start() {
@@ -111,16 +112,30 @@ final class MixerController {
 
     private func sync() {
         let snap = sources.mapValues { ($0.frame, $0.fills) }
-        q.async { self.snapshot = snap }
+        q.async {
+            self.snapshot = snap
+            self.lastGood = self.lastGood.filter { snap[$0.key] != nil }
+        }
     }
 
     private func tick() {
         let now = CACurrentMediaTime()
-        func frames(_ id: String) -> (CVPixelBuffer, Bool)? {
-            guard let entry = snapshot[id], let buffer = entry.0.get() else { return nil }
-            return (buffer, entry.1)
+        var holding: Set<String> = []
+        var frames: [String: (CVPixelBuffer, Bool)] = [:]
+        for (id, entry) in snapshot {
+            if let sample = entry.0.latest() {
+                lastGood[id] = (sample.buffer, id == "screen" ? now : sample.time)
+            }
+            guard let last = lastGood[id] else { continue }
+            let health = SourceHealth.at(now, lastFrame: last.time)
+            if health == .offline {
+                lastGood[id] = nil
+                continue
+            }
+            if health != .live { holding.insert(id) }
+            frames[id] = (last.buffer, entry.1)
         }
-        guard let pb = engine.render(engine.compose(now: now, frames: frames)) else { return }
+        guard let pb = engine.render(engine.compose(now: now, holding: holding) { frames[$0] }) else { return }
         if !sink.isConnected && Date().timeIntervalSince(lastSinkTry) > 3 {
             lastSinkTry = Date()
             let ok = sink.connect()
@@ -133,12 +148,13 @@ final class MixerController {
         if frameNo % 2 == 0 {
             let preview: CVPixelBuffer
             if let draftEngine {
-                guard let draft = draftEngine.render(draftEngine.compose(now: now, frames: frames)) else { return }
+                guard let draft = draftEngine.render(draftEngine.compose(now: now, holding: holding) { frames[$0] }) else { return }
                 preview = draft
             } else {
                 preview = pb
             }
-            DispatchQueue.main.async { self.onPreview?(preview) }
+            let heldSources = holding
+            DispatchQueue.main.async { self.onPreview?(preview, heldSources) }
         }
     }
 }
@@ -219,9 +235,10 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             presetActive = true
         }
         applyScene(save: false)
-        mixer.onPreview = { [weak self] pb in
+        mixer.onPreview = { [weak self] pb, holding in
             guard let self = self, let surface = CVPixelBufferGetIOSurface(pb)?.takeUnretainedValue() else { return }
             self.preview.layer?.contents = surface
+            self.overlay.holdingSources = holding
         }
         mixer.onOutput = { [weak self] name, err in self?.showOutput(name, err) }
         mixer.start()
@@ -1519,6 +1536,35 @@ final class MixerEditOverlay: NSView {
     }
 
     /// v8.9: an empty tile says what to do (only in this preview; Zoom still gets a plain black tile).
+    var holdingSources: Set<String> = [] {
+        didSet {
+            if holdingSources != oldValue {
+                setAccessibilityHelp(holdingSources.isEmpty ? nil : "A camera is reconnecting.")
+                needsDisplay = true
+            }
+        }
+    }
+
+    private func drawHoldBadges() {
+        guard !holdingSources.isEmpty else { return }
+        let scene = scene(), map = map
+        let label = NSAttributedString(string: "Reconnecting…", attributes: [
+            .font: NSFont.systemFont(ofSize: 12, weight: .medium), .foregroundColor: NSColor.white,
+        ])
+        let size = label.size()
+        for tile in TileAssign.tiles(scene) {
+            guard let id = scene.slots[tile.slot], holdingSources.contains(id), !scene.look(tile.slot).hidden else { continue }
+            let a = map.point(x: tile.rect.x, y: tile.rect.y)
+            let b = map.point(x: tile.rect.x + tile.rect.w, y: tile.rect.y + tile.rect.h)
+            guard b.x - a.x > size.width + 20, b.y - a.y > size.height + 16 else { continue }
+            let badge = NSRect(x: (a.x + b.x - size.width) / 2 - 7, y: (a.y + b.y - size.height) / 2 - 4,
+                               width: size.width + 14, height: size.height + 8)
+            NSColor.black.withAlphaComponent(0.64).setFill()
+            NSBezierPath(roundedRect: badge, xRadius: 5, yRadius: 5).fill()
+            label.draw(at: NSPoint(x: badge.minX + 7, y: badge.minY + 4))
+        }
+    }
+
     private func drawEmptyHints() {
         guard dragging == nil, !emptySlots.isEmpty else { return }
         let m = map, s = scene()
@@ -1537,6 +1583,7 @@ final class MixerEditOverlay: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         drawEmptyHints()
+        drawHoldBadges()
         drawSelection()
         drawTileButtons()
         drawZoomBadge()
@@ -1731,6 +1778,13 @@ enum MixerSelfTest {
         check("studio takes the draft", studio.goLive())
         e.setScene(studio.liveScene, now: 202, take: true)
         expect("studio sends the draft after Go Live", e.render(e.compose(now: 202) { frames[$0] }), [(960, 540, green)])
+
+        let hold = e.render(e.compose(now: 203, holding: ["b"]) { frames[$0] })
+        if let hold {
+            let p = pixel(hold, 960, 540)
+            check("hold frame keeps the camera picture dimmed", p.g > 80 && p.g < 245)
+        } else { check("hold frame renders", false) }
+        expect("fresh frame clears the hold look", e.render(e.compose(now: 204) { frames[$0] }), [(960, 540, green)])
 
         // Throughput (2x2, all four inputs).
         let start = CACurrentMediaTime()

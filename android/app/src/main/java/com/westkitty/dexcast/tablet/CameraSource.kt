@@ -7,6 +7,7 @@ import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.TotalCaptureResult
 import android.media.MediaCodec
 import android.os.Handler
 import android.os.HandlerThread
@@ -96,6 +97,8 @@ class CameraSource(context: Context) {
     private var gen = 0
     @Volatile var facing = CameraPlan.BACK; private set
     var onError: ((String) -> Unit)? = null
+    var onInterrupted: (() -> Unit)? = null
+    var onFrame: (() -> Unit)? = null
 
     fun cameraId(f: String): String? = try {
         val want = if (f == CameraPlan.FRONT) CameraCharacteristics.LENS_FACING_FRONT else CameraCharacteristics.LENS_FACING_BACK
@@ -158,13 +161,20 @@ class CameraSource(context: Context) {
                 }
                 override fun onDisconnected(d: CameraDevice) {
                     d.close()
-                    if (current()) { synchronized(lock) { if (device === d) device = null }; onError?.invoke("Another app took the camera, so DexCast stopped it") }
+                    if (current()) { synchronized(lock) { if (device === d) device = null }; onInterrupted?.invoke() }
                 }
                 override fun onError(d: CameraDevice, error: Int) {
                     d.close()
-                    if (current()) { synchronized(lock) { if (device === d) device = null }; onError?.invoke("The camera stopped (error $error)") }
+                    if (!current()) return
+                    synchronized(lock) { if (device === d) device = null }
+                    if (error == ERROR_CAMERA_IN_USE || error == ERROR_MAX_CAMERAS_IN_USE || error == ERROR_CAMERA_DEVICE)
+                        onInterrupted?.invoke()
+                    else onError?.invoke("The camera stopped (error $error)")
                 }
             }, handler)
+        } catch (e: android.hardware.camera2.CameraAccessException) {
+            if (e.reason == android.hardware.camera2.CameraAccessException.CAMERA_DISABLED) onError?.invoke("Camera access is off")
+            else onInterrupted?.invoke()
         } catch (e: Exception) { onError?.invoke("Couldn't open the camera: ${e.message}") }
     }
 
@@ -233,7 +243,11 @@ class CameraSource(context: Context) {
             s.capture(req.build(), null, handler)
             req.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
         }
-        s.setRepeatingRequest(req.build(), null, handler)
+        s.setRepeatingRequest(req.build(), object : CameraCaptureSession.CaptureCallback() {
+            override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
+                if (synchronized(lock) { this@CameraSource.session === session }) onFrame?.invoke()
+            }
+        }, handler)
     }
 
     /** Stops capturing and frees the camera (the green privacy dot goes away). Safe to call any time. */
