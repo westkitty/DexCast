@@ -186,8 +186,9 @@ final class MixerEngine {
         if look.opacity < 1 {
             let a = look.opacity
             img = img.applyingFilter("CIColorMatrix", parameters: [
-                "inputRVector": CIVector(x: a, y: 0, z: 0, w: 0), "inputGVector": CIVector(x: 0, y: a, z: 0, w: 0),
-                "inputBVector": CIVector(x: 0, y: 0, z: a, w: 0), "inputAVector": CIVector(x: 0, y: 0, z: 0, w: a)])
+                // CIColorMatrix works on un-premultiplied colour: scale only alpha (scaling RGB too darkened twice).
+                "inputRVector": CIVector(x: 1, y: 0, z: 0, w: 0), "inputGVector": CIVector(x: 0, y: 1, z: 0, w: 0),
+                "inputBVector": CIVector(x: 0, y: 0, z: 1, w: 0), "inputAVector": CIVector(x: 0, y: 0, z: 0, w: a)])
         }
         return img.cropped(to: ext)
     }

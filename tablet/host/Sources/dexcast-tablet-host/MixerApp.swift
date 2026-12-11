@@ -337,7 +337,7 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         lookPanel.title = { [weak self] slot in
             guard let self = self else { return "Tile" }
             let id = self.scene.slots[safe: slot] ?? nil
-            return "Tile \(Self.slotNames[safe: slot] ?? "?"): " + (id.map { self.sourceTitle($0, self.choices.first { $0.id == $0 }?.label ?? $0) } ?? "empty")
+            return "Tile \(Self.slotNames[safe: slot] ?? "?"): " + (id.map { sid in self.sourceTitle(sid, self.choices.first { $0.id == sid }?.label ?? sid) } ?? "empty")
         }
         preview.addSubview(overlay)
         NSLayoutConstraint.activate([
@@ -1147,7 +1147,6 @@ final class MixerEditOverlay: NSView {
     override func mouseDown(with e: NSEvent) { pointerDown(local(e), control: e.modifierFlags.contains(.control), moveTile: e.modifierFlags.contains(.option)) }
     override func rightMouseDown(with e: NSEvent) { pointerMenu(local(e)) }
     override func mouseDragged(with e: NSEvent) { pointerDragged(local(e)) }
-    override func mouseUp(with e: NSEvent) { pointerUp(local(e)) }
     override func mouseMoved(with e: NSEvent) { pointerMoved(local(e)) }
     override func mouseExited(with e: NSEvent) { pointerLeft() }
     override func cursorUpdate(with e: NSEvent) { pointerMoved(local(e)) }
@@ -1584,8 +1583,8 @@ enum MixerSelfTest {
         var o = s; l = TileLook(); l.zoom = 0.5; o.setLook(0, l)
         expect("0.8.8 pull out (zoom 50 %): smaller picture with black around", render(o), [(20, 20, black), (1900, 1060, black), (720, 400, red), (1200, 680, yellow)])
 
-        var pn = s; l = TileLook(); l.zoom = 2; l.panX = 0.25; pn.setLook(0, l)   // move right by a quarter of the width
-        expect("0.8.8 pan right: the left edge of the zoomed picture moves right", render(pn), [(300, 540, black), (1400, 270, red), (1500, 270, green)])
+        var pn = s; l = TileLook(); l.panX = 0.25; pn.setLook(0, l)   // move right by a quarter of the width
+        expect("0.8.8 pan right: the picture moves right (black appears on the left)", render(pn), [(300, 540, black), (1400, 270, red), (1500, 270, green)])
 
         var bw = s; l = TileLook(); l.saturation = 0; bw.setLook(0, l)
         if let pb = render(bw) {
