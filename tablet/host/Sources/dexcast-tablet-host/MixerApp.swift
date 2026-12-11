@@ -255,7 +255,7 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
 
         flipButton.target = self; flipButton.action = #selector(flipDiagonal)
         resetButton.target = self; resetButton.action = #selector(resetLayout)
-        let hint = NSTextField(wrappingLabelWithString: "In the preview: drag a picture-in-picture window to move it, drag its edges or corners to resize it, and drag the split lines or the diagonal. Settings are saved per layout. Drag a picture to move it inside its tile; scroll or pinch to zoom it (double-click resets). ⌥-drag moves a picture-in-picture window. Right-click a tile or click its ⋯ for colour, transform and more.")
+        let hint = NSTextField(wrappingLabelWithString: "In the preview: drag a picture to move it inside its tile; scroll or pinch on it to zoom in or pull out (double-click puts it back). Hold ⌥ Option and drag to move a picture-in-picture window; drag its edges or corners to resize it, and drag the split lines or the diagonal. Right-click a tile or click its ⋯ for colour, zoom, rotate, flip, crop, hide and more. Everything is saved.")
         hint.font = .systemFont(ofSize: 11)
         hint.textColor = .secondaryLabelColor
         hint.preferredMaxLayoutWidth = 700
