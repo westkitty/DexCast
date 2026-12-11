@@ -34,6 +34,9 @@ class ScreenEncoder(
     private var csd: ByteArray? = null
     /** v4 quality preset: output scale and bitrate. Change it with reconfigure(). */
     @Volatile var preset: QualityPreset = QualityPreset.BALANCED; private set
+    /** v8 camera: encode exactly this size (the camera writes the surface at its own size; no scaling). */
+    var exactSize = false
+    var requiredCodec: String? = null
 
     /** Picks HEVC, falling back to H.264, and a size the encoder supports. Call before start(). */
     fun prepare() {
@@ -47,18 +50,21 @@ class ScreenEncoder(
         )
         var lastError: Exception? = null
         for ((mime, extras, bitrate) in attempts) {
+            if (requiredCodec != null && mime != requiredCodec) continue
             var c: MediaCodec? = null
             try {
                 c = MediaCodec.createEncoderByType(mime)
                 val caps = c.codecInfo.getCapabilitiesForType(mime)
                 val video = caps.videoCapabilities
                 val tw = (screenWidth * preset.scale).toInt(); val th = (screenHeight * preset.scale).toInt()
-                var (w, h) = fitEven(screenWidth, screenHeight, tw, th)
+                var (w, h) = if (exactSize) screenWidth to screenHeight else fitEven(screenWidth, screenHeight, tw, th)
                 var tries = 0
-                while (!video.isSizeSupported(w, h) && tries++ < 6) {
+                while (!exactSize && !video.isSizeSupported(w, h) && tries++ < 6) {
                     val scaled = fitEven(w, h, (w * 0.8).toInt(), (h * 0.8).toInt())
                     w = scaled.first; h = scaled.second
                 }
+                if (requiredCodec != null && !video.areSizeAndRateSupported(w, h, fps.toDouble()))
+                    error("The encoder does not support this size and frame rate")
                 val f = MediaFormat.createVideoFormat(mime, w, h).apply {
                     setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
                     setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
@@ -99,6 +105,17 @@ class ScreenEncoder(
         display = projection.createVirtualDisplay("DexCastShare", width, height, dpi,
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, surface, null, null)
         thread = Thread({ drain(c) }, "share-encoder").apply { priority = Thread.MAX_PRIORITY; start() }
+    }
+
+    /** v8 camera: start encoding and hand back the input surface the camera draws into. */
+    fun startForSurface(): Surface {
+        val c = codec ?: error("prepare() first")
+        val s = c.createInputSurface()
+        surface = s
+        c.start()
+        running = true
+        thread = Thread({ drain(c) }, "share-encoder").apply { priority = Thread.MAX_PRIORITY; start() }
+        return s
     }
 
     /**

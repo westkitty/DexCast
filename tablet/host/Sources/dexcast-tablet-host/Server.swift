@@ -62,6 +62,8 @@ final class MirrorServer {
     private var tcpVideoListener: NWListener?
     private var session: ClientSession?
     private var statsTimer: DispatchSourceTimer?
+    private var listeningCount = 0
+    private var mixerRequestInFlight = false
     private var activity: NSObjectProtocol?
     /// v5: the tablet's long-lived token (protocol 1.2 rules, now for Mac -> tablet too), saved in
     /// ~/Library/Application Support/DexCast/host-trust.json so the tablet reconnects with no code.
@@ -75,7 +77,8 @@ final class MirrorServer {
     init(options: HostOptions) {
         self.options = options
         self.gate = PairingGate(code: options.pairCode)
-        self.trust = DeviceTrust(token: HostTrustFile.load()?.token)
+        let saved = HostTrustFile.load()
+        self.trust = DeviceTrust(token: saved?.token, previous: saved?.previousTokens ?? [], capacity: 8)
     }
 
     private func tcpParameters() -> NWParameters {
@@ -94,9 +97,7 @@ final class MirrorServer {
             control.service = NWListener.Service(name: "DexCast on \(host)", type: "_dexmirror._tcp")
         }
         control.newConnectionHandler = { [weak self] c in self?.acceptControl(c) }
-        control.stateUpdateHandler = { state in
-            if case .failed(let e) = state { fail("control listener failed: \(e)") }
-        }
+        control.stateUpdateHandler = { [weak self] state in self?.listenerState(state) }
         control.start(queue: q)
         controlListener = control
 
@@ -105,23 +106,39 @@ final class MirrorServer {
         udpParams.allowLocalEndpointReuse = true
         let udp = try NWListener(using: udpParams, on: NWEndpoint.Port(rawValue: options.udpPort)!)
         udp.newConnectionHandler = { [weak self] c in self?.acceptUDP(c) }
+        udp.stateUpdateHandler = { [weak self] state in self?.listenerState(state) }
         udp.start(queue: q)
         udpListener = udp
 
         let tcpVideo = try NWListener(using: tcpParameters(), on: NWEndpoint.Port(rawValue: options.tcpVideoPort)!)
         tcpVideo.newConnectionHandler = { [weak self] c in self?.acceptTCPVideo(c) }
+        tcpVideo.stateUpdateHandler = { [weak self] state in self?.listenerState(state) }
         tcpVideo.start(queue: q)
         tcpVideoListener = tcpVideo
-
-        Status.emit(["event": "listening", "port": Int(options.controlPort), "udpPort": Int(options.udpPort),
-                     "tcpVideoPort": Int(options.tcpVideoPort), "pairCode": gate.code, "codec": options.codec.rawValue])
-        print("DexCast Tablet host listening on port \(options.controlPort). Pairing code: \(gate.code)")
 
         let t = DispatchSource.makeTimerSource(queue: q)
         t.schedule(deadline: .now() + 2, repeating: 2)
         t.setEventHandler { [weak self] in self?.emitStats() }
         t.resume()
         statsTimer = t
+    }
+
+    private func listenerState(_ state: NWListener.State) {
+        switch state {
+        case .ready:
+            listeningCount += 1
+            guard listeningCount == 3 else { return }
+            Status.emit(["event": "listening", "port": Int(options.controlPort), "udpPort": Int(options.udpPort),
+                         "tcpVideoPort": Int(options.tcpVideoPort), "pairCode": gate.code, "codec": options.codec.rawValue])
+            print("DexCast Tablet host listening on port \(options.controlPort). Pairing code: \(gate.code)")
+
+        case .failed(.posix(.EADDRINUSE)):
+            fail("Cast to Tablet is already running on this Mac. Quit the other DexCast host, then start again.")
+        case .failed(let error):
+            fail("Couldn't start Cast to Tablet: \(error)")
+        default:
+            break
+        }
     }
 
     func stop() {
@@ -212,7 +229,10 @@ final class MirrorServer {
             switch trust.accept(deviceToken: h.deviceToken, pairCode: h.pairCode, gate: gate, now: ProcessInfo.processInfo.systemUptime) {
             case .accepted(let token, let isNew):
                 issued = token
-                if isNew { HostTrustFile.save(.init(token: token, name: h.name)); Status.emit(["event": "tablet-trusted", "name": h.name]) }
+                if isNew {
+                    HostTrustFile.save(.init(token: token, name: h.name, previousTokens: Array(trust.tokens.dropLast())))
+                    Status.emit(["event": "tablet-trusted", "name": h.name])
+                }
             case .rejected:
                 Status.emit(["event": "pairing-rejected", "name": h.name])
                 send(.reject(reason: "Wrong pairing code"), on: c, thenClose: true); return
@@ -236,6 +256,8 @@ final class MirrorServer {
                         guard self.session === s else { return }
                         self.send(.welcome(welcome), on: c)
                         self.send(.state(mode: s.mode, stream: s.primaryStream), on: c)
+                        s.readyForMixerControls = true
+                        self.syncMixer(for: s)
                         if self.recordWanted { s.startRecording() }
                         Status.emit(["event": "client-connected", "name": h.name, "transport": h.transport.rawValue,
                                      "displays": welcome.displays.count])
@@ -247,6 +269,10 @@ final class MirrorServer {
                     }
                 }
             }
+        case .mixerCommand(let command):
+            guard let s = session, s.control === c, s.readyForMixerControls, s.supportsMixerControls,
+                  command.isValid else { return }
+            syncMixer(for: s, command: command)
         case .select(let mode, let stream):
             guard let s = session, s.control === c else { return }
             s.select(mode: mode, stream: stream)
@@ -424,6 +450,26 @@ final class MirrorServer {
     private func emitStats() {
         guard let s = session else { return }
         Status.emit(s.stats())
+        syncMixer(for: s)
+    }
+
+    private func syncMixer(for s: ClientSession, command: MixerCommand? = nil) {
+        guard s.readyForMixerControls, s.supportsMixerControls else { return }
+        if let command, s.pendingMixerCommands.count < 8 { s.pendingMixerCommands.append(command) }
+        guard !mixerRequestInFlight else { return }
+        let command = s.pendingMixerCommands.isEmpty ? nil : s.pendingMixerCommands.removeFirst()
+        mixerRequestInFlight = true
+        MixerBridge.request(command, queue: q) { [weak self, weak s] state in
+            guard let self else { return }
+            self.mixerRequestInFlight = false
+            guard let s, self.session === s else { return }
+            let current = state ?? MixerState(available: false)
+            if s.lastMixerState != current {
+                s.lastMixerState = current
+                self.send(.mixerState(current), on: s.control)
+            }
+            if !s.pendingMixerCommands.isEmpty { self.syncMixer(for: s) }
+        }
     }
 
     private func beginActivity() {
@@ -462,6 +508,10 @@ final class ClientSession {
     private var started = HostClock.nowUs()
 
     let trustToken: String?
+    var readyForMixerControls = false
+    var lastMixerState: MixerState?
+    var pendingMixerCommands: [MixerCommand] = []
+    var supportsMixerControls: Bool { hello.features?.contains(MixerCommand.feature) == true }
 
     init(control: NWConnection, hello: ControlMessage.Hello, options: HostOptions, trustToken: String? = nil) {
         self.control = control
@@ -496,7 +546,7 @@ final class ClientSession {
         return .init(session: String(token), udpPort: Int(options.udpPort), tcpVideoPort: Int(options.tcpVideoPort),
                      codec: options.codec.rawValue, fps: fps, displays: displays.map(\.wire),
                      trust: hello.proto >= 4 ? trustToken : nil,
-                     features: Proto14.features, mac: HardwareAddress.primary(), mode: mode)
+                     features: Proto14.features + (supportsMixerControls ? [MixerCommand.feature] : []), mac: HardwareAddress.primary(), mode: mode)
     }
 
     // MARK: v5

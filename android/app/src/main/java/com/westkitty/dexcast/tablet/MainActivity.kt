@@ -1,6 +1,8 @@
 package com.westkitty.dexcast.tablet
 
+import android.animation.ValueAnimator
 import android.app.Activity
+import android.content.res.ColorStateList
 import android.content.Context
 import android.graphics.Color
 import android.graphics.Typeface
@@ -59,6 +61,29 @@ class MainActivity : Activity() {
     private val surfaces = arrayOfNulls<AspectSurfaceView>(2)
     private val surfaceReady = BooleanArray(2)
     private lateinit var overlay: TextView
+    /** v8.11: short pill at the top ("Display 2 · External (LG)") after a four-finger swipe, and the one-time tip. */
+    private lateinit var switchPill: TextView
+    private lateinit var videoGestures: GestureDetector
+    private lateinit var mixerStrip: LinearLayout
+    private lateinit var mixerPill: Button
+    private lateinit var mixerButtons: android.widget.HorizontalScrollView
+    private lateinit var mixerLayout: Button
+    private lateinit var mixerMain: Button
+    private lateinit var mixerHide: Button
+    private lateinit var mixerOutput: Button
+    private var mixerState: MixerState? = null
+    private var mixerExpanded = false
+    private val monitorSwipe by lazy { MonitorSwipe(minTravelPx = dp(140).toFloat()) }
+    private var swipeTipShown = false
+    private val hidePill = Runnable {
+        if (ValueAnimator.areAnimatorsEnabled()) {
+            switchPill.animate().alpha(0f).setDuration(200)
+                .withEndAction { switchPill.visibility = View.GONE }
+                .start()
+        } else {
+            switchPill.visibility = View.GONE
+        }
+    }
     private lateinit var controls: LinearLayout
     private lateinit var controlsScroller: View
     private lateinit var statusText: TextView
@@ -71,6 +96,10 @@ class MainActivity : Activity() {
     private val screenButtons = ArrayList<Button>()
 
     private var discovery: Discovery? = null
+    private var discoveredHosts: List<Pair<String, String>>? = null
+    private val showEmptyMacSearch = Runnable {
+        if (discoveredHosts == null) showHosts(emptyList())
+    }
     private var conn: HostConnection? = null
     /** Bumped for every connection so callbacks from an old, closing connection are ignored. */
     @Volatile private var connGen = 0
@@ -123,7 +152,9 @@ class MainActivity : Activity() {
         preferHighestRefreshRate()
         buildUi()
         setContentView(root)
-        discovery = Discovery(this) { hosts -> showHosts(hosts) }
+        discovery = Discovery(this, onStatus = { message ->
+            if (message.isNotEmpty() && conn == null) statusText.text = message
+        }) { hosts -> showHosts(hosts) }
         mapper = MacTouchMapper(slopPx = dp(12).toFloat(), swipeMinPx = dp(110).toFloat())
         touchControl = prefs.getBoolean("touchControl", true)
         quality = QualityPreset.parse(prefs.getString("quality", "auto"))
@@ -164,7 +195,7 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        discovery?.start()
+        startMacSearch()
         goImmersive()
         resumeTarget?.let { t ->
             resumeTarget = null
@@ -176,6 +207,10 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         super.onPause()
+        main.removeCallbacks(showEmptyMacSearch)
+        main.removeCallbacks(hidePill)
+        switchPill.animate().cancel()
+        switchPill.visibility = View.GONE
         discovery?.stop()
         if (conn != null || reconnectPending) resumeTarget = lastTarget
         stopConnection("Paused")
@@ -248,7 +283,7 @@ class MainActivity : Activity() {
         slots[1]!!.visibility = View.GONE
         root.addView(videoRow, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
 
-        val gestures = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
+        videoGestures = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
             override fun onSingleTapConfirmed(e: MotionEvent): Boolean { toggleControls(); return true }
             override fun onDoubleTap(e: MotionEvent): Boolean { setBoth(!both); return true }
             override fun onFling(e1: MotionEvent?, e2: MotionEvent, vx: Float, vy: Float): Boolean {
@@ -257,7 +292,7 @@ class MainActivity : Activity() {
             }
         })
         videoRow.setOnTouchListener { _, ev ->
-            if (controllingMac()) onControlTouch(ev) else onVideoTouch(ev, gestures)
+            if (controllingMac()) onControlTouch(ev) else onVideoTouch(ev, videoGestures)
             true
         }
         videoRow.setOnGenericMotionListener { _, ev -> onPenHover(ev) }
@@ -271,6 +306,19 @@ class MainActivity : Activity() {
             visibility = View.GONE
         }
         root.addView(overlay, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.START).apply { setMargins(dp(16), dp(16), 0, 0) })
+
+        switchPill = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            background = rounded(Color.argb(205, 16, 16, 20))
+            setPadding(dp(22), dp(12), dp(22), dp(12))
+            gravity = Gravity.CENTER
+            visibility = View.GONE
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        root.addView(switchPill, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply { setMargins(0, dp(24), 0, 0) })
 
         controls = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -287,7 +335,7 @@ class MainActivity : Activity() {
         touchButton = tool("Touch: Control") { toggleTouch() }
         recButton = tool("● Record") { toggleRecording() }
         for (b in listOf(modeButton!!, soundButton!!, qualityButton!!, touchButton!!, recButton!!)) controls.addView(b, spaced(b, 8))
-        val bs = tool("Stats") { showStats = !showStats; overlay.visibility = if (showStats) View.VISIBLE else View.GONE; pokeControls() }
+        val bs = tool("Stats") { showStats = !showStats; overlay.visibility = if (showStats) View.VISIBLE else View.GONE }
         val bd = tool("Disconnect") { userDisconnect() }.apply { background = rounded(DANGER) }
         controls.addView(bs, spaced(bs, 8)); controls.addView(bd, spaced(bd, 8))
         val scroller = HorizontalScrollView(this).apply {
@@ -298,7 +346,10 @@ class MainActivity : Activity() {
         }
         // v5 quick toolbar: a small pill that floats over the picture. Tap = show/hide the buttons, drag = move it.
         handle = TextView(this).apply {
-            text = "⠿  DexCast"
+            text = "DexCast controls"
+            contentDescription = "Open DexCast controls"
+            isFocusable = true
+            setOnClickListener { toggleControls() }
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
@@ -318,24 +369,30 @@ class MainActivity : Activity() {
         attachDrag()
         root.addView(dock, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.START))
 
-        connectPanel = ScrollView(this)
-        val form = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(48), dp(40), dp(48), dp(40)) }
-        form.addView(label("DexCast Tablet", 40f).apply { typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL) })
-        form.addView(label("Mirror your MacBook's screens here. On the Mac, start \"Cast to Tablet\" in DexCast, then pick your Mac below.", 20f, Color.rgb(215, 215, 215)).apply { setPadding(0, dp(8), 0, dp(24)) })
-        form.addView(button("Phone and tablet: cast between this device and your phone or tablet") {
-            startActivity(android.content.Intent(this, PeerActivity::class.java))
-        }.also { it.setPadding(dp(16), dp(8), dp(16), dp(8)) }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(16) })
-        form.addView(button("Tablet → Mac: share this tablet's screen to the Mac") {
-            startActivity(android.content.Intent(this, ShareActivity::class.java))
-        }.also { it.setPadding(dp(16), dp(8), dp(16), dp(8)) }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(24) })
-        form.addView(label("Macs found on this Wi-Fi", 22f))
-        hostsBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(8), 0, dp(20)) }
-        hostsBox.addView(label("Searching…", 20f, Color.rgb(170, 170, 170)))
+        connectPanel = ScrollView(this).apply { fitsSystemWindows = true }
+        val form = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(24), dp(28), dp(24), dp(28)) }
+        form.addView(label("View my Mac", 34f).apply { typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL) })
+        form.addView(label("Start Cast to Tablet on the Mac. Then choose it here.", 20f, Color.rgb(215, 215, 215))
+            .apply { setPadding(0, dp(8), 0, dp(16)) })
+        form.addView(label("Macs on this Wi-Fi", 22f))
+        hostsBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(8), 0, dp(12))
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
         form.addView(hostsBox)
+        form.addView(tool("Search again") {
+            discovery?.stop()
+            if (conn == null) statusText.text = ""
+            startMacSearch()
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            .apply { bottomMargin = dp(20) })
         val prefs = getSharedPreferences("dexcast", MODE_PRIVATE)
-        form.addView(label("Or type the Mac's address", 22f).apply { setPadding(0, 0, 0, dp(8)) })
-        ipField = field("Mac IP address, e.g. 10.0.0.42", prefs.getString("ip", ""), InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
-        codeField = field("6-digit pairing code shown in DexCast", prefs.getString("code", ""), InputType.TYPE_CLASS_NUMBER)
+        ipField = field("Example: 10.0.0.42", prefs.getString("ip", ""), InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
+        codeField = field("6-digit code on the Mac",
+            if (prefs.contains("hostToken")) "" else prefs.getString("code", ""), InputType.TYPE_CLASS_NUMBER)
+        codeField.setSingleLine(true)
+        codeField.filters = arrayOf(android.text.InputFilter.LengthFilter(6))
         usbBox = CheckBox(this).apply {
             text = "USB cable (after \"Use USB cable\" on the Mac)"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
@@ -344,7 +401,7 @@ class MainActivity : Activity() {
             isChecked = prefs.getBoolean("usb", false)
         }
         autoBox = CheckBox(this).apply {
-            text = "Connect automatically when DexCast opens (wakes the Mac)"
+            text = "Connect when View my Mac opens"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
             setTextColor(Color.WHITE)
             minHeight = dp(64)
@@ -352,19 +409,42 @@ class MainActivity : Activity() {
             setOnCheckedChangeListener { _, on -> prefs.edit().putBoolean("autoConnect", on).apply() }
         }
         val fieldLp = { LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(14) } }
-        form.addView(ipField, fieldLp()); form.addView(codeField, fieldLp()); form.addView(usbBox, fieldLp()); form.addView(autoBox, fieldLp())
-        val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        connectButton = button("Connect") { connect(ipField.text.toString()) }.apply { background = rounded(ACCENT); minWidth = dp(220) }
+        val checkboxTint = ColorStateList(
+            arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
+            intArrayOf(Color.rgb(119, 169, 255), Color.rgb(168, 180, 198)),
+        )
+        usbBox.buttonTintList = checkboxTint
+        autoBox.buttonTintList = checkboxTint
+        fun setupField(title: String, field: EditText) {
+            field.id = View.generateViewId()
+            form.addView(label(title, 18f).apply {
+                labelFor = field.id
+                setPadding(0, 0, 0, dp(4))
+            })
+            form.addView(field, fieldLp())
+        }
+        setupField("Mac address", ipField)
+        setupField("Pairing code", codeField)
+        val actions = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        connectButton = button("Connect") { connect(ipField.text.toString()) }.apply { background = rounded(ACCENT); minWidth = dp(120) }
         cancelButton = button("Stop trying") { userDisconnect() }.apply { background = rounded(DANGER); visibility = View.GONE }
-        actions.addView(connectButton, spaced(connectButton, 16)); actions.addView(cancelButton, spaced(cancelButton))
+        actions.addView(connectButton, spaced(connectButton, bottom = 8))
+        actions.addView(cancelButton, spaced(cancelButton))
         form.addView(actions)
-        statusText = label("", 20f, Color.rgb(255, 200, 110)).apply { setPadding(0, dp(16), 0, 0) }
+        statusText = label("", 20f, Color.rgb(255, 200, 110)).apply {
+            setPadding(0, dp(16), 0, 0)
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
         form.addView(statusText)
-        form.addView(label("While mirroring, the blue DexCast pill opens the toolbar (drag it anywhere). With Touch: Control your finger is the Mac's mouse: " +
-            "tap = click, drag = drag, hold = right-click, two fingers = scroll or pinch to zoom, two-finger tap = right-click, " +
-            "three-finger swipe up = Mission Control, down = App Exposé, left/right = switch Spaces. The S Pen draws with pressure and tilt. " +
-            "With Touch: View: two-finger swipe = other screen, double-tap = both screens. Reconnects by itself if Wi-Fi drops.", 17f, Color.rgb(170, 170, 170)).apply { setPadding(0, dp(24), 0, 0) })
-        connectPanel.addView(form)
+        form.addView(usbBox, fieldLp())
+        form.addView(autoBox, fieldLp())
+        form.addView(label("While viewing, tap the DexCast pill to open or close controls. Swipe with four fingers toward the other monitor to switch screens.", 18f, Color.rgb(190, 190, 190))
+            .apply { setPadding(0, dp(24), 0, dp(12)) })
+        form.addView(tool("Share this screen to my Mac") { startActivity(android.content.Intent(this, ShareActivity::class.java)) },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(8) })
+        form.addView(tool("Phone ↔ Tablet") { startActivity(android.content.Intent(this, PeerActivity::class.java)) })
+        connectPanel.addView(BigUi(this).centeredSetup(form))
+        buildMixerStrip()
         root.addView(connectPanel, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
     }
 
@@ -397,16 +477,120 @@ class MainActivity : Activity() {
         if (!twoFinger) gestures.onTouchEvent(ev)
     }
 
+    private fun buildMixerStrip() {
+        fun control(title: String, help: String, action: () -> Unit): Button = button(title, action).apply {
+            minHeight = dp(48); minimumHeight = dp(48)
+            minWidth = dp(48); minimumWidth = dp(48)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+            setPadding(dp(12), dp(4), dp(12), dp(4))
+            tooltipText = help
+        }
+        mixerStrip = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.END
+            visibility = View.GONE
+        }
+        mixerPill = control("Mixer controls", "Open or close the webcam controls") {
+            mixerExpanded = !mixerExpanded
+            renderMixerStrip()
+        }
+        mixerStrip.addView(mixerPill)
+        mixerButtons = android.widget.HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                mixerLayout = control("Layout", "Pick the webcam layout") { pickMixerLayout() }
+                mixerMain = control("Main tile", "Pick the main camera") { pickMixerSlot(mixerMain, true) }
+                mixerHide = control("Show or hide", "Show or hide a camera tile") { pickMixerSlot(mixerHide, false) }
+                mixerOutput = control("Pause Zoom", "Pause or resume the picture sent to Zoom") {
+                    mixerState?.zoomOutput?.let { sendMixer(MixerCommand("setZoomOutput", enabled = !it)) }
+                }
+                listOf(mixerLayout, mixerMain, mixerHide, mixerOutput).forEach {
+                    addView(it, spaced(it, 6))
+                }
+            })
+        }
+        mixerStrip.addView(mixerButtons)
+        root.addView(mixerStrip, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM or Gravity.END).apply { setMargins(dp(8), 0, dp(8), dp(8)) })
+    }
+
+    private fun renderMixerStrip() {
+        val state = mixerState
+        mixerStrip.visibility = if (state != null) View.VISIBLE else View.GONE
+        mixerButtons.visibility = if (state != null && mixerExpanded) View.VISIBLE else View.GONE
+        mixerPill.text = if (mixerExpanded) {
+            if (state?.preview == true) "Mixer preview · Close" else "Close mixer controls"
+        } else "Mixer controls"
+        mixerPill.contentDescription = mixerPill.text
+        mixerMain.isEnabled = state?.layout in MixerControl.mainLayouts && !state?.slots.isNullOrEmpty()
+        mixerHide.isEnabled = !state?.slots.isNullOrEmpty()
+        mixerOutput.isEnabled = state?.zoomOutput != null
+        mixerOutput.text = if (state?.zoomOutput == false) "Resume Zoom" else "Pause Zoom"
+        mixerOutput.contentDescription = mixerOutput.text
+    }
+
+    private fun sendMixer(command: MixerCommand) {
+        conn?.sendIf(MixerControl.FEATURE, MixerControl.command(command))
+    }
+
+    private fun pickMixerLayout() {
+        val popup = android.widget.PopupMenu(this, mixerLayout)
+        for ((id, title) in MixerControl.layouts) {
+            popup.menu.add(1, android.view.Menu.NONE, android.view.Menu.NONE, title).apply {
+                isCheckable = true
+                isChecked = mixerState?.layout == id
+                setOnMenuItemClickListener { sendMixer(MixerCommand("setLayout", layout = id)); true }
+            }
+        }
+        popup.show()
+    }
+
+    private fun pickMixerSlot(anchor: Button, main: Boolean) {
+        val state = mixerState ?: return
+        val popup = android.widget.PopupMenu(this, anchor)
+        for (slot in state.slots) {
+            val label = ('A' + slot.index) + "  " + slot.name
+            val title = if (main) label else (if (slot.hidden) "Show " else "Hide ") + label
+            popup.menu.add(title).apply {
+                if (main) { isCheckable = true; isChecked = slot.index == state.program }
+                setOnMenuItemClickListener {
+                    sendMixer(MixerCommand(if (main) "makeMain" else "toggleHide", slot = slot.index)); true
+                }
+            }
+        }
+        popup.show()
+    }
+
+    private fun startMacSearch() {
+        main.removeCallbacks(showEmptyMacSearch)
+        discoveredHosts = null
+        hostsBox.removeAllViews()
+        hostsBox.addView(label("Searching for Macs…", 20f, BigUi.SOFT))
+        main.postDelayed(showEmptyMacSearch, 4_000)
+        discovery?.start()
+    }
+
     private fun showHosts(hosts: List<Pair<String, String>>) {
+        main.removeCallbacks(showEmptyMacSearch)
+        if (hosts == discoveredHosts) return
+        discoveredHosts = hosts
         hostsBox.removeAllViews()
         if (hosts.isEmpty()) {
-            hostsBox.addView(label("None yet. Type the Mac's IP address below.", 20f, Color.rgb(170, 170, 170)))
+            hostsBox.addView(label(
+                "No Mac found yet. Start Cast to Tablet on the Mac, then search again or enter its address.",
+                20f, BigUi.SOFT,
+            ))
         }
         for ((name, addr) in hosts) {
             val b = button("$name  ($addr)") {
+                val remembered = prefs.getString("ip", "") == addr && hostToken() != null
                 ipField.setText(addr)
-                // One tap connects when a pairing code is already filled in.
-                if (HostAddress.validPairCode(codeField.text.toString().trim())) connect(addr) else codeField.requestFocus()
+                if (remembered || HostAddress.validPairCode(codeField.text.toString().trim())) connect(addr)
+                else {
+                    statusText.text = "Enter the 6-digit code shown in DexCast on the Mac."
+                    codeField.requestFocus()
+                }
             }
             hostsBox.addView(b, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(10) })
         }
@@ -414,16 +598,16 @@ class MainActivity : Activity() {
 
     private fun toggleControls() {
         controlsScroller.visibility = if (controlsScroller.visibility == View.VISIBLE) View.GONE else View.VISIBLE
-        pokeControls()
+        handle.contentDescription = if (controlsScroller.visibility == View.VISIBLE) "Close DexCast controls" else "Open DexCast controls"
     }
-    private fun pokeControls() {
-        main.removeCallbacks(hideControls)
-        if (controlsScroller.visibility == View.VISIBLE) main.postDelayed(hideControls, 6000)
-    }
-    private val hideControls = Runnable { controlsScroller.visibility = View.GONE }
 
     @Suppress("DEPRECATION")
     private fun goImmersive() {
+        if (welcome == null) {
+            if (Build.VERSION.SDK_INT >= 30) window.insetsController?.show(WindowInsets.Type.systemBars())
+            else window.decorView.systemUiVisibility = 0
+            return
+        }
         if (Build.VERSION.SDK_INT >= 30) {
             window.insetsController?.let {
                 it.hide(WindowInsets.Type.systemBars())
@@ -451,12 +635,14 @@ class MainActivity : Activity() {
     private fun connect(input: String) {
         val usb = usbBox.isChecked
         val code = codeField.text.toString().trim()
-        val hasToken = !prefs.getString("hostToken", null).isNullOrEmpty()
+        val previous = prefs.getString("ip", "")
+        val routeChanged = input.trim() != previous || usb != prefs.getBoolean("usb", false)
+        val hasToken = !routeChanged && hostToken() != null
         if (!HostAddress.validPairCode(code) && !hasToken) { statusText.text = "Enter the 6-digit code from DexCast on the Mac."; return }
         val parsed = if (usb) "127.0.0.1" to (HostAddress.parse(input)?.second ?: Wire.DEFAULT_CONTROL_PORT) else HostAddress.parse(input)
         if (parsed == null) { statusText.text = "Pick a Mac above or type its IP address (like 10.0.0.42)."; return }
-        getSharedPreferences("dexcast", MODE_PRIVATE).edit()
-            .putString("ip", input.trim()).putString("code", code).putBoolean("usb", usb).apply()
+        if (routeChanged) prefs.edit().remove("hostToken").remove("hostMac").apply()
+        prefs.edit().putString("ip", input.trim()).putString("code", code).putBoolean("usb", usb).apply()
         cancelReconnect()
         reconnect.reset()
         legacyProto = false
@@ -464,6 +650,8 @@ class MainActivity : Activity() {
         statusText.text = "Connecting…"
         startConnection(Target(parsed.first, parsed.second, code, usb))
     }
+
+    private fun hostToken() = prefs.getString("hostToken", null)?.takeIf { it.isNotEmpty() }
 
     private fun startConnection(t: Target) {
         conn?.close("Replaced", ReconnectPolicy.Cause.USER)
@@ -483,9 +671,11 @@ class MainActivity : Activity() {
         val gen = ++connGen
         conn = HostConnection(t.host, t.port, t.code, Build.MODEL ?: "Android tablet", w, h,
             Math.round(refresh), t.usb, ConnListener(gen),
-            token = prefs.getString("hostToken", null),
+            token = if (t.code.isEmpty()) hostToken() else null,
             proto = if (legacyProto) 3 else Proto14.HELLO_PROTO,
-            wake = true, autoQuality = quality == null).also { it.start() }
+            wake = true, autoQuality = quality == null,
+            helloExtras = if (legacyProto) null else org.json.JSONObject()
+                .put("features", org.json.JSONArray(listOf(MixerControl.FEATURE)))).also { it.start() }
     }
 
     /** Closes the current connection without triggering a reconnect. */
@@ -529,6 +719,15 @@ class MainActivity : Activity() {
             if (current()) main.post { if (current()) handleTrust(token, mac, mode, features) }
         }
         override fun onAudio(p: AudioPacket) { if (current()) recorder?.audio(p.payload, p.channels, p.sampleRate) }
+        override fun onControl(o: org.json.JSONObject) {
+            if (current() && MixerControl.isState(o)) main.post {
+                if (current() && conn?.has(MixerControl.FEATURE) == true) {
+                    mixerState = MixerControl.parseState(o)
+                    if (mixerState == null) mixerExpanded = false
+                    renderMixerStrip()
+                }
+            }
+        }
         override fun onRestart(reason: String) { if (current()) main.post { if (current()) statusText.text = reason } }
     }
 
@@ -556,6 +755,10 @@ class MainActivity : Activity() {
         both = keepBoth; primary = keep
         if (keepBoth || keep != 0) conn?.select(keepBoth, keep)
         applyLayout()
+        if (w.displays.size > 1 && !swipeTipShown) {
+            swipeTipShown = true
+            showPill("Tip: swipe with four fingers toward the other screen to switch", 3500)
+        }
         ensureDecoder(0)
         if (keepBoth) ensureDecoder(1)
         main.removeCallbacks(statsTick)
@@ -583,10 +786,15 @@ class MainActivity : Activity() {
             lastTarget?.let { startConnection(it) }
             return
         }
-        if (cause == ReconnectPolicy.Cause.REJECTED && reason == "unknown device") {
-            prefs.edit().remove("hostToken").apply()
+        if (cause == ReconnectPolicy.Cause.REJECTED &&
+            (reason.equals("unknown device", ignoreCase = true) || reason.startsWith("wrong pairing code", ignoreCase = true))) {
+            if (reason.equals("unknown device", ignoreCase = true)) prefs.edit().remove("hostToken").apply()
+            prefs.edit().remove("code").apply()
+            codeField.setText("")
             reconnect.reset()
-            showConnectPanel("The Mac doesn't know this tablet any more. Type the 6-digit code shown in DexCast and press Connect.")
+            val guidance = if (reason.equals("unknown device", ignoreCase = true)) "Pair with this Mac again." else "That code didn't match."
+            showConnectPanel("$guidance Enter the current 6-digit code shown in DexCast on the Mac.")
+            codeField.requestFocus()
             return
         }
         val delay = reconnect.nextDelayMs(cause)
@@ -607,6 +815,10 @@ class MainActivity : Activity() {
         main.removeCallbacks(statsTick)
         releaseDecoder(0); releaseDecoder(1)
         welcome = null
+        mixerState = null
+        mixerExpanded = false
+        renderMixerStrip()
+        monitorSwipe.onTouch(0, 0f, 0f)
     }
 
     private fun showConnectPanel(reason: String) {
@@ -616,11 +828,86 @@ class MainActivity : Activity() {
         controlsScroller.visibility = View.GONE
         dock.visibility = View.GONE
         connectPanel.visibility = View.VISIBLE
+        goImmersive()
         connectButton.isEnabled = true
         statusText.text = reason
     }
 
     // ---------------------------------------------------------------- Switching
+
+    // ---------------------------------------------------------------- v8.11 four-finger monitor swipe
+
+    private fun showPill(text: String, ms: Long = 1600) {
+        main.removeCallbacks(hidePill)
+        switchPill.text = text
+        switchPill.contentDescription = text
+        switchPill.animate().cancel()
+        switchPill.alpha = 1f
+        switchPill.visibility = View.VISIBLE
+        main.postDelayed(hidePill, ms)
+    }
+
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        if (welcome != null && ::videoGestures.isInitialized) {
+            val wasActive = monitorSwipe.active
+            if (onMonitorSwipe(event, videoGestures)) {
+                if (!wasActive) {
+                    // Cancel a button press if the four fingers first contacted the control strip.
+                    val cancel = MotionEvent.obtain(event).apply { action = MotionEvent.ACTION_CANCEL }
+                    super.dispatchTouchEvent(cancel)
+                    cancel.recycle()
+                }
+                return true
+            }
+        }
+        return super.dispatchTouchEvent(event)
+    }
+
+    /** Returns true while the touch belongs to the four-finger swipe (nothing is sent to the Mac meanwhile). */
+    private fun onMonitorSwipe(ev: MotionEvent, gestures: GestureDetector): Boolean {
+        val lifting = ev.actionMasked == MotionEvent.ACTION_POINTER_UP || ev.actionMasked == MotionEvent.ACTION_UP
+        val down = when (ev.actionMasked) {
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> 0
+            else -> if (lifting) ev.pointerCount - 1 else ev.pointerCount
+        }
+        var cx = 0f; var cy = 0f; var n = 0
+        for (i in 0 until ev.pointerCount) {
+            if (lifting && i == ev.actionIndex) continue
+            cx += ev.getX(i); cy += ev.getY(i); n++
+        }
+        if (n > 0) { cx /= n; cy /= n }
+        val wasActive = monitorSwipe.active
+        val dir = monitorSwipe.onTouch(down, cx, cy)
+        if (!wasActive && monitorSwipe.active) {
+            // Four fingers just landed: cancel whatever 1-, 2- or 3-finger gesture had started, here and on the Mac.
+            main.removeCallbacks(longPress)
+            if (controllingMac()) sendOuts(mapper.onEvent(A.CANCEL, emptyList(), ev.eventTime))
+            else {
+                val cancel = MotionEvent.obtain(ev).apply { action = MotionEvent.ACTION_CANCEL }
+                gestures.onTouchEvent(cancel); cancel.recycle()
+                twoFinger = false; twoHandled = true
+            }
+        }
+        if (dir != null) switchToward(dir)
+        return wasActive || monitorSwipe.active
+    }
+
+    private fun switchToward(dir: MonitorSwipe.Dir) {
+        val w = welcome ?: return
+        when (val p = MonitorPicker.pick(primary, dir, w.displays)) {
+            is MonitorPicker.Pick.Go -> {
+                if (both) setBoth(false)
+                selectScreen(p.stream)
+                w.displays.firstOrNull { it.stream == p.stream }?.let { showPill("${MonitorPicker.arrow(dir)}  ${MonitorPicker.label(it, w.displays)}") }
+            }
+            is MonitorPicker.Pick.NoneThatWay -> {
+                val cur = w.displays.firstOrNull { it.stream == primary }
+                val where = p.otherWay?.let { " · the other screen is ${MonitorPicker.arrow(it)} ${MonitorPicker.word(it)}" } ?: ""
+                showPill((cur?.let { MonitorPicker.label(it, w.displays) } ?: "This screen") + where)
+            }
+            MonitorPicker.Pick.NoOther -> showPill("Only one Mac screen is connected")
+        }
+    }
 
     private fun flipScreen() {
         val w = welcome ?: return
@@ -638,7 +925,6 @@ class MainActivity : Activity() {
         reassemblers[stream].reset()
         conn?.select(false, stream)
         applyLayout()
-        pokeControls()
     }
 
     private fun setBoth(on: Boolean) {
@@ -650,7 +936,6 @@ class MainActivity : Activity() {
         markSwitch(if (on) 1 else primary)
         conn?.select(on, primary)
         applyLayout()
-        pokeControls()
     }
 
     private fun markSwitch(stream: Int) {
@@ -775,7 +1060,7 @@ class MainActivity : Activity() {
         minWidth = dp(96); minimumWidth = dp(96)
         setPadding(dp(16), dp(8), dp(16), dp(8))
         stateListAnimator = null
-        setOnClickListener { onClick(); pokeControls() }
+        setOnClickListener { onClick() }
     }
 
     private fun attachDrag() {
@@ -794,7 +1079,7 @@ class MainActivity : Activity() {
                 }
                 MotionEvent.ACTION_UP -> if (dragging) {
                     prefs.edit().putFloat("dockX", dock.x / root.width.coerceAtLeast(1)).putFloat("dockY", dock.y / root.height.coerceAtLeast(1)).apply()
-                } else toggleControls()
+                } else handle.performClick()
             }
             true
         }
@@ -812,9 +1097,16 @@ class MainActivity : Activity() {
         macFeatures = features
         macMode = mode
         prefs.edit().apply {
-            if (!token.isNullOrEmpty()) putString("hostToken", token)
+            if (!token.isNullOrEmpty()) {
+                putString("hostToken", token)
+                remove("code")
+            }
             if (mac != null) putString("hostMac", mac)
         }.apply()
+        if (!token.isNullOrEmpty()) {
+            lastTarget = lastTarget?.copy(code = "")
+            codeField.setText("")
+        }
         refreshToolbar()
         // A v4 Mac (no autotune) still understands a plain preset.
         val c = conn ?: return

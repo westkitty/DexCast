@@ -47,9 +47,9 @@ if [ -f "$ROOT/tablet/host/Package.swift" ]; then
   <key>CFBundleIdentifier</key>
   <string>local.andrew.dexcast.viewer</string>
   <key>CFBundleVersion</key>
-  <string>5.1</string>
+  <string>15</string>
   <key>CFBundleShortVersionString</key>
-  <string>5.1</string>
+  <string>0.9.0</string>
   <key>CFBundleExecutable</key>
   <string>DexCastViewer</string>
   <key>CFBundlePackageType</key>
@@ -62,6 +62,8 @@ if [ -f "$ROOT/tablet/host/Package.swift" ]; then
   <true/>
   <key>NSLocalNetworkUsageDescription</key>
   <string>DexCast Viewer connects to your tablet over your local network so you can see and control its screen.</string>
+  <key>NSCameraUsageDescription</key>
+  <string>The DexCast Webcam Mixer uses this Mac's camera as one of its inputs and sends the mix to your video calls.</string>
   <key>NSBonjourServices</key>
   <array>
     <string>_dexshare._tcp</string>
@@ -99,9 +101,9 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleIdentifier</key>
   <string>local.andrew.dexcast</string>
   <key>CFBundleVersion</key>
-  <string>5.1</string>
+  <string>15</string>
   <key>CFBundleShortVersionString</key>
-  <string>5.1</string>
+  <string>0.9.0</string>
   <key>CFBundleExecutable</key>
   <string>DexCast</string>
   <key>CFBundleIconFile</key>
@@ -112,6 +114,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <true/>
   <key>NSLocalNetworkUsageDescription</key>
   <string>DexCast streams screens between this Mac and your tablet over your local network.</string>
+  <key>NSCameraUsageDescription</key>
+  <string>The DexCast Webcam Mixer uses this Mac's camera as one of its inputs and sends the mix to your video calls.</string>
   <key>NSBonjourServices</key>
   <array>
     <string>_dexmirror._tcp</string>

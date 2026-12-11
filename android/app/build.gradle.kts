@@ -8,9 +8,15 @@ android {
     compileSdk = 35
 
     // v1+v2+v3 so sideload installers (Samsung package installer included) can verify the APK.
-    // Same debug keystore as 0.7.0 so an existing install can upgrade in place.
+    // Local builds use the existing local debug key. Release CI can supply a stable distribution key.
     signingConfigs {
         getByName("debug") {
+            System.getenv("DEXCAST_ANDROID_KEYSTORE")?.let { keyPath ->
+                storeFile = file(keyPath)
+                storePassword = System.getenv("DEXCAST_ANDROID_STORE_PASSWORD")
+                keyAlias = System.getenv("DEXCAST_ANDROID_KEY_ALIAS")
+                keyPassword = System.getenv("DEXCAST_ANDROID_KEY_PASSWORD")
+            }
             enableV1Signing = true
             enableV2Signing = true
             enableV3Signing = true
@@ -23,15 +29,15 @@ android {
         // KEY_LOW_LATENCY, MediaStore Downloads) are gated at runtime and unchanged on 11+.
         minSdk = 26
         targetSdk = 35
-        versionCode = 10
-        versionName = "0.7.3"
+        versionCode = 15
+        versionName = "0.9.0"
     }
 
     buildTypes {
         release {
             isMinifyEnabled = false
             isDebuggable = false
-            // Sideload build: signed with the debug key so it installs without a keystore.
+            // Sideload build uses the same signing settings as the APK tested in CI.
             signingConfig = signingConfigs.getByName("debug")
         }
     }

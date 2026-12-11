@@ -1,0 +1,333 @@
+#if os(macOS)
+import Foundation
+import AppKit
+import AVFoundation
+import CoreMedia
+import VideoToolbox
+import ScreenCaptureKit
+import QuartzCore
+import DexMirrorProtocol
+
+// v8 Webcam Mixer inputs: an Android camera (the same share stream as View Tablet, decoded to pixels),
+// a Mac camera (AVFoundation) and the Mac screen (ScreenCaptureKit). Each keeps only its newest frame.
+
+/// The newest frame from one input; the mixer reads it 30 times a second.
+final class LatestFrame {
+    private let lock = NSLock()
+    private var sample: (buffer: CVPixelBuffer, time: CFTimeInterval)?
+    func put(_ pb: CVPixelBuffer) {
+        lock.lock(); defer { lock.unlock() }
+        sample = (pb, CACurrentMediaTime())
+    }
+
+    func latest() -> (buffer: CVPixelBuffer, time: CFTimeInterval)? {
+        lock.lock(); defer { lock.unlock() }
+        return sample
+    }
+
+    func get() -> CVPixelBuffer? { latest()?.buffer }
+    func clear() { lock.lock(); sample = nil; lock.unlock() }
+}
+
+protocol MixerSource: AnyObject {
+    var id: String { get }
+    var name: String { get }
+    var frame: LatestFrame { get }
+    /// Cameras fill their box (edges cropped); the screen fits (bars), so no text is cut off.
+    var fills: Bool { get }
+    var status: String { get }
+    func start()
+    func stop()
+}
+
+/// H.264/HEVC sample buffers -> BGRA IOSurface pixel buffers (hardware VideoToolbox).
+final class PixelDecoder {
+    /// decode() runs on the network queue, invalidate() on main: the lock keeps them off each other.
+    private let lock = NSLock()
+    private var session: VTDecompressionSession?
+    let out: LatestFrame
+    init(out: LatestFrame) { self.out = out }
+
+    func decode(_ sb: CMSampleBuffer) {
+        lock.lock(); defer { lock.unlock() }
+        guard let fd = CMSampleBufferGetFormatDescription(sb) else { return }
+        if let s = session, !VTDecompressionSessionCanAcceptFormatDescription(s, formatDescription: fd) { invalidateLocked() }
+        if session == nil { makeSession(fd) }
+        guard let s = session else { return }
+        let status = VTDecompressionSessionDecodeFrame(s, sampleBuffer: sb, flags: [._EnableAsynchronousDecompression],
+                                                       infoFlagsOut: nil) { [weak self] st, _, image, _, _ in
+            guard st == noErr, let pb = image else { return }
+            self?.out.put(pb)
+        }
+        if status == kVTInvalidSessionErr { invalidateLocked() }
+    }
+
+    /// Waits for frames still in flight (self-test).
+    func flush() {
+        lock.lock(); let s = session; lock.unlock()
+        if let s = s { VTDecompressionSessionWaitForAsynchronousFrames(s) }
+    }
+
+    private func makeSession(_ fd: CMFormatDescription) {
+        let attrs: [CFString: Any] = [
+            kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferIOSurfacePropertiesKey: [CFString: Any]() as CFDictionary,
+            kCVPixelBufferMetalCompatibilityKey: true,
+        ]
+        var s: VTDecompressionSession?
+        let st = VTDecompressionSessionCreate(allocator: kCFAllocatorDefault, formatDescription: fd, decoderSpecification: nil,
+                                              imageBufferAttributes: attrs as CFDictionary, outputCallback: nil,
+                                              decompressionSessionOut: &s)
+        if st == noErr { session = s } else { Status.log("mixer: decoder create failed (\(st))") }
+    }
+
+    func invalidate() { lock.lock(); invalidateLocked(); lock.unlock() }
+
+    private func invalidateLocked() {
+        if let s = session { VTDecompressionSessionInvalidate(s) }
+        session = nil
+    }
+}
+
+/// A paired phone/tablet running DexCast → Camera. Uses the View Tablet network code unchanged.
+final class AndroidCameraSource: MixerSource {
+    let id: String
+    let name: String
+    let bonjour: String
+    let frame = LatestFrame()
+    let fills = true
+    private(set) var status = "not started"
+    var onStatus: ((String) -> Void)?
+    private(set) var cameraCapabilities: CameraCapabilities?
+    private(set) var cameraState = CameraSettings()
+
+    func adjustCamera(_ settings: CameraSettings) {
+        session?.sendCameraSettings(settings)
+    }
+    /// The camera refused us (wrong or missing pairing code): the UI asks for the code.
+    /// v8.3.1: always called on the MAIN thread (it shows an alert); the network queue is never blocked.
+    var onNeedsCode: ((String) -> Void)?
+    private func needCode() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.pairCode = ""
+            self.onNeedsCode?(self.name)
+        }
+    }
+    var pairCode = ""
+    /// What the phone/tablet shows as the viewer ("… is now showing on <label>").
+    var viewerLabel = "Webcam Mixer on " + (Host.current().localizedName ?? "Mac")
+    private var session: ViewerSession?
+    private let layer = AVSampleBufferDisplayLayer()   // unused: frames go to the pixel decoder
+    private lazy var pixel = PixelDecoder(out: frame)
+
+    init(bonjour: String) {
+        self.bonjour = bonjour
+        id = "android:" + bonjour
+        name = bonjour.hasPrefix("DexCast ") ? String(bonjour.dropFirst(8)) : bonjour
+    }
+
+    /// v8.3: the same per-device pairing as View Tablet (one token per phone/tablet, never shared).
+    static func savedTrust(_ bonjour: String) -> TrustedTablet? { DeviceTrustStore().load(bonjour) }
+
+    static func isPaired(_ bonjour: String) -> Bool {
+        guard let trust = savedTrust(bonjour) else { return false }
+        return trust.requiresPairing != true
+    }
+
+    func start() {
+        stopSession()
+        var o = ViewerOptions()
+        o.bonjourName = bonjour
+        if let t = Self.savedTrust(bonjour) {
+            if t.requiresPairing != true { o.trust = t.token }
+            o.host = t.host
+        }
+        if !pairCode.isEmpty { o.pairCode = pairCode }
+        o.viewerLabel = viewerLabel
+        o.cameraControls = true
+        if o.trust.isEmpty && o.pairCode.isEmpty { set("needs the pairing code shown on the phone/tablet"); needCode(); return }
+        let dec = ViewerDecoder(layer: layer)
+        dec.sampleTap = { [weak self] sb in self?.pixel.decode(sb) }
+        let s = ViewerSession(opts: o, decoder: dec)
+        s.audioOn = false
+        s.onCameraCapabilities = { [weak self, weak s] caps in
+            guard let self, self.session === s else { return }
+            self.cameraCapabilities = caps
+            if caps == nil { self.cameraState = CameraSettings() }
+        }
+        s.onCameraState = { [weak self, weak s] state in
+            guard let self, self.session === s else { return }
+            self.cameraState = state
+        }
+        s.onTitle = { [weak self, weak s] t in
+            guard let self, self.session === s else { return }
+            if t.hasSuffix(" — connected") { self.pairCode = "" }
+            self.set(t.components(separatedBy: " — ").last ?? t)
+        }
+        s.onFatal = { [weak self] msg in
+            guard let self = self else { return }
+            self.set(msg)
+            if msg.contains("refused") || msg.hasPrefix("Pair this device again") { self.needCode() }
+        }
+        session = s
+        set("connecting…")
+        s.start()
+    }
+
+    private func set(_ s: String) {
+        DispatchQueue.main.async { self.status = s; self.onStatus?(s) }
+    }
+
+    /// "front", "back" or "flip" (the phone switches cameras; the stream keeps going).
+    func camera(_ facing: String) {
+        guard let d = CameraCommand.framed(facing: facing) else { return }
+        session?.sendRawControl(d)
+    }
+
+    private func stopSession() {
+        session?.stop(); session = nil
+        cameraCapabilities = nil
+        cameraState = CameraSettings()
+        pixel.invalidate()
+    }
+
+    func stop() { stopSession(); frame.clear(); set("stopped") }
+}
+
+/// The Mac's own camera (built-in, USB, Continuity). Virtual cameras are never offered (no feedback loop).
+final class MacCameraSource: NSObject, MixerSource, AVCaptureVideoDataOutputSampleBufferDelegate {
+    let id: String
+    let name: String
+    let frame = LatestFrame()
+    let fills = true
+    private(set) var status = "not started"
+    private let device: AVCaptureDevice
+    private let session = AVCaptureSession()
+    private let q = DispatchQueue(label: "dexcast.mixer.maccam")
+    private var configured = false
+
+    init(device: AVCaptureDevice) {
+        self.device = device
+        id = "mac-cam:" + device.uniqueID
+        name = device.localizedName
+    }
+
+    static func devices() -> [AVCaptureDevice] {
+        var types: [AVCaptureDevice.DeviceType] = [.builtInWideAngleCamera]
+        if #available(macOS 14.0, *) { types += [.external, .continuityCamera] } else { types.append(.externalUnknown) }
+        return AVCaptureDevice.DiscoverySession(deviceTypes: types, mediaType: .video, position: .unspecified)
+            .devices.filter { !VirtualCameraChoice.isVirtual($0.localizedName) }
+    }
+
+    func start() {
+        AVCaptureDevice.requestAccess(for: .video) { ok in
+            guard ok else { self.set("camera permission is off (System Settings → Privacy & Security → Camera → DexCast)"); return }
+            self.q.async { self.stopped = false; self.configureAndRun() }
+        }
+    }
+
+    private func configureAndRun() {
+        if !configured {
+            session.beginConfiguration()
+            if session.canSetSessionPreset(.hd1280x720) { session.sessionPreset = .hd1280x720 }
+            guard let input = try? AVCaptureDeviceInput(device: device), session.canAddInput(input) else {
+                session.commitConfiguration(); set("couldn't open \(name)"); return
+            }
+            session.addInput(input)
+            let out = AVCaptureVideoDataOutput()
+            out.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+            out.alwaysDiscardsLateVideoFrames = true
+            out.setSampleBufferDelegate(self, queue: q)
+            if session.canAddOutput(out) { session.addOutput(out) }
+            session.commitConfiguration()
+            configured = true
+        }
+        guard !stopped else { return }
+        session.startRunning()
+        set("on")
+    }
+
+    private var stopped = false   // q only
+    private func set(_ s: String) { DispatchQueue.main.async { self.status = s } }
+
+    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        if let pb = CMSampleBufferGetImageBuffer(sampleBuffer) { frame.put(pb) }
+    }
+
+    func stop() {
+        q.async { self.stopped = true; if self.session.isRunning { self.session.stopRunning() } }
+        frame.clear()
+        status = "stopped"
+    }
+}
+
+/// The Mac's main screen (ScreenCaptureKit). The mixer's own window is left out of the picture.
+final class ScreenSource: NSObject, MixerSource, SCStreamOutput, SCStreamDelegate {
+    let id = "screen"
+    let name = "Mac screen"
+    let frame = LatestFrame()
+    let fills = false
+    private(set) var status = "not started"
+    private var stream: SCStream?             // main thread
+    private var wanted = 0                    // main thread: bumped by start/stop so a late start can't revive a stopped source
+    private let q = DispatchQueue(label: "dexcast.mixer.screen")
+
+    private func set(_ s: String) { DispatchQueue.main.async { self.status = s } }
+
+    func start() {
+        wanted += 1
+        let my = wanted
+        SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true) { content, error in
+            DispatchQueue.main.async { self.begin(content, error, my) }
+        }
+    }
+
+    private func begin(_ content: SCShareableContent?, _ error: Error?, _ my: Int) {
+        guard my == wanted, stream == nil else { return }
+        do {
+            guard let content = content,
+                  let display = content.displays.first(where: { $0.displayID == CGMainDisplayID() }) ?? content.displays.first else {
+                self.set("needs Screen Recording permission (System Settings → Privacy & Security → Screen Recording → DexCast)")
+                if let e = error { Status.log("mixer: screen: \(e.localizedDescription)") }
+                return
+            }
+            let me = ProcessInfo.processInfo.processIdentifier
+            let mine = content.windows.filter { $0.owningApplication?.processID == me }
+            let filter = SCContentFilter(display: display, excludingWindows: mine)
+            let cfg = SCStreamConfiguration()
+            let aspect = Double(display.width) / Double(max(display.height, 1))
+            cfg.height = MixGeometry.outputHeight
+            cfg.width = Int((Double(MixGeometry.outputHeight) * aspect).rounded()) & ~1
+            cfg.pixelFormat = kCVPixelFormatType_32BGRA
+            cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(MixGeometry.fps))
+            cfg.showsCursor = true
+            cfg.queueDepth = 3
+            let s = SCStream(filter: filter, configuration: cfg, delegate: self)
+            do { try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: self.q) } catch {
+                self.set("screen capture failed: \(error.localizedDescription)"); return
+            }
+            s.startCapture { e in self.set(e.map { "screen capture failed: \($0.localizedDescription)" } ?? "on") }
+            self.stream = s
+        }
+    }
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        guard type == .screen, let pb = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        frame.put(pb)
+    }
+
+    func stream(_ stream: SCStream, didStopWithError error: Error) {
+        set("screen capture stopped: \(error.localizedDescription)")
+        DispatchQueue.main.async { if self.stream === stream { self.stream = nil; self.frame.clear() } }
+    }
+
+    func stop() {
+        wanted += 1
+        stream?.stopCapture(completionHandler: nil)
+        stream = nil
+        frame.clear()
+        status = "stopped"
+    }
+}
+#endif

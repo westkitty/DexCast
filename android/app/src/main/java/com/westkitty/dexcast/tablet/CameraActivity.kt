@@ -1,0 +1,135 @@
+package com.westkitty.dexcast.tablet
+
+import android.Manifest
+import android.app.Activity
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Color
+import android.graphics.Typeface
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.view.ViewGroup
+import android.view.WindowManager
+import android.widget.LinearLayout
+import android.widget.ScrollView
+
+/**
+ * v8: "Use this camera as a webcam". Starts ShareService in camera mode; the Mac's Webcam Mixer (or the
+ * other phone/tablet) watches it exactly like a shared screen. Big red indicator while the camera streams.
+ */
+class CameraActivity : Activity() {
+    private val ui by lazy { BigUi(this) }
+    private val main = Handler(Looper.getMainLooper())
+    private lateinit var form: LinearLayout
+    private var pendingFacing: String? = null
+    private var note = ""
+    private var lastKey: String? = null
+    private val tick = object : Runnable { override fun run() { render(); main.postDelayed(this, 1000) } }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        form = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(ui.dp(28), ui.dp(28), ui.dp(28), ui.dp(28)) }
+        val scroll = ScrollView(this).apply { setBackgroundColor(BigUi.BG); fitsSystemWindows = true }
+        scroll.addView(form, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        setContentView(scroll)
+    }
+
+    override fun onResume() { super.onResume(); lastKey = null; main.post(tick) }
+    override fun onPause() { main.removeCallbacks(tick); super.onPause() }
+
+    private fun render() {
+        val camOn = ShareService.running && ShareService.cameraOn
+        // Keep the screen on while the camera streams from this screen (some phones pause the camera when asleep).
+        if (camOn) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        // v8.9: rebuild only when something shown changes. Rebuilding every second reset TalkBack focus and could
+        // swallow a tap that landed between two rebuilds.
+        val key = listOf(camOn, ShareService.running, ShareService.cameraLive, ShareService.cameraFacing,
+            ShareService.peerViewer, ShareService.viewerName, ShareService.status, ShareService.detail,
+            ShareService.pairCode, note).joinToString("\u0001")
+        if (key == lastKey) return
+        lastKey = key
+        form.removeAllViews()
+        form.addView(ui.title("Camera"))
+        when {
+            camOn -> renderOn()
+            ShareService.running -> {
+                form.addView(ui.label("This screen is being shared right now. Stop that first to use the camera.", 22f, BigUi.NOTE))
+                form.addView(ui.bigButton("■ Stop screen sharing", BigUi.DANGER) { stopShare() }, ui.full())
+            }
+            else -> renderOff()
+        }
+        if (note.isNotEmpty()) form.addView(ui.label(note, 20f, BigUi.NOTE))
+    }
+
+    private fun renderOff() {
+        form.addView(ui.label("Use this device's camera as a webcam.\n" +
+            "• Mac: open DexCast → Webcam → Open Webcam Mixer, then Add Android camera.\n" +
+            "• Other phone/tablet: use Phone ↔ Tablet → \"Cast my camera\" instead.", 20f, BigUi.SOFT))
+        val st = ShareService.status
+        if (st.startsWith("Couldn't") || st.contains("camera", ignoreCase = true) && st != "Stopped")
+            form.addView(ui.label(st, 20f, BigUi.NOTE))
+        form.addView(ui.bigButton("Start back camera") { start(CameraPlan.BACK) }, ui.full())
+        form.addView(ui.smallButton("Start front camera (selfie)") { start(CameraPlan.FRONT) }, ui.full())
+    }
+
+    private fun renderOn() {
+        // The indicator: big, red, impossible to miss.
+        val which = CameraPlan.label(ShareService.cameraFacing.ifEmpty { CameraPlan.BACK })
+        if (ShareService.cameraLive)
+            form.addView(ui.label("● CAMERA ON — $which", 30f, Color.rgb(255, 90, 90)).apply { typeface = Typeface.DEFAULT_BOLD })
+        else
+            form.addView(ui.label("○ Camera ready (off) — $which", 30f, BigUi.SOFT).apply { typeface = Typeface.DEFAULT_BOLD })
+        val who = ShareService.peerViewer ?: ShareService.viewerName
+        form.addView(ui.label(if (who != null) "Streaming to $who" else ShareService.status, 22f, if (who != null) BigUi.GOOD else BigUi.SOFT))
+        if (ShareService.detail.isNotEmpty()) form.addView(ui.label(ShareService.detail, 18f, BigUi.SOFT))
+        if (who == null && ShareService.pairCode.isNotEmpty()) {
+            form.addView(ui.label("First time on the Mac? Type this code in the Webcam Mixer:", 20f, BigUi.SOFT))
+            form.addView(ui.label(ShareService.pairCode, 64f, BigUi.CODE_COLOR).apply { typeface = Typeface.MONOSPACE })
+        }
+        form.addView(ui.bigButton("■ Stop camera", BigUi.DANGER) { stopShare() }, ui.full())
+        form.addView(ui.smallButton("Flip camera (front ↔ back)") {
+            startService(Intent(this, ShareService::class.java).setAction(ShareService.ACTION_FLIP_CAMERA))
+            main.postDelayed({ render() }, 500)
+        }, ui.full())
+        form.addView(ui.label("Keep this screen open for the steadiest picture. The camera only turns on while a viewer is connected; then the red \"CAMERA ON\" pill and notification show.", 18f, BigUi.SOFT))
+    }
+
+    private fun stopShare() {
+        startService(Intent(this, ShareService::class.java).setAction(ShareService.ACTION_STOP))
+        main.postDelayed({ render() }, 400)
+    }
+
+    private fun start(facing: String) {
+        note = ""
+        val wanted = mutableListOf<String>()
+        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) wanted += Manifest.permission.CAMERA
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
+            wanted += Manifest.permission.POST_NOTIFICATIONS
+        if (wanted.isNotEmpty()) { pendingFacing = facing; requestPermissions(wanted.toTypedArray(), REQ_PERMS); return }
+        launch(this, facing, forPeer = false)
+        main.postDelayed({ render() }, 600)
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        val f = pendingFacing ?: return
+        pendingFacing = null
+        if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) launch(this, f, forPeer = false)
+        else note = "DexCast needs the camera permission to use the camera. Allow it in Settings → Apps → DexCast → Permissions."
+        main.postDelayed({ render() }, 600)
+    }
+
+    companion object {
+        private const val REQ_PERMS = 81
+        /** Starts the camera share (from an activity in the foreground, as Android requires for camera services). */
+        fun launch(a: Activity, facing: String, forPeer: Boolean) {
+            a.startForegroundService(Intent(a, ShareService::class.java)
+                .putExtra(ShareService.EXTRA_SOURCE, ShareService.SOURCE_CAMERA)
+                .putExtra(ShareService.EXTRA_FACING, facing)
+                .putExtra(ShareService.EXTRA_FOR_PEER, forPeer))
+        }
+    }
+}

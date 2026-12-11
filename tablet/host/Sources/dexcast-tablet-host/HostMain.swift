@@ -5,6 +5,7 @@ import CoreMedia
 import DexMirrorProtocol
 
 struct HostOptions {
+    var managed = false
     var controlPort: UInt16 = 47100
     var tcpVideoPort: UInt16 = 47101
     var udpPort: UInt16 = 47102
@@ -75,6 +76,7 @@ struct HostOptions {
             case "--both-bitrate-mbps": o.bitrateBoth = max(2, Int(next()) ?? 20) * 1_000_000
             case "--fec": o.fecGroup = max(0, min(32, Int(next()) ?? 8))
             case "--gop-seconds": o.keyframeIntervalSeconds = max(0.5, Double(next()) ?? 2)
+            case "--managed": o.managed = true
             case "--no-warm": o.warmStandby = false
             case "--no-bonjour": o.advertise = false
             case "--list-displays": o.listDisplays = true
@@ -200,8 +202,18 @@ enum HostMain {
             src.resume()
             signalSources.append(src)
         }
+        if opts.managed {
+            let watchParent = DispatchSource.makeTimerSource(queue: .main)
+            watchParent.schedule(deadline: .now() + 2, repeating: 2)
+            watchParent.setEventHandler {
+                if getppid() == 1 { server.stop(); exit(0) }
+            }
+            watchParent.resume()
+            parentWatch = watchParent
+        }
         dispatchMain()
     }
+    private static var parentWatch: DispatchSourceTimer?
     private static var signalSources: [DispatchSourceSignal] = []
 }
 #endif

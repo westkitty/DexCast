@@ -212,7 +212,9 @@ class StreamDeframer(private val lengthBytes: Int, private val maxMessage: Int =
     }
 }
 
-data class DisplayInfo(val stream: Int, val name: String, val width: Int, val height: Int, val builtin: Boolean)
+data class DisplayInfo(val stream: Int, val name: String, val width: Int, val height: Int, val builtin: Boolean,
+                       /** v8.11: place in the Mac's arrangement (global points); null from older hosts. */
+                       val frameX: Double? = null, val frameY: Double? = null, val frameW: Double? = null, val frameH: Double? = null)
 
 data class Welcome(
     val session: Long, val udpPort: Int, val tcpVideoPort: Int, val codec: String, val fps: Int,
@@ -221,6 +223,105 @@ data class Welcome(
 )
 
 /** Control messages: 4-byte big-endian length + JSON object with a "type" key. */
+enum class CameraPreset(val wire: String, val width: Int, val height: Int, val fps: Int) {
+    HD30("720p30", 1280, 720, 30),
+    FULL_HD30("1080p30", 1920, 1080, 30),
+    FULL_HD60("1080p60", 1920, 1080, 60);
+
+    companion object {
+        fun parse(wire: String?) = entries.firstOrNull { it.wire == wire }
+    }
+}
+
+data class CameraSettings(
+    val lens: String? = null,
+    val aeAfLock: Boolean? = null,
+    val torch: Boolean? = null,
+    val preset: CameraPreset? = null,
+)
+
+object CameraControl {
+    const val FEATURE = "camera-control"
+    const val COMMAND = "cameraControl"
+    const val STATE = "cameraState"
+    const val CAPABILITIES = "cameraCapabilities"
+
+    fun settings(type: String, settings: CameraSettings) = JSONObject().put("type", type)
+        .put(type, JSONObject().put("lens", settings.lens).put("aeAfLock", settings.aeAfLock)
+            .put("torch", settings.torch).put("preset", settings.preset?.wire))
+
+    fun parse(message: JSONObject, type: String = COMMAND): CameraSettings? {
+        if (message.optString("type") != type) return null
+        val body = message.optJSONObject(type) ?: return CameraSettings()
+        return CameraSettings(
+            lens = CameraPlan.parseFacing(body.optString("lens")),
+            aeAfLock = body.opt("aeAfLock") as? Boolean,
+            torch = body.opt("torch") as? Boolean,
+            preset = CameraPreset.parse(body.optString("preset")),
+        )
+    }
+
+    fun capabilities(lenses: List<String>, lock: Boolean, torch: Boolean, presets: List<CameraPreset>): JSONObject =
+        JSONObject().put("type", CAPABILITIES).put(CAPABILITIES,
+            JSONObject().put("lenses", org.json.JSONArray(lenses)).put("aeAfLock", lock)
+                .put("torch", torch).put("presets", org.json.JSONArray(presets.map { it.wire })))
+}
+
+data class MixerSlot(val index: Int, val name: String, val hidden: Boolean)
+data class MixerState(
+    val layout: String?,
+    val program: Int?,
+    val slots: List<MixerSlot>,
+    val zoomOutput: Boolean?,
+    val preview: Boolean,
+)
+
+data class MixerCommand(val action: String, val layout: String? = null, val slot: Int? = null, val enabled: Boolean? = null)
+
+object MixerControl {
+    const val FEATURE = "mixer-controls"
+    private const val STATE = "mixerState"
+    private const val COMMAND = "mixerCommand"
+    val layouts = linkedMapOf(
+        "single" to "Single", "side-by-side" to "Side by side", "stacked" to "Stacked",
+        "pip" to "Picture-in-picture", "2x2" to "2 × 2 grid", "3x3" to "3 × 3 grid",
+        "big-strip" to "Big + strip", "sidebar" to "Main + sidebar",
+        "spotlight" to "Spotlight", "diagonal" to "Diagonal",
+    )
+    val mainLayouts = setOf("single", "pip", "big-strip", "sidebar", "spotlight")
+
+    fun command(value: MixerCommand): JSONObject = JSONObject().put("type", COMMAND).put(COMMAND,
+        JSONObject().put("action", value.action).put("layout", value.layout).put("slot", value.slot).put("enabled", value.enabled))
+
+    fun parseCommand(o: JSONObject): MixerCommand? {
+        if (o.optString("type") != COMMAND) return null
+        val body = o.optJSONObject(COMMAND) ?: return null
+        val action = body.optString("action")
+        return when (action) {
+            "setLayout" -> body.optString("layout").takeIf { it in layouts }?.let { MixerCommand(action, layout = it) }
+            "makeMain", "toggleHide" -> (body.opt("slot") as? Int)?.takeIf { it in 0..8 }?.let { MixerCommand(action, slot = it) }
+            "setZoomOutput" -> (body.opt("enabled") as? Boolean)?.let { MixerCommand(action, enabled = it) }
+            else -> null
+        }
+    }
+
+    fun isState(o: JSONObject) = o.optString("type") == STATE
+
+    fun parseState(o: JSONObject): MixerState? {
+        if (!isState(o)) return null
+        val body = o.optJSONObject(STATE) ?: return null
+        if (!body.optBoolean("available")) return null
+        val slots = body.optJSONArray("slots")
+        val feeds = (0 until minOf(slots?.length() ?: 0, 9)).mapNotNull { i ->
+            val feed = slots?.optJSONObject(i) ?: return@mapNotNull null
+            val index = (feed.opt("index") as? Int)?.takeIf { it in 0..8 } ?: return@mapNotNull null
+            MixerSlot(index, feed.optString("name").take(120), feed.optBoolean("hidden"))
+        }.distinctBy { it.index }
+        return MixerState(body.optString("layout").takeIf { it in layouts }, body.opt("program") as? Int,
+            feeds, body.opt("zoomOutput") as? Boolean, body.optBoolean("preview"))
+    }
+}
+
 object Control {
     /** v4: set from the app's "Play Mac audio" switch. */
     @Volatile var macAudio = true
@@ -252,7 +353,9 @@ object Control {
         val ds: JSONArray = w.getJSONArray("displays")
         val displays = (0 until ds.length()).map {
             val d = ds.getJSONObject(it)
-            DisplayInfo(d.getInt("stream"), d.getString("name"), d.getInt("width"), d.getInt("height"), d.getBoolean("builtin"))
+            fun opt(k: String): Double? = if (d.has(k) && !d.isNull(k)) d.getDouble(k) else null
+            DisplayInfo(d.getInt("stream"), d.getString("name"), d.getInt("width"), d.getInt("height"), d.getBoolean("builtin"),
+                opt("frameX"), opt("frameY"), opt("frameW"), opt("frameH"))
         }
         // The token is an unsigned 64-bit decimal string.
         val token = java.lang.Long.parseUnsignedLong(w.getString("session"))

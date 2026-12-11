@@ -116,9 +116,9 @@ struct StatusCard: View {
                 .foregroundColor(.secondary)
             
             Text(value)
-                .font(.system(size: 13, weight: .bold))
-                .foregroundColor(.primary)
-                .lineLimit(1)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(.primary)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .padding(12)
         .frame(minWidth: 130)
@@ -164,8 +164,15 @@ struct SetupStep: Identifiable {
 struct SidebarView: View {
     @ObservedObject var state: AppState
     @Binding var selectedTab: Int
+    @AppStorage("tabletDirection") private var tabletDirection = "macToTablet"
     
     var body: some View {
+        ScrollView { sidebar }
+            .frame(width: 200)
+            .background(Color.black.opacity(0.3))
+    }
+
+    private var sidebar: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 10) {
                 Image(systemName: "pawprint.fill")
@@ -176,16 +183,16 @@ struct SidebarView: View {
                         .font(.system(size: 18, weight: .bold))
                         .foregroundColor(.primary)
                     Text("Sit With Dexter")
-                        .font(.system(size: 10, weight: .semibold))
+                        .font(.system(size: 12, weight: .semibold))
                         .foregroundColor(.secondary)
                 }
             }
             .padding(.bottom, 8)
-            
+
             Button(action: { selectedTab = 4 }) {
                 HStack {
                     Image(systemName: "ipad.landscape")
-                    Text("Tablet")
+                    Text("Android and webcam")
                     Spacer()
                 }
                 .padding(10)
@@ -193,7 +200,7 @@ struct SidebarView: View {
                 .foregroundColor(selectedTab == 4 ? .white : .secondary)
             }
             .buttonStyle(.plain)
-            
+
             Button(action: { selectedTab = 1 }) {
                 HStack {
                     Image(systemName: "square.grid.2x2.fill")
@@ -205,19 +212,19 @@ struct SidebarView: View {
                 .foregroundColor(selectedTab == 1 ? .white : .secondary)
             }
             .buttonStyle(.plain)
-            
-            Button(action: { selectedTab = 0 }) {
+
+            Button(action: { selectedTab = 2 }) {
                 HStack {
                     Image(systemName: "wand.and.stars")
                     Text("Setup Wizard")
                     Spacer()
                 }
                 .padding(10)
-                .background(RoundedRectangle(cornerRadius: 8).fill(selectedTab == 0 ? Color.white.opacity(0.08) : Color.clear))
-                .foregroundColor(selectedTab == 0 ? .white : .secondary)
+                .background(RoundedRectangle(cornerRadius: 8).fill(selectedTab == 2 ? Color.white.opacity(0.08) : Color.clear))
+                .foregroundColor(selectedTab == 2 ? .white : .secondary)
             }
             .buttonStyle(.plain)
-            
+
             Button(action: { selectedTab = 3 }) {
                 HStack {
                     Image(systemName: "doc.plaintext")
@@ -229,54 +236,55 @@ struct SidebarView: View {
                 .foregroundColor(selectedTab == 3 ? .white : .secondary)
             }
             .buttonStyle(.plain)
-            
+
             Divider()
                 .opacity(0.3)
                 .padding(.vertical, 4)
-            
+
             Text("QUICK CAST")
-                .font(.system(size: 9, weight: .bold))
+                .font(.system(size: 11, weight: .bold))
                 .foregroundColor(.secondary)
                 .padding(.horizontal, 4)
-            
-            MiniActionButton(title: "🐾 Cast to Tablet", icon: "ipad.landscape", color: .orange) {
+
+            MiniActionButton(title: "Cast to Tablet", icon: "ipad.landscape", color: .orange) {
+                tabletDirection = "macToTablet"
                 selectedTab = 4
                 TabletMirrorController.shared.start()
             }
-            
-            Text("FIRE STICK (LEGACY)")
-                .font(.system(size: 9, weight: .bold))
-                .foregroundColor(.secondary)
-                .padding(.horizontal, 4)
-            
-            MiniActionButton(title: "Sit With Dexter (Fire Stick)", icon: "play.display.fill", color: .secondary) {
-                state.runAction("mac-fire")
+
+            DisclosureGroup("Fire Stick shortcuts") {
+                VStack(alignment: .leading, spacing: 6) {
+                    MiniActionButton(title: "Sit With Dexter", icon: "play.display.fill", color: .secondary) {
+                        state.runAction("mac-fire")
+                    }
+
+                    MiniActionButton(title: "Android USB Mirror", icon: "iphone", color: .cyan) {
+                        state.runAction("android-usb-fire")
+                    }
+
+                    MiniActionButton(title: "Android Wi-Fi Mirror", icon: "wifi", color: .cyan) {
+                        state.runAction("android-wifi-fire")
+                    }
+
+                    MiniActionButton(title: "Stop Mirrors", icon: "stop.fill", color: .red) {
+                        state.runAction("stop-mirrors")
+                    }
+
+                    MiniActionButton(title: "Stop Sunshine", icon: "xmark.octagon.fill", color: .red) {
+                        state.runAction("stop-sunshine")
+                    }
+                }
+                .padding(.top, 6)
             }
-            
-            MiniActionButton(title: "Android USB Mirror", icon: "iphone", color: .cyan) {
-                state.runAction("android-usb-fire")
-            }
-            
-            MiniActionButton(title: "Android Wi-Fi Mirror", icon: "wifi", color: .cyan) {
-                state.runAction("android-wifi-fire")
-            }
-            
-            MiniActionButton(title: "Stop Mirrors", icon: "stop.fill", color: .red) {
-                state.runAction("stop-mirrors")
-            }
-            
-            MiniActionButton(title: "Stop Sunshine", icon: "xmark.octagon.fill", color: .red) {
-                state.runAction("stop-sunshine")
-            }
-            
+
             Spacer()
-            
+
             Group {
                 Text("SYSTEM TOOLS")
-                    .font(.system(size: 9, weight: .bold))
+                    .font(.system(size: 11, weight: .bold))
                     .foregroundColor(.secondary)
                     .padding(.horizontal, 4)
-                
+
                 MiniActionButton(title: "Sunshine Web UI", icon: "globe") {
                     state.runAction("webui")
                 }
@@ -290,11 +298,11 @@ struct SidebarView: View {
                     state.runAction("reset-adb")
                 }
             }
-            
+
             Divider()
                 .opacity(0.3)
                 .padding(.vertical, 4)
-            
+
             Button(action: {
                 let alert = NSAlert()
                 alert.messageText = "Uninstall DexCast?"
@@ -315,8 +323,6 @@ struct SidebarView: View {
             .buttonStyle(.plain)
         }
         .padding(14)
-        .frame(width: 200)
-        .background(Color.black.opacity(0.3))
     }
 }
 
@@ -324,28 +330,36 @@ struct HeaderView: View {
     let selectedTab: Int
     let profileName: String
     
+    private var title: String {
+        switch selectedTab {
+        case 1: return "Fire Stick"
+        case 2: return "Fire Stick setup"
+        case 3: return "Logs"
+        case 4: return "Android and webcam"
+        default: return "DexCast"
+        }
+    }
+
     var body: some View {
         HStack {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(selectedTab == 4 ? "Tablet Mirror" : (selectedTab == 1 ? "Daily Workspace Casting" : "First-Time Config Wizard"))
-                    .font(.system(size: 20, weight: .bold))
-                Text(selectedTab == 4 ? "Mirror either screen to the Galaxy Tab with the low-latency DexCast engine." : (selectedTab == 1 ? "Stream your laptop display directly to the Fire Stick." : "Follow these click-through steps to register and authorize your devices."))
-                    .font(.system(size: 11))
-                    .foregroundColor(.secondary)
-            }
+            Text(title)
+                .font(.title3.bold())
+                .accessibilityAddTraits(.isHeader)
             Spacer()
-            
-            VStack(alignment: .trailing, spacing: 2) {
-                Text("Active Profile")
-                    .font(.system(size: 9, weight: .bold))
-                    .foregroundColor(.secondary)
-                Text(profileName)
-                    .font(.system(size: 13, weight: .bold))
-                    .foregroundColor(.orange)
+
+            if selectedTab == 1 || selectedTab == 2 {
+                VStack(alignment: .trailing, spacing: 2) {
+                    Text("Active Profile")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(.secondary)
+                    Text(profileName)
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundColor(.orange)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(RoundedRectangle(cornerRadius: 10).fill(Color.white.opacity(0.045)))
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .background(RoundedRectangle(cornerRadius: 10).fill(Color.white.opacity(0.045)))
         }
         .padding(16)
         .background(Color.white.opacity(0.015))
@@ -403,7 +417,7 @@ struct DashboardView: View {
             
             VStack(alignment: .leading, spacing: 10) {
                 Text("STREAM ROUTING PREFERENCE")
-                    .font(.system(size: 10, weight: .bold))
+                    .font(.system(size: 12, weight: .bold))
                     .foregroundColor(.secondary)
                     .padding(.horizontal, 4)
                 
@@ -433,7 +447,7 @@ struct DashboardView: View {
             
             VStack(alignment: .leading, spacing: 10) {
                 Text("SYSTEM CONNECTION GATES")
-                    .font(.system(size: 10, weight: .bold))
+                    .font(.system(size: 12, weight: .bold))
                     .foregroundColor(.secondary)
                     .padding(.horizontal, 4)
                 
@@ -477,7 +491,7 @@ struct DashboardView: View {
             
             VStack(alignment: .leading, spacing: 8) {
                 Text("TROUBLESHOOTING TIP")
-                    .font(.system(size: 9, weight: .bold))
+                    .font(.system(size: 11, weight: .bold))
                     .foregroundColor(.secondary)
                 
                 if state.adbAuthorized == "unauthorized" {
@@ -508,7 +522,7 @@ struct DashboardView: View {
                     Image(systemName: "square.3.stack.3d")
                         .foregroundColor(.orange)
                     Text("WIRELESS 3-SCREEN WORKSPACE GUIDE")
-                        .font(.system(size: 9, weight: .bold))
+                        .font(.system(size: 11, weight: .bold))
                         .foregroundColor(.secondary)
                 }
                 
@@ -518,27 +532,27 @@ struct DashboardView: View {
                         .foregroundColor(.primary)
                     
                     Text("1. Extended Tablet Screen:")
-                        .font(.system(size: 10, weight: .semibold))
+                        .font(.system(size: 12, weight: .semibold))
                         .foregroundColor(.orange)
                         .padding(.top, 2)
                     Text("On your Galaxy Tab S9 Ultra, swipe down quick settings and turn on 'Second Screen'. On your Mac, open Control Center → Screen Mirroring → select your Tablet, and ensure it is set to 'Extend Desktop'.")
-                        .font(.system(size: 10.5))
+                        .font(.system(size: 12))
                         .foregroundColor(.secondary)
                     
                     Text("2. Extended TV Screen:")
-                        .font(.system(size: 10, weight: .semibold))
+                        .font(.system(size: 12, weight: .semibold))
                         .foregroundColor(.orange)
                         .padding(.top, 2)
                     Text("In the 'STREAM ROUTING PREFERENCE' picker above, select 'Virtual TV Screen'. This will automatically create an independent virtual screen on your Mac.")
-                        .font(.system(size: 10.5))
+                        .font(.system(size: 12))
                         .foregroundColor(.secondary)
                     
                     Text("3. Launch casting:")
-                        .font(.system(size: 10, weight: .semibold))
+                        .font(.system(size: 12, weight: .semibold))
                         .foregroundColor(.orange)
                         .padding(.top, 2)
                     Text("Click 'Sit With Dexter' (or press Cmd+Option+D). The TV will now display the virtual screen. Arrange display alignments in macOS System Settings → Displays.")
-                        .font(.system(size: 10.5))
+                        .font(.system(size: 12))
                         .foregroundColor(.secondary)
                 }
             }
@@ -580,7 +594,7 @@ struct SetupWizardView: View {
                     
                     VStack(alignment: .leading, spacing: 2) {
                         Text("STEP \(wizardSteps[wizardStep].id)")
-                            .font(.system(size: 10, weight: .bold))
+                            .font(.system(size: 12, weight: .bold))
                             .foregroundColor(.secondary)
                         Text(wizardSteps[wizardStep].title)
                             .font(.system(size: 18, weight: .bold))
@@ -649,10 +663,10 @@ struct SetupWizardView: View {
                     Button(action: { wizardStep = idx }) {
                         VStack(alignment: .leading, spacing: 4) {
                             Text("\(idx + 1)")
-                                .font(.system(size: 10, weight: .bold))
+                                .font(.system(size: 12, weight: .bold))
                                 .foregroundColor(wizardStep == idx ? .orange : .secondary)
                             Text(wizardSteps[idx].desc)
-                                .font(.system(size: 10))
+                                .font(.system(size: 11))
                                 .foregroundColor(wizardStep == idx ? .white : .secondary)
                                 .lineLimit(1)
                         }

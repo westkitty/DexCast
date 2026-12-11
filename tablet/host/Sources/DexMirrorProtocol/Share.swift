@@ -158,8 +158,15 @@ public enum DeviceToken {
 
 /// One trusted Mac (or tablet, depending on who stores it). In-memory; persistence is separate.
 public final class DeviceTrust {
-    public private(set) var token: String?
-    public init(token: String? = nil) { self.token = token.flatMap { DeviceToken.isWellFormed($0) ? $0 : nil } }
+    public private(set) var tokens: [String]
+    public var token: String? { tokens.last }
+    private let capacity: Int
+
+    public init(token: String? = nil, previous: [String] = [], capacity: Int = 1) {
+        self.capacity = max(1, capacity)
+        let saved = previous + [token].compactMap { $0 }
+        tokens = Array(saved.filter(DeviceToken.isWellFormed).suffix(self.capacity))
+    }
 
     public enum HelloResult: Equatable {
         case accepted(token: String, issuedNew: Bool)
@@ -171,21 +178,21 @@ public final class DeviceTrust {
     /// `gate` is only consulted when no valid device token is presented (first pairing or re-pair).
     public func accept(deviceToken: String?, pairCode: String?, gate: PairingGate, now: Double) -> HelloResult {
         if let t = deviceToken, !t.isEmpty {
-            if DeviceToken.equals(t, token) { return .accepted(token: token!, issuedNew: false) }
+            if let known = tokens.first(where: { DeviceToken.equals(t, $0) }) { return .accepted(token: known, issuedNew: false) }
             // Unknown token: fall through to the pairing code if one was also sent (re-pair).
             if pairCode == nil || pairCode?.isEmpty == true { return .unknownDevice }
         }
         switch gate.check(pairCode ?? "", now: now) {
         case .accepted:
             let t = DeviceToken.generate()
-            token = t
+            tokens = Array((tokens + [t]).suffix(capacity))
             return .accepted(token: t, issuedNew: true)
         case .rejected: return .rejected
         case .lockedOut: return .lockedOut
         }
     }
 
-    public func forget() { token = nil }
+    public func forget() { tokens.removeAll() }
 }
 
 /// Saved on the Mac so View Tablet works after a relaunch with no code and no IP typed.
@@ -194,8 +201,10 @@ public struct TrustedTablet: Equatable, Codable {
     public var host: String?
     public var bonjour: String?
     public var name: String?
-    public init(token: String, host: String? = nil, bonjour: String? = nil, name: String? = nil) {
+    public var requiresPairing: Bool?
+    public init(token: String, host: String? = nil, bonjour: String? = nil, name: String? = nil, requiresPairing: Bool? = nil) {
         self.token = token; self.host = host; self.bonjour = bonjour; self.name = name
+        self.requiresPairing = requiresPairing
     }
 }
 
@@ -209,20 +218,22 @@ public enum ViewerTrustFile {
         return base.appendingPathComponent("DexCast/viewer-trust.json", isDirectory: false)
     }
 
-    public static func load() -> TrustedTablet? {
-        guard let d = try? Data(contentsOf: url),
+    /// `at`: another trust file (v8: one per Android camera in the Webcam Mixer). nil = the View Tablet file.
+    public static func load(at file: URL? = nil) -> TrustedTablet? {
+        guard let d = try? Data(contentsOf: file ?? url),
               let t = try? JSONDecoder().decode(TrustedTablet.self, from: d),
               DeviceToken.isWellFormed(t.token) else { return nil }
         return t
     }
 
-    public static func save(_ t: TrustedTablet) throws {
+    public static func save(_ t: TrustedTablet, at file: URL? = nil) throws {
         guard DeviceToken.isWellFormed(t.token) else { return }
-        let dir = url.deletingLastPathComponent()
+        let target = file ?? url
+        let dir = target.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let data = try JSONEncoder().encode(t)
-        try data.write(to: url, options: .atomic)
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        try data.write(to: target, options: .atomic)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: target.path)
     }
 
     public static func forget() {
@@ -230,14 +241,14 @@ public enum ViewerTrustFile {
     }
 
     /// Merge a newly learned token / address into what's already saved.
-    public static func remember(token: String? = nil, host: String? = nil, bonjour: String? = nil, name: String? = nil) {
-        var current = load()
+    public static func remember(token: String? = nil, host: String? = nil, bonjour: String? = nil, name: String? = nil, at file: URL? = nil) {
+        var current = load(at: file)
         let tok = token ?? current?.token
         guard let tok, DeviceToken.isWellFormed(tok) else { return }
         let ip = (host?.isEmpty == false) ? host : current?.host
         let b = (bonjour?.isEmpty == false) ? bonjour : current?.bonjour
         let n = (name?.isEmpty == false) ? name : current?.name
-        try? save(TrustedTablet(token: tok, host: ip, bonjour: b, name: n))
+        try? save(TrustedTablet(token: tok, host: ip, bonjour: b, name: n), at: file)
     }
 }
 

@@ -12,6 +12,9 @@ import DexMirrorProtocol
 // keyboard input back to it. Plain AppKit so it builds with the Command Line Tools alone.
 
 struct ViewerOptions {
+    /// v8.3: how this viewer introduces itself (the Webcam Mixer says so; the phone shows "Streaming to …").
+    var viewerLabel: String? = nil
+    var cameraControls = false
     var host: String?
     var port: UInt16 = ShareDefaults.controlPort
     var pairCode = ""
@@ -65,10 +68,19 @@ struct ViewerOptions {
             }
             i += 1
         }
-        if o.trust.isEmpty, let saved = ViewerTrustFile.load(), DeviceToken.isWellFormed(saved.token) {
-            o.trust = saved.token
-            if o.host == nil, let h = saved.host, !h.isEmpty { o.host = h }
-            if o.bonjourName.isEmpty { o.bonjourName = saved.bonjour ?? "" }
+        // v8.3: one pairing per device. With --bonjour, only that device's record is used (never another
+        // device's token or address). Without it (old callers), the old single record if it's consistent.
+        let store = DeviceTrustStore()
+        store.migrate()
+        if o.trust.isEmpty {
+            let saved: TrustedTablet? = o.bonjourName.isEmpty
+                ? ViewerTrustFile.load().flatMap { DeviceTrustStore.trustworthy($0) ? $0 : nil }
+                : store.load(o.bonjourName)
+            if let saved = saved, DeviceToken.isWellFormed(saved.token) {
+                if saved.requiresPairing != true { o.trust = saved.token }
+                if o.host == nil, let h = saved.host, !h.isEmpty { o.host = h }
+                if o.bonjourName.isEmpty { o.bonjourName = saved.bonjour ?? "" }
+            }
         }
         guard !o.pairCode.isEmpty || !o.trust.isEmpty else {
             fail("first time, pass --pair-code (shown on the tablet). After that, DexCast remembers the tablet and View Tablet is enough.")
@@ -98,6 +110,10 @@ final class ViewerSession {
     var onStats: ((StatusLight, String) -> Void)?
     var onNotice: ((String) -> Void)?
     var onClipboard: ((String) -> Void)?
+    /// v8.2: the sharing device's display name from its welcome (main thread).
+    var onCameraState: ((CameraSettings) -> Void)?
+    var onCameraCapabilities: ((CameraCapabilities?) -> Void)?
+    var onRemoteName: ((String) -> Void)?
     private(set) var connected = false
     private var lossMeter = LossMeter()
     let audio = ViewerAudio()
@@ -116,6 +132,8 @@ final class ViewerSession {
     private var lastControlRx = Date()
     private var lastKeyframeAsk = Date.distantPast
     private var tabletName = "tablet"
+    /// v8.3: the Bonjour name of the device this session is for (its pairing record's key).
+    private var deviceKey: String?
     private var lastKnownIP: String?
     private var generation = 0
     private var stopped = false
@@ -149,6 +167,7 @@ final class ViewerSession {
     private var hostTarget: (host: String, port: UInt16)?
     private var triedBonjour = false
     private var gotReady = false
+    private var reconnect = ReconnectPolicy()
 
     private func begin() {
         guard !stopped else { return }
@@ -182,18 +201,22 @@ final class ViewerSession {
             let want = self.opts.bonjourName
             let chosen: NWBrowser.Result? = {
                 if !want.isEmpty {
-                    if let m = results.first(where: {
-                        if case .service(let name, _, _, _) = $0.endpoint { return name == want || name.contains(want) }
+                    // v8.3: only the device asked for. Never fall back to another DexCast device (that is how the
+                    // phone got the tablet's pairing on 0.8.x); keep browsing until this one appears.
+                    return results.first(where: {
+                        if case .service(let name, _, _, _) = $0.endpoint {
+                            return DeviceKey.model(fromBonjour: name).caseInsensitiveCompare(DeviceKey.model(fromBonjour: want)) == .orderedSame
+                        }
                         return false
-                    }) { return m }
+                    })
                 }
-                return results.first
+                return results.count == 1 ? results.first : nil   // first pairing with no name: only if unambiguous
             }()
             guard let r = chosen else { return }
             self.browser?.cancel(); self.browser = nil
             if case .service(let name, _, _, _) = r.endpoint {
                 self.tabletName = name
-                ViewerTrustFile.remember(bonjour: name)
+                self.deviceKey = name
                 Status.emit(["event": "viewer-resolved", "bonjour": name])
             }
             self.connect(to: r.endpoint)
@@ -211,10 +234,7 @@ final class ViewerSession {
                 self.title("no tablet found — start sharing on the tablet")
                 Status.emit(["event": "error", "message": "No sharing tablet found on this Wi-Fi. On the tablet open DexCast → \"Share this screen to my Mac\" → Start. Or type the tablet's IP address (shown on the tablet)."])
                 // Keep looking: the tablet may start sharing a moment later.
-                self.queue.asyncAfter(deadline: .now() + 2) { [weak self] in
-                    guard let self = self, gen == self.generation, self.control == nil, !self.stopped else { return }
-                    self.begin()
-                }
+                self.scheduleRetry()
             }
         }
     }
@@ -292,7 +312,6 @@ final class ViewerSession {
         // Remember a usable IPv4 so a later Bonjour miss can fall back to it.
         if case .ipv4 = host {
             lastKnownIP = hs
-            ViewerTrustFile.remember(host: hs)
             Status.emit(["event": "viewer-resolved", "host": hs])
         }
         lastControlRx = Date()
@@ -300,11 +319,11 @@ final class ViewerSession {
         let scale = NSScreen.main?.backingScaleFactor ?? 2
         send(.hello(.init(proto: Proto14.helloProto,
                           pairCode: opts.pairCode.isEmpty ? nil : opts.pairCode,
-                          deviceToken: opts.trust.isEmpty ? nil : opts.trust,
-                          name: Host.current().localizedName ?? "Mac",
+                          deviceToken: opts.pairCode.isEmpty && !opts.trust.isEmpty ? opts.trust : nil,
+                          name: opts.viewerLabel ?? (Host.current().localizedName ?? "Mac"),
                           maxWidth: Int(screen.width * scale), maxHeight: Int(screen.height * scale),
                           maxFps: 120, transport: .udp,
-                          audio: audioOn, quality: preset.rawValue, features: Proto14.features)))
+                          audio: audioOn, quality: preset.rawValue, features: Proto14.features + (opts.cameraControls ? ["camera-control"] : []))))
         receiveControl(c)
         title("pairing…")
     }
@@ -335,11 +354,28 @@ final class ViewerSession {
             if let d = w.displays.first {
                 tabletName = d.name
                 let size = CGSize(width: d.width, height: d.height)
-                DispatchQueue.main.async { self.onVideoSize?(size) }
+                let name = d.name
+                DispatchQueue.main.async { self.onVideoSize?(size); self.onRemoteName?(name) }
             }
+            // v8.3: whose pairing is this? The device's own name decides, not the address we dialed.
+            if !opts.bonjourName.isEmpty, !DeviceKey.sameDevice(bonjour: opts.bonjourName, screenName: tabletName) {
+                noRetry = true
+                Status.emit(["event": "viewer-wrong-device", "wanted": opts.bonjourName, "found": tabletName])
+                onFatal?("Found \(tabletName) at that address, not \(DeviceKey.model(fromBonjour: opts.bonjourName)). Press View again; DexCast will look it up by name.")
+                stop(); return
+            }
+            let key: String = {
+                if let k = deviceKey, DeviceKey.sameDevice(bonjour: k, screenName: tabletName) { return k }
+                if !opts.bonjourName.isEmpty { return opts.bonjourName }
+                return DeviceKey.bonjour(forScreenName: tabletName)
+            }()
+            deviceKey = key
+            let store = DeviceTrustStore()
             if let t = w.trust, DeviceToken.isWellFormed(t) {
-                ViewerTrustFile.remember(token: t, host: lastKnownIP, bonjour: opts.bonjourName.isEmpty ? tabletName : opts.bonjourName, name: tabletName)
-                Status.emit(["event": "viewer-trusted", "name": tabletName, "host": lastKnownIP ?? ""])
+                store.remember(bonjour: key, token: t, host: lastKnownIP, name: tabletName)
+                Status.emit(["event": "viewer-trusted", "name": tabletName, "bonjour": key, "host": lastKnownIP ?? ""])
+            } else if !opts.trust.isEmpty {
+                store.remember(bonjour: key, token: opts.trust, host: lastKnownIP, name: tabletName)
             }
             tabletFeatures = w.features ?? []
             // v5: auto-tune runs on the tablet (it knows its encoder); old tablets keep the fixed preset.
@@ -349,15 +385,32 @@ final class ViewerSession {
             startTimers()
             connected = true
             title("connected")
+        case .reject(let reason) where reason.hasPrefix(ShareReplaced.prefix):
+            // v8.3: another viewer (the Webcam Mixer, another window) took this device. Don't take it back.
+            noRetry = true
+            let by = ShareReplaced.viewer(from: reason)
+            Status.emit(["event": "viewer-replaced", "by": by])
+            onFatal?("\(tabletName) is now showing on \(by). This window stopped so they don't take turns.")
+            stop()
         case .reject(let reason):
             noRetry = true
+            let pairAgain = reason.caseInsensitiveCompare("unknown device") == .orderedSame
+            if pairAgain, !opts.bonjourName.isEmpty, !opts.trust.isEmpty {
+                DeviceTrustStore().markPairingRequired(opts.bonjourName, rejectedToken: opts.trust)
+            }
             Status.emit(["event": "pairing-rejected", "reason": reason])
-            onFatal?("The tablet refused the connection: \(reason). Check the pairing code shown on the tablet.")
+            let message = pairAgain ? "Pair this device again. Open DexCast on it and enter the new 6-digit code." :
+                "The device refused the connection: \(reason). Check the 6-digit code shown on it."
+            onFatal?(message)
             stop()
         case .pong(let t, _):
             rttMs = Double(HostClock.nowUs() - t) / 1000
         case .clipboard(let text):
             DispatchQueue.main.async { self.onClipboard?(text) }
+        case .cameraState(let settings) where tabletFeatures.contains("camera-control"):
+            DispatchQueue.main.async { self.onCameraState?(settings) }
+        case .cameraCapabilities(let caps) where tabletFeatures.contains("camera-control"):
+            DispatchQueue.main.async { self.onCameraCapabilities?(caps) }
         case .size(let w, let h):
             // Rotation: the tablet rebuilt its encoder. The decoder also notices from the new SPS.
             let size = CGSize(width: w, height: h)
@@ -556,6 +609,7 @@ final class ViewerSession {
                 for ev in self.reassembler.push(d) {
                     switch ev {
                     case .frame(let f):
+                        self.reconnect.reset()
                         self.framesThisSecond += 1
                         self.lossMeter.delivered()
                         self.decoder.decode(f.data, ptsUs: Int64(f.captureUs))
@@ -615,6 +669,18 @@ final class ViewerSession {
     /// Input from the window (any thread).
     func sendInput(_ m: ControlMessage) { queue.async { self.send(m) } }
 
+    func sendCameraSettings(_ settings: CameraSettings) {
+        queue.async {
+            guard self.connected, self.tabletFeatures.contains("camera-control") else { return }
+            self.send(.cameraControl(settings))
+        }
+    }
+
+    /// v8: an already-framed control message the enum doesn't model (e.g. the camera flip command).
+    func sendRawControl(_ framed: Data) {
+        queue.async { self.control?.send(content: framed, completion: .contentProcessed { _ in }) }
+    }
+
     private func teardown() {
         if let r = recorder { recorder = nil; decoder.recordTap = nil; r.finish { url, _ in
             if let url = url { Status.emit(["event": "recording", "on": false, "path": url.path]) } } }
@@ -631,7 +697,10 @@ final class ViewerSession {
         connected = false
         for (_, e) in incoming { try? e.fh.close(); try? FileManager.default.removeItem(at: e.part) }
         incoming = [:]
-        DispatchQueue.main.async { self.onStats?(.off, "not connected") }
+        DispatchQueue.main.async {
+            self.onCameraCapabilities?(nil)
+            self.onStats?(.off, "not connected")
+        }
     }
 
     private func failedToConnect(_ e: NWError) {
@@ -658,7 +727,16 @@ final class ViewerSession {
         default:
             Status.log("viewer: \(why); reconnecting")
             title("\(why) — reconnecting…")
-            queue.asyncAfter(deadline: .now() + 1) { [weak self] in self?.begin() }
+            scheduleRetry()
+        }
+    }
+
+    private func scheduleRetry() {
+        let gen = generation
+        let delay = opts.cameraControls ? reconnect.nextDelay() : 1
+        queue.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, gen == self.generation, self.control == nil, !self.stopped else { return }
+            self.begin()
         }
     }
 
@@ -760,6 +838,11 @@ final class ViewerDecoder {
         layer.flush()
     }
 
+    /// v8 Webcam Mixer: when set, decoded-format samples go here (to a VideoToolbox session) instead of the layer.
+    var sampleTap: ((CMSampleBuffer) -> Void)?
+    /// v8.2: also gets every sample while the layer still shows it (View Tablet of a camera -> Zoom).
+    var copyTap: ((CMSampleBuffer) -> Void)?
+
     /// v5 recording: gets each frame (length-prefixed NAL units) with its format and sender timestamp.
     var recordTap: ((Data, CMVideoFormatDescription, Bool, Int64) -> Void)?
 
@@ -781,6 +864,8 @@ final class ViewerDecoder {
         let payload = AnnexB.lengthPrefixed(vcl)
         recordTap?(payload, fd, keyframe, ptsUs)
         guard let sb = makeSample(payload, format: fd, keyframe: keyframe) else { return }
+        copyTap?(sb)
+        if let tap = sampleTap { tap(sb); return }
         if layer.status == .failed {
             layer.flush()
             onNeedKeyframe?()
@@ -1009,6 +1094,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
     @objc private func toggleRecording() { session.toggleRecording() }
     private func showRecording(_ on: Bool, _ msg: String) {
+        guard UIGuard.check("showRecording") else { return }
         recButton.title = on ? "■ Stop" : "● Rec"
         recButton.contentTintColor = on ? .systemRed : nil
         recItem?.title = on ? "Stop Recording" : "Start Recording"
@@ -1052,6 +1138,8 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         session.onNotice = { [weak self] text in self?.statsLabel.stringValue = text }
         session.onClipboard = { [weak self] text in self?.receiveClipboard(text) }
         session.onRecording = { [weak self] on, msg in self?.showRecording(on, msg) }
+        // v8.5: View windows never write to the virtual camera any more; only the Webcam Mixer does
+        // (one owner, so Zoom can't be switched to a single camera behind the mixer's back).
         buildAccessory()
         syncMenuState()
         clipboardTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.pollClipboard() }
@@ -1060,6 +1148,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
 
     private func setVideoSize(_ s: CGSize) {
+        guard UIGuard.check("setVideoSize") else { return }
         guard s.width > 0, s.height > 0 else { return }
         let rotated = (s.width >= s.height) != (view.videoSize.width >= view.videoSize.height)
         view.videoSize = s
@@ -1122,6 +1211,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
 
     private func showStats(_ l: StatusLight, _ text: String) {
+        guard UIGuard.check("showStats") else { return }
         let c: NSColor
         switch l {
         case .green: c = .systemGreen
@@ -1206,6 +1296,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
 
     private func receiveClipboard(_ text: String) {
+        guard UIGuard.check("receiveClipboard") else { return }
         guard syncClipboard else { return }
         let pb = NSPasteboard.general
         pb.clearContents()

@@ -2,7 +2,7 @@ import AppKit
 import Carbon
 import ServiceManagement
 
-class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+class AppDelegate: NSObject, NSApplicationDelegate {
     var statusItem: NSStatusItem?
     
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -15,6 +15,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // v5 menu bar mode: optionally no Dock icon, and Cast to Tablet ready at launch so the
         // tablet can wake-and-connect without anyone touching the Mac.
         MenuBarPrefs.applyDockIcon()
+        // v8.5: the Webcam Mixer keeps "OBS Virtual Camera" fed (headless) with the user's mix or preset.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { _ = WebcamMixerController.shared }
         if TabletMirrorController.shared.autoStart {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) { TabletMirrorController.shared.start() }
         }
@@ -23,14 +25,19 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// With no Dock icon, closing the last window must not quit: the menu bar item stays.
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
+    func applicationWillTerminate(_ notification: Notification) { TabletMirrorController.shared.stop() }
+
     func setupMenu() {
-        let menu = NSMenu()
-        menu.delegate = self
-        statusItem?.menu = menu
-        rebuildMenu(menu)
+        statusItem?.button?.target = self
+        statusItem?.button?.action = #selector(openStatusMenu(_:))
     }
 
-    func menuNeedsUpdate(_ menu: NSMenu) { rebuildMenu(menu) }
+    @objc private func openStatusMenu(_ sender: NSStatusBarButton) {
+        let menu = NSMenu()
+        rebuildMenu(menu)
+        let anchor = NSPoint(x: sender.bounds.minX, y: sender.isFlipped ? sender.bounds.maxY : sender.bounds.minY)
+        menu.popUp(positioning: nil, at: anchor, in: sender)
+    }
 
     private func item(_ title: String, _ action: Selector, _ key: String = "", state: Bool? = nil, enabled: Bool = true) -> NSMenuItem {
         let i = NSMenuItem(title: title, action: action, keyEquivalent: key)
@@ -52,19 +59,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(item(v.running ? "Stop Viewing Tablet" : "View Tablet on Mac", #selector(toggleViewer), "v"))
         menu.addItem(item("Mirror", #selector(setMirror), state: !t.extend, enabled: t.castWindowID == nil))
         menu.addItem(item("Extend (tablet as second display)", #selector(setExtendMode), state: t.extend, enabled: t.castWindowID == nil))
-        let castItem = NSMenuItem(title: t.castWindowID == nil ? "Cast Window" : "Cast Window: \(t.castWindowName)", action: nil, keyEquivalent: "")
-        let sub = NSMenu()
-        let whole = item("Whole screen", #selector(castWhole), state: t.castWindowID == nil)
-        sub.addItem(whole)
-        sub.addItem(.separator())
-        for w in CastableWindow.list() {
-            let i = item(w.title, #selector(castWindowItem(_:)), state: t.castWindowID == Int(w.id))
-            i.tag = Int(w.id)
-            i.representedObject = w.title
-            sub.addItem(i)
-        }
-        castItem.submenu = sub
-        menu.addItem(castItem)
+        menu.addItem(item("Choose what to cast…", #selector(chooseCastWindow)))
         menu.addItem(item(t.recording ? "Stop Recording" : "Start Recording", #selector(toggleRecording), "r", enabled: t.running))
         menu.addItem(item("Show Recordings", #selector(showRecordings)))
         if !t.accessibilityGranted {
@@ -83,17 +78,19 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         legacy.submenu = lsub
         menu.addItem(legacy)
         menu.addItem(NSMenuItem.separator())
+        let update = item("Update Android device…", #selector(updateAndroidDevice))
+        update.toolTip = "Install the matching DexCast version on a connected Android device"
+        menu.addItem(update)
         menu.addItem(item("Open DexCast Dashboard", #selector(openDashboard), "o"))
         menu.addItem(item("Quit", #selector(quitApp), "q"))
     }
 
+    @objc func updateAndroidDevice() { Task { @MainActor in AndroidUpdater.shared.start() } }
     @objc func toggleViewer() { TabletViewerController.shared.toggle() }
     @objc func setMirror() { TabletMirrorController.shared.setExtend(false) }
     @objc func setExtendMode() { TabletMirrorController.shared.setExtend(true) }
-    @objc func castWhole() { TabletMirrorController.shared.castWindow(nil) }
-    @objc func castWindowItem(_ sender: NSMenuItem) {
-        TabletMirrorController.shared.castWindow(CastableWindow(id: UInt32(sender.tag), title: sender.representedObject as? String ?? "Window"))
-    }
+    @objc func chooseCastWindow() { CastableWindow.choose(using: TabletMirrorController.shared) }
+
     @objc func toggleRecording() { TabletMirrorController.shared.toggleRecording() }
     @objc func showRecordings() { TabletMirrorController.openRecordings() }
     @objc func askAccessibility() { TabletMirrorController.shared.requestAccessibility() }

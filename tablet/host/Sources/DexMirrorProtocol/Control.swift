@@ -1,8 +1,41 @@
 import Foundation
 
+public enum CameraLens: String, Codable, CaseIterable { case front, back }
+public enum CameraPreset: String, Codable, CaseIterable {
+    case hd30 = "720p30"
+    case fullHD30 = "1080p30"
+    case fullHD60 = "1080p60"
+}
+
+/// A patch: omitted settings keep the current value.
+public struct CameraSettings: Codable, Equatable {
+    public var lens: CameraLens?
+    public var aeAfLock: Bool?
+    public var torch: Bool?
+    public var preset: CameraPreset?
+    public init(lens: CameraLens? = nil, aeAfLock: Bool? = nil, torch: Bool? = nil, preset: CameraPreset? = nil) {
+        self.lens = lens
+        self.aeAfLock = aeAfLock
+        self.torch = torch
+        self.preset = preset
+    }
+}
+
+public struct CameraCapabilities: Codable, Equatable {
+    public var lenses: [CameraLens]?
+    public var aeAfLock: Bool?
+    public var torch: Bool?
+    public var presets: [CameraPreset]?
+}
+
 /// Control-channel messages (TCP, default port 47100). Each message is a
 /// 4-byte big-endian length followed by a UTF-8 JSON object with a "type" key.
 public enum ControlMessage: Equatable {
+    case mixerState(MixerState)
+    case mixerCommand(MixerCommand)
+    case cameraControl(CameraSettings)
+    case cameraState(CameraSettings)
+    case cameraCapabilities(CameraCapabilities)
     case hello(Hello)
     case welcome(Welcome)
     case reject(reason: String)
@@ -97,8 +130,16 @@ public enum ControlMessage: Equatable {
         public var width: Int
         public var height: Int
         public var builtin: Bool
-        public init(stream: UInt8, name: String, width: Int, height: Int, builtin: Bool) {
+        /// v8.11: where the display sits in the Mac's arrangement (global points, top-left origin like CGDisplayBounds).
+        /// Optional, so older tablets and hosts keep working; the tablet uses it for "swipe toward the other screen".
+        public var frameX: Double?
+        public var frameY: Double?
+        public var frameW: Double?
+        public var frameH: Double?
+        public init(stream: UInt8, name: String, width: Int, height: Int, builtin: Bool,
+                    frameX: Double? = nil, frameY: Double? = nil, frameW: Double? = nil, frameH: Double? = nil) {
             self.stream = stream; self.name = name; self.width = width; self.height = height; self.builtin = builtin
+            self.frameX = frameX; self.frameY = frameY; self.frameW = frameW; self.frameH = frameH
         }
     }
 
@@ -128,6 +169,11 @@ public enum ControlMessage: Equatable {
 
     private struct Envelope: Codable {
         var type: String
+        var mixerState: MixerState?
+        var mixerCommand: MixerCommand?
+        var cameraControl: CameraSettings?
+        var cameraState: CameraSettings?
+        var cameraCapabilities: CameraCapabilities?
         var hello: Hello?
         var welcome: Welcome?
         var reason: String?
@@ -177,6 +223,11 @@ public enum ControlMessage: Equatable {
     public func json() throws -> Data {
         var e = Envelope(type: "")
         switch self {
+        case .mixerState(let state): e.type = "mixerState"; e.mixerState = state
+        case .mixerCommand(let command): e.type = "mixerCommand"; e.mixerCommand = command
+        case .cameraControl(let settings): e.type = "cameraControl"; e.cameraControl = settings
+        case .cameraState(let settings): e.type = "cameraState"; e.cameraState = settings
+        case .cameraCapabilities(let caps): e.type = "cameraCapabilities"; e.cameraCapabilities = caps
         case .hello(let h): e.type = "hello"; e.hello = h
         case .welcome(let w): e.type = "welcome"; e.welcome = w
         case .reject(let r): e.type = "reject"; e.reason = r
@@ -224,6 +275,11 @@ public enum ControlMessage: Equatable {
             return v
         }
         switch e.type {
+        case "mixerState": return .mixerState(e.mixerState ?? MixerState())
+        case "mixerCommand": return .mixerCommand(e.mixerCommand ?? MixerCommand())
+        case "cameraControl": return .cameraControl(e.cameraControl ?? CameraSettings())
+        case "cameraState": return .cameraState(e.cameraState ?? CameraSettings())
+        case "cameraCapabilities": return .cameraCapabilities(e.cameraCapabilities ?? CameraCapabilities())
         case "hello": return .hello(try need(e.hello, "hello"))
         case "welcome": return .welcome(try need(e.welcome, "welcome"))
         case "reject": return .reject(reason: e.reason ?? "")

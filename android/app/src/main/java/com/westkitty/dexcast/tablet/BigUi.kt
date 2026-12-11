@@ -5,8 +5,10 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.util.TypedValue
+import android.view.Gravity
 import android.view.ViewGroup
 import android.widget.Button
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 
@@ -30,6 +32,22 @@ class BigUi(private val c: Context) {
         background = rounded(BUTTON); minHeight = dp(64); setPadding(dp(16), dp(8), dp(16), dp(8))
         setOnClickListener { onClick() }
     }
+    fun centeredSetup(form: LinearLayout): FrameLayout {
+        val maxWidth = dp(640)
+        return object : FrameLayout(c) {
+            init {
+                addView(form, LayoutParams(
+                    LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL,
+                ))
+            }
+
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                form.layoutParams.width = minOf(MeasureSpec.getSize(widthMeasureSpec), maxWidth)
+                super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+            }
+        }
+    }
+
     fun full() = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(14) }
 
     companion object {

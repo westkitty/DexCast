@@ -26,11 +26,12 @@ class TrustStore(private val prefsName: String = PREFS) {
         val prefs = context.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
         val wrapped = prefs.getString(KEY, null) ?: return null
         val plain = try { decrypt(wrapped) } catch (_: Exception) { null }
-        return plain?.takeIf { DeviceToken.isWellFormed(it) }
+        // v8.3: one token, or several ("t1,t2"; see DeviceTrust) so pairing a second viewer doesn't log out the first.
+        return plain?.takeIf { DeviceTrust.decode(it).isNotEmpty() }
     }
 
     fun save(context: Context, token: String) {
-        if (!DeviceToken.isWellFormed(token)) return
+        if (DeviceTrust.decode(token).isEmpty()) return
         cached = token
         val wrapped = try { encrypt(token) } catch (_: Exception) { return }
         context.getSharedPreferences(prefsName, Context.MODE_PRIVATE)

@@ -5,6 +5,11 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      require-android-signing:
+        type: boolean
+        default: false
 
 concurrency:
   group: tablet-mirror-${{ github.ref }}
@@ -67,6 +72,9 @@ jobs:
         run: |
           DexCast.app/Contents/MacOS/dexcast-tablet-host --help
           DexCast.app/Contents/MacOS/dexcast-tablet-host view --help
+          DexCast.app/Contents/MacOS/dexcast-tablet-host mixer --help
+      - name: Webcam Mixer self-test (synthetic frames, every layout, fade, decode loopback, output discovery)
+        run: DexCast.app/Contents/Helpers/DexCastViewer.app/Contents/MacOS/DexCastViewer mixer --selftest
       - name: Check bundle contents
         run: |
           test -x DexCast.app/Contents/MacOS/DexCast
@@ -111,7 +119,25 @@ jobs:
       # platform/build-tools itself. android-actions/setup-android failed on this image.
       - name: Unit tests and debug APK
         working-directory: android
-        run: ./gradlew --no-daemon testDebugUnitTest assembleDebug
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_SIGNING_KEYSTORE_BASE64 }}
+          DEXCAST_ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_SIGNING_STORE_PASSWORD }}
+          DEXCAST_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_SIGNING_KEY_ALIAS }}
+          DEXCAST_ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_SIGNING_KEY_PASSWORD }}
+          REQUIRE_SIGNING: ${{ inputs.require-android-signing }}
+        run: |
+          if [[ -n "$KEYSTORE" ]]; then
+            : "${DEXCAST_ANDROID_STORE_PASSWORD:?Missing Android signing store password}"
+            : "${DEXCAST_ANDROID_KEY_ALIAS:?Missing Android signing key alias}"
+            : "${DEXCAST_ANDROID_KEY_PASSWORD:?Missing Android signing key password}"
+            export DEXCAST_ANDROID_KEYSTORE="$RUNNER_TEMP/dexcast-android.keystore"
+            (umask 077; printf '%s' "$KEYSTORE" | base64 --decode > "$DEXCAST_ANDROID_KEYSTORE")
+            unset KEYSTORE
+          elif [[ "$REQUIRE_SIGNING" == true ]]; then
+            echo "Configure the Android distribution key before publishing a release."
+            exit 1
+          fi
+          ./gradlew --no-daemon testDebugUnitTest assembleDebug
       - uses: actions/upload-artifact@v4
         with:
           name: DexCastTablet-debug-apk

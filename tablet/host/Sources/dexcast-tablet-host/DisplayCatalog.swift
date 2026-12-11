@@ -24,7 +24,9 @@ struct DisplayInfo {
     }
 
     var wire: ControlMessage.Display {
-        .init(stream: stream, name: name, width: pixelWidth, height: pixelHeight, builtin: builtin)
+        let b = CGDisplayBounds(displayID)      // v8.11: arrangement, for directional swipes on the tablet
+        return .init(stream: stream, name: name, width: pixelWidth, height: pixelHeight, builtin: builtin,
+                     frameX: Double(b.origin.x), frameY: Double(b.origin.y), frameW: Double(b.size.width), frameH: Double(b.size.height))
     }
 }
 

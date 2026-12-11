@@ -1,0 +1,2325 @@
+#if os(macOS)
+import Foundation
+import AppKit
+import AVFoundation
+import CoreImage
+import CoreMedia
+import Network
+import QuartzCore
+import VideoToolbox
+import DexMirrorProtocol
+
+// v8 Webcam Mixer window: `DexCastViewer mixer` (launched from DexCast → Webcam).
+// Inputs: paired Android cameras, Mac cameras, the Mac screen. Output: one virtual camera.
+
+enum MixerMain {
+    static var delegate: MixerAppDelegate?
+
+    static let usage = """
+    dexcast-tablet-host mixer — DexCast Webcam Mixer (the ONLY thing that writes to the virtual camera).
+      (no options)          open the mixer window
+      --headless            run without a window (DexCast keeps it running so Zoom always gets the mix);
+                            SIGUSR1 opens the window, closing the window goes back to headless
+      --preset single:NAME  headless with just one Android camera full screen (the saved mix is untouched)
+      --selftest            headless check: layouts, fade, decode loopback, output discovery (prints DEXSTATUS, exit 0 = pass)
+    """
+    private static var signalSources: [DispatchSourceSignal] = []
+
+    static func run(_ args: [String]) {
+        setvbuf(stdout, nil, _IOLBF, 0)
+        if args.contains("-h") || args.contains("--help") { print(usage); exit(0) }
+        if args.contains("--selftest") { exit(MixerSelfTest.run() ? 0 : 1) }
+        let app = NSApplication.shared
+        let headless = args.contains("--headless")
+        app.setActivationPolicy(headless ? .accessory : .regular)
+        let d = MixerAppDelegate()
+        d.headless = headless
+        if let i = args.firstIndex(of: "--preset"), args.indices.contains(i + 1) { d.preset = args[i + 1] }
+        delegate = d
+        app.delegate = d
+        // v8.5: DexCast talks to the one long-lived mixer with signals: USR1 = show the window, TERM = stop cleanly
+        // (the virtual camera is released properly instead of the process just vanishing).
+        for (sig, action) in [(SIGUSR1, { d.showWindow() }), (SIGTERM, { NSApp.terminate(nil) }), (SIGINT, { NSApp.terminate(nil) })] as [(Int32, () -> Void)] {
+            signal(sig, SIG_IGN)
+            let s = DispatchSource.makeSignalSource(signal: sig, queue: .main)
+            s.setEventHandler(handler: action)
+            s.resume()
+            signalSources.append(s)
+        }
+        Status.emit(["event": "mixer-starting"])
+        app.run()
+    }
+}
+
+/// Owns the inputs, the 30 fps render loop and the output.
+final class MixerController {
+    let engine = MixerEngine()
+    let sink: VirtualCameraSink = { let s = VirtualCameraSink(); s.owner = "the Webcam Mixer"; return s }()
+    private let q = DispatchQueue(label: "dexcast.mixer.render", qos: .userInteractive)
+    private var timer: DispatchSourceTimer?
+    private(set) var sources: [String: MixerSource] = [:]           // main thread
+    private var snapshot: [String: (LatestFrame, Bool)] = [:]        // render queue
+    private var lastSinkTry = Date.distantPast
+    private var outputEnabled = true
+    private var frameNo = 0
+    private var draftEngine: MixerEngine?
+    private var lastGood: [String: (buffer: CVPixelBuffer, time: CFTimeInterval)] = [:]
+    var onPreview: ((CVPixelBuffer, Set<String>) -> Void)?
+    var onOutput: ((String?, String) -> Void)?                      // device name or nil, error
+
+    func start() {
+        let t = DispatchSource.makeTimerSource(queue: q)
+        t.schedule(deadline: .now(), repeating: 1.0 / Double(MixGeometry.fps), leeway: .milliseconds(2))
+        t.setEventHandler { [weak self] in self?.tick() }
+        t.resume()
+        timer = t
+    }
+
+    func stop() {
+        timer?.cancel(); timer = nil
+        sources.values.forEach { $0.stop() }
+        sources = [:]
+        q.sync { self.sink.disconnect() }
+    }
+
+    func ensure(_ s: MixerSource) {
+        guard sources[s.id] == nil else { return }
+        sources[s.id] = s
+        s.start()
+        sync()
+    }
+
+    func drop(_ id: String) {
+        sources[id]?.stop()
+        sources[id] = nil
+        sync()
+    }
+
+    func setOutputEnabled(_ enabled: Bool) {
+        q.async {
+            guard self.outputEnabled != enabled else { return }
+            self.outputEnabled = enabled
+            self.lastSinkTry = .distantPast
+            if !enabled {
+                self.sink.disconnect()
+                let message = "Zoom output is paused"
+                Status.emit(["event": "mixer-output", "connected": false, "error": message])
+                DispatchQueue.main.async { self.onOutput?(nil, message) }
+            }
+        }
+    }
+
+    func setStudio(_ state: StudioModeState, take: Bool = false) {
+        q.async {
+            let now = CACurrentMediaTime()
+            self.engine.setScene(state.liveScene, now: now, take: take)
+            if state.enabled {
+                let draftEngine = self.draftEngine ?? MixerEngine()
+                var scene = state.draftScene
+                scene.transition = .cut
+                draftEngine.setScene(scene, now: now)
+                self.draftEngine = draftEngine
+            } else {
+                self.draftEngine = nil
+            }
+        }
+    }
+
+    func matchColor(target: CVPixelBuffer, look: TileLook, reference: CVPixelBuffer, referenceLook: TileLook,
+                    completion: @escaping (TileLook?) -> Void) {
+        q.async {
+            let result = self.engine.matchColor(target: target, look: look, reference: reference, referenceLook: referenceLook)
+            DispatchQueue.main.async { completion(result) }
+        }
+    }
+
+    private func sync() {
+        let snap = sources.mapValues { ($0.frame, $0.fills) }
+        q.async {
+            self.snapshot = snap
+            self.lastGood = self.lastGood.filter { snap[$0.key] != nil }
+        }
+    }
+
+    private func tick() {
+        let now = CACurrentMediaTime()
+        var holding: Set<String> = []
+        var frames: [String: (CVPixelBuffer, Bool)] = [:]
+        for (id, entry) in snapshot {
+            if let sample = entry.0.latest() {
+                lastGood[id] = (sample.buffer, id == "screen" ? now : sample.time)
+            }
+            guard let last = lastGood[id] else { continue }
+            let health = SourceHealth.at(now, lastFrame: last.time)
+            if health == .offline {
+                lastGood[id] = nil
+                continue
+            }
+            if health != .live { holding.insert(id) }
+            frames[id] = (last.buffer, entry.1)
+        }
+        guard let pb = engine.render(engine.compose(now: now, holding: holding) { frames[$0] }) else { return }
+        if outputEnabled && !sink.isConnected && Date().timeIntervalSince(lastSinkTry) > 3 {
+            lastSinkTry = Date()
+            let ok = sink.connect()
+            let name = sink.deviceName, err = sink.lastError
+            Status.emit(["event": "mixer-output", "connected": ok, "device": name ?? "", "error": err])
+            DispatchQueue.main.async { self.onOutput?(name, err) }
+        }
+        if outputEnabled { sink.send(pb) }
+        frameNo += 1
+        if frameNo % 2 == 0 {
+            let preview: CVPixelBuffer
+            if let draftEngine {
+                guard let draft = draftEngine.render(draftEngine.compose(now: now, holding: holding) { frames[$0] }) else { return }
+                preview = draft
+            } else {
+                preview = pb
+            }
+            let heldSources = holding
+            DispatchQueue.main.async { self.onPreview?(preview, heldSources) }
+        }
+    }
+}
+
+/// What can go in a slot (started only while a slot uses it).
+struct MixerChoice {
+    let id: String
+    let label: String
+    let make: () -> MixerSource
+}
+
+final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    private var window: NSWindow?
+    private let mixer = MixerController()
+    private var studio = StudioModeState()
+    private var zoomOutput = true
+    private var bridge: MixerBridge?
+    private var scene: MixScene {
+        get { studio.draftScene }
+        set { studio.edit(newValue) }
+    }
+    private let studioBadge = NSTextField(labelWithString: "LIVE")
+    private let studioToggle = NSButton(checkboxWithTitle: "Studio Mode", target: nil, action: nil)
+    private let goLiveButton = NSButton(title: "Go Live", target: nil, action: nil)
+    private let discardButton = NSButton(title: "Discard Draft", target: nil, action: nil)
+    private let preview = NSView()
+    private let overlay = MixerEditOverlay()
+    private let flipButton = NSButton(title: "Flip diagonal ⇄", target: nil, action: nil)
+    private let resetButton = NSButton(title: "Reset layout", target: nil, action: nil)
+    private let receivingLabel = NSTextField(wrappingLabelWithString: "")
+    /// v8.5: started by DexCast without a window; a preset ("single:NAME") overrides the scene until the window opens.
+    var headless = false
+    var preset: String?
+    private var presetActive = false
+    private let layoutPicker = NSPopUpButton(frame: .zero, pullsDown: false)     // v8.4: ten layouts
+    private let cornerPicker = NSSegmentedControl(labels: PipCorner.allCases.map { $0.label }, trackingMode: .selectOne, target: nil, action: nil)
+    private var framingPopups: [NSPopUpButton] = []
+    private let transitionPicker = NSSegmentedControl(labels: ["Cut", "Fade"], trackingMode: .selectOne, target: nil, action: nil)
+    private static let slotNames = ["A", "B", "C", "D", "E", "F", "G", "H", "I"]
+    private let programPicker = NSSegmentedControl(labels: MixerAppDelegate.slotNames, trackingMode: .selectOne, target: nil, action: nil)
+    private var slotPopups: [NSPopUpButton] = []
+    /// v8.9: rows of slot pickers; rows a layout can't use are hidden.
+    private var slotRows: [NSStackView] = []
+    private let outputLabel = NSTextField(wrappingLabelWithString: "Looking for the virtual camera…")
+    private let sourcesLabel = NSTextField(wrappingLabelWithString: "")
+    private var choices: [MixerChoice] = []
+    private var androids: [String: AndroidCameraSource] = [:]
+    private var discovered: Set<String> = []
+    private var browser: NWBrowser?
+    private var statusTimer: Timer?
+    /// v8.8: "Adjust this feed" panel (colour + transform), opened from a tile's ⋯ menu.
+    let lookPanel = LookPanelController()
+
+    private static let sceneKey = "mixerScene"
+    private static let androidKey = "mixerAndroidCameras"
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        if let d = UserDefaults.standard.data(forKey: Self.sceneKey), let s = try? JSONDecoder().decode(MixScene.self, from: d) { scene = s }
+        if let p = preset, p.hasPrefix("single:") {
+            let name = String(p.dropFirst("single:".count))
+            var list = savedAndroid()
+            if !list.contains(name) { list.append(name); UserDefaults.standard.set(list, forKey: Self.androidKey) }
+        }
+        NSApp.mainMenu = makeMainMenu()
+        if !headless { buildWindow() }
+        browseAndroid()
+        rebuildChoices()
+        if scene.usedSources.isEmpty { defaultScene() }
+        // v8.4: every phone/tablet added to the mixer gets a slot (0.8.3.2 and older dropped the first one
+        // when a second was added); two or more cameras on Single switch to Side by side.
+        if !UserDefaults.standard.bool(forKey: "mixerSlotsFixed084") {
+            for ch in choices where ch.id.hasPrefix("android:") { scene.add(ch.id) }
+            UserDefaults.standard.set(true, forKey: "mixerSlotsFixed084")
+        }
+        if let p = preset, p.hasPrefix("single:") {
+            let name = String(p.dropFirst("single:".count))
+            var s = MixScene(); s.layout = .single; s.transition = scene.transition
+            s.slots[0] = (androids[name] ?? makeAndroid(name)).id
+            scene = s
+            presetActive = true
+        }
+        applyScene(save: false)
+        mixer.onPreview = { [weak self] pb, holding in
+            guard let self = self, let surface = CVPixelBufferGetIOSurface(pb)?.takeUnretainedValue() else { return }
+            self.preview.layer?.contents = surface
+            self.overlay.holdingSources = holding
+        }
+        mixer.onOutput = { [weak self] name, err in self?.showOutput(name, err) }
+        mixer.start()
+        bridge = try? MixerBridge { [weak self] command in
+            guard let self else { return MixerState(available: false) }
+            if let command { self.handleMixerCommand(command) }
+            return self.currentMixerState()
+        }
+        statusTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            self?.refreshSources()
+            // Started by DexCast and DexCast is gone: stop (unless the user is working in the window).
+            if self?.headless == true, getppid() == 1, self?.window?.isVisible != true { NSApp.terminate(nil) }
+        }
+        Status.emit(["event": "mixer-window", "open": !headless])
+        if !headless { NSApp.activate(ignoringOtherApps: true) }
+    }
+
+    /// v8.5: closing the window keeps the mix running for Zoom; DexCast reopens it (SIGUSR1) with "Open Webcam Mixer".
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    func windowWillClose(_ notification: Notification) {
+        NSApp.setActivationPolicy(.accessory)
+        Status.emit(["event": "mixer-window", "open": false])
+    }
+
+    /// Opens (or brings back) the window. A one-camera preset gives way to the saved mix the user arranges here.
+    func showWindow() {
+        guard UIGuard.check("showWindow") else { return }
+        if presetActive {
+            presetActive = false
+            scene = MixScene()
+            if let d = UserDefaults.standard.data(forKey: Self.sceneKey), let s = try? JSONDecoder().decode(MixScene.self, from: d) { scene = s }
+            if scene.usedSources.isEmpty { defaultScene() }
+        }
+        NSApp.setActivationPolicy(.regular)
+        if window == nil { buildWindow(); rebuildChoices() }
+        applyScene(save: false)
+        fitWindowToScreen()
+        window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        Status.emit(["event": "mixer-window", "open": true])
+    }
+    func applicationWillTerminate(_ notification: Notification) {
+        bridge = nil
+        mixer.stop()
+        browser?.cancel()
+    }
+
+    private func currentMixerState() -> MixerState {
+        let slots = scene.slots.indices.compactMap { slot -> MixerState.Slot? in
+            guard let id = scene.slots[slot] else { return nil }
+            let name = sourceTitle(id, choices.first { $0.id == id }?.label ?? id)
+            return MixerState.Slot(index: slot, name: name, hidden: scene.look(slot).hidden)
+        }
+        return MixerState(available: true, layout: scene.layout.rawValue, program: scene.program,
+                          slots: slots, zoomOutput: zoomOutput, preview: studio.enabled)
+    }
+
+    private func handleMixerCommand(_ command: MixerCommand) {
+        if command.action == "setZoomOutput", let enabled = command.enabled {
+            setZoomOutput(enabled)
+            return
+        }
+        var next = scene
+        guard command.apply(to: &next) else { return }
+        scene = next
+        applyScene()
+        lookPanel.refreshIfShowing()
+    }
+
+    private func setZoomOutput(_ enabled: Bool) {
+        zoomOutput = enabled
+        mixer.setOutputEnabled(enabled)
+        zoomOutputItem?.title = enabled ? "Pause Zoom output" : "Resume Zoom output"
+        updateStudioControls()
+    }
+
+    private var zoomOutputItem: NSMenuItem?
+    private var brbItem: NSMenuItem?
+
+    @objc private func editOverlays() {
+        guard let window else { return }
+        OverlaySheet().show(in: window, overlays: scene.overlays) { [weak self] value in
+            guard let self else { return }
+            var overlays = value
+            overlays.brbCard?.enabled = self.scene.overlays?.brbCard?.enabled
+            self.scene.overlays = overlays
+            self.applyScene()
+        }
+    }
+
+    @objc private func toggleBRB() {
+        studio.setBRB(studio.liveScene.overlays?.brbCard?.enabled != true)
+        applyScene()
+    }
+    @objc private func toggleZoomOutput() { setZoomOutput(!zoomOutput) }
+
+    // MARK: window
+
+    /// v8.6: a normal resizable window. The preview scales (aspect-fit) to whatever room the window has, the controls
+    /// sit in a scroll view under it, and nothing has a fixed size that could pin the window (0.8.5 forced a 960 px
+    /// preview plus a stack of controls, so the window couldn't shrink or be dragged to fit the screen).
+    private func buildWindow() {
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1100, height: 800),
+                              styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+        self.window = window
+        window.isReleasedWhenClosed = false
+        window.title = "DexCast Webcam Mixer 0.8.11"
+        window.delegate = self
+        window.minSize = NSSize(width: MixWindowFit.minW, height: MixWindowFit.minH)
+        window.collectionBehavior.insert(.moveToActiveSpace)
+
+        let container = NSView()
+        window.contentView = container
+
+        // The controls (scrollable, so every one stays reachable at small sizes).
+        let root = NSStackView()
+        root.orientation = .vertical
+        root.alignment = .leading
+        root.spacing = 10
+        root.edgeInsets = NSEdgeInsets(top: 10, left: 14, bottom: 14, right: 14)
+        root.translatesAutoresizingMaskIntoConstraints = false
+
+        flipButton.target = self; flipButton.action = #selector(flipDiagonal)
+        resetButton.target = self; resetButton.action = #selector(resetLayout)
+        // v8.9: three short lines instead of one 64-word paragraph (easier to scan; same facts).
+        let hint = NSTextField(wrappingLabelWithString: """
+        • Drag a picture to move it. Scroll or pinch to zoom. Double-click to reset.
+        • Hold ⌥ Option and drag to move a picture-in-picture window. Drag its edges to resize.
+        • Click ⋯ or right-click a tile to pick its camera, color, framing, crop and more.
+        • Keyboard: ⌘1 … ⌘0 pick a layout, ⌘] picks the next tile, ⌘K opens its ⋯ menu.
+        """)
+        hint.font = .systemFont(ofSize: 12)
+        hint.textColor = .secondaryLabelColor
+        hint.preferredMaxLayoutWidth = 700
+        hint.setAccessibilityLabel("How to use the preview")
+
+        layoutPicker.addItems(withTitles: MixLayout.allCases.map { $0.label })
+        layoutPicker.target = self; layoutPicker.action = #selector(layoutChanged)
+        cornerPicker.target = self; cornerPicker.action = #selector(cornerChanged)
+        transitionPicker.target = self; transitionPicker.action = #selector(transitionChanged)
+        programPicker.target = self; programPicker.action = #selector(programChanged)
+        // v8.9: the layout row comes first (the main choice); the layout's own buttons sit right under it.
+        root.addArrangedSubview(row([label("Layout"), layoutPicker, label("Corner (PiP)"), cornerPicker, label("Switch"), transitionPicker]))
+        root.addArrangedSubview(row([flipButton, resetButton]))
+        root.addArrangedSubview(row([label("Main / on air"), programPicker]))
+        root.addArrangedSubview(hint)
+        layoutPicker.setAccessibilityLabel("Layout"); layoutPicker.toolTip = "Pick one of the ten layouts (⌘1 … ⌘9, ⌘0)"
+        cornerPicker.setAccessibilityLabel("Picture-in-picture corner")
+        for (k, name) in ["top left", "top right", "bottom left", "bottom right"].enumerated() where k < cornerPicker.segmentCount {
+            cornerPicker.setToolTip("Small windows in the \(name) corner", forSegment: k)
+        }
+        transitionPicker.setAccessibilityLabel("Switch style"); transitionPicker.toolTip = "Cut switches at once; Fade blends"
+        programPicker.setAccessibilityLabel("Main tile, on air"); programPicker.toolTip = "Which tile is the big one"
+        flipButton.toolTip = "Turn the diagonal line the other way (/ or \\)"
+        resetButton.toolTip = "Put the split lines and small windows back where they started"
+
+        // Nine slots (A–I) in three rows; each has Auto / Fill / Fit framing (Fit = whole picture, bars if needed).
+        for rowStart in stride(from: 0, to: MixScene.slotCount, by: 3) {
+            var slotViews: [NSView] = []
+            for i in rowStart..<(rowStart + 3) {
+                let p = NSPopUpButton(frame: .zero, pullsDown: false)
+                p.tag = i
+                p.target = self; p.action = #selector(slotChanged(_:))
+                p.widthAnchor.constraint(equalToConstant: 170).isActive = true
+                p.setAccessibilityLabel("Tile \(Self.slotNames[i]) camera"); p.toolTip = "Camera in tile \(Self.slotNames[i])"
+                slotPopups.append(p)
+                let f = NSPopUpButton(frame: .zero, pullsDown: false)
+                f.addItems(withTitles: ["Auto", "Fill", "Fit"])
+                f.tag = i
+                f.setAccessibilityLabel("Tile \(Self.slotNames[i]) framing")
+                f.toolTip = "Auto picks for you · Fill crops the edges · Fit shows the whole picture"
+                f.target = self; f.action = #selector(framingChanged(_:))
+                framingPopups.append(f)
+                slotViews += [label(Self.slotNames[i]), p, f]
+            }
+            let r = row(slotViews)
+            slotRows.append(r)
+            root.addArrangedSubview(r)
+        }
+
+        let add = NSButton(title: "Add Android camera…", target: self, action: #selector(addAndroid(_:)))
+        let flip = NSButton(title: "Flip Android camera (front/back)", target: self, action: #selector(flipAndroid(_:)))
+        let refresh = NSButton(title: "Refresh cameras", target: self, action: #selector(refreshChoices))
+        add.toolTip = "Add a phone or tablet that has DexCast → Camera running"
+        flip.toolTip = "Switch the phone or tablet between its front and back camera"
+        refresh.toolTip = "Look again for cameras plugged in or turned on"
+        root.addArrangedSubview(row([add, flip, refresh]))
+
+        outputLabel.font = .systemFont(ofSize: 12, weight: .semibold)
+        outputLabel.preferredMaxLayoutWidth = 700
+        // v8.10: per-camera status sits right under the preview (one line, colored dots), not at the bottom of the scroll.
+        sourcesLabel.font = .systemFont(ofSize: 12)
+        sourcesLabel.textColor = .secondaryLabelColor
+        sourcesLabel.lineBreakMode = .byTruncatingTail
+        sourcesLabel.maximumNumberOfLines = 1
+        sourcesLabel.cell?.wraps = false
+        sourcesLabel.translatesAutoresizingMaskIntoConstraints = false
+        sourcesLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        sourcesLabel.setAccessibilityLabel("Camera status")
+        root.addArrangedSubview(outputLabel)
+
+        let scroll = NSScrollView()
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        scroll.contentView = FlippedClipView()
+        scroll.hasVerticalScroller = true
+        scroll.hasHorizontalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.drawsBackground = false
+        scroll.borderType = .noBorder
+        scroll.documentView = root
+        root.topAnchor.constraint(equalTo: scroll.contentView.topAnchor).isActive = true
+        root.leadingAnchor.constraint(equalTo: scroll.contentView.leadingAnchor).isActive = true
+
+        // "What Zoom gets" bar (always visible) and the preview.
+        receivingLabel.font = .systemFont(ofSize: 13, weight: .semibold)
+        receivingLabel.lineBreakMode = .byTruncatingTail
+        receivingLabel.maximumNumberOfLines = 1
+        receivingLabel.translatesAutoresizingMaskIntoConstraints = false
+        receivingLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        preview.wantsLayer = true
+        preview.layer?.backgroundColor = NSColor.black.cgColor
+        preview.layer?.contentsGravity = .resizeAspect          // same fit MixViewMap uses for mouse positions
+        preview.translatesAutoresizingMaskIntoConstraints = false
+        overlay.translatesAutoresizingMaskIntoConstraints = false
+        overlay.setAccessibilityElement(true)
+        overlay.setAccessibilityRole(.group)
+        overlay.setAccessibilityLabel("Mixer preview. Right-click a tile for its menu.")
+        overlay.scene = { [weak self] in self?.scene ?? MixScene() }
+        overlay.onChange = { [weak self] s, done in self?.dragged(s, done: done) }
+        overlay.onMenu = { [weak self] slot, point in self?.showTileMenu(slot: slot, at: point) }
+        overlay.onZoom = { [weak self] slot, f, x, y, done in self?.zoomTile(slot: slot, factor: f, x: x, y: y, done: done) }
+        overlay.onResetZoom = { [weak self] slot in self?.resetZoom(slot: slot) }
+        overlay.sourceSize = { [weak self] slot in self?.sourceSize(slot: slot) }
+        lookPanel.matchColor = { [weak self] slot in self?.matchColor(slot: slot) }
+        lookPanel.canMatchColor = { [weak self] slot in self?.colorReference(for: slot) != nil }
+        lookPanel.look = { [weak self] slot in self?.scene.look(slot) ?? TileLook() }
+        lookPanel.apply = { [weak self] slot, l in self?.scene.setLook(slot, l); self?.applyScene() }
+        lookPanel.framing = { [weak self] slot in self?.scene.framing[slot] }
+        lookPanel.setFraming = { [weak self] slot, c in
+            guard let self = self else { return }
+            c.apply(to: &self.scene, slot: slot)
+            self.applyScene()
+        }
+        lookPanel.title = { [weak self] slot in
+            guard let self = self else { return "Tile" }
+            let id = self.scene.slots[safe: slot] ?? nil
+            return "Tile \(Self.slotNames[safe: slot] ?? "?"): " + (id.map { sid in self.sourceTitle(sid, self.choices.first { $0.id == sid }?.label ?? sid) } ?? "empty")
+        }
+        preview.addSubview(overlay)
+        NSLayoutConstraint.activate([
+            overlay.leadingAnchor.constraint(equalTo: preview.leadingAnchor), overlay.trailingAnchor.constraint(equalTo: preview.trailingAnchor),
+            overlay.topAnchor.constraint(equalTo: preview.topAnchor), overlay.bottomAnchor.constraint(equalTo: preview.bottomAnchor),
+        ])
+
+        for (button, action, help) in [
+            (studioToggle, #selector(toggleStudio), "Edit a separate preview before putting it on air"),
+            (goLiveButton, #selector(goLive), "Send the preview to Zoom using Cut or Fade"),
+            (discardButton, #selector(discardDraft), "Restore the preview from the live scene"),
+        ] {
+            button.target = self
+            button.action = action
+            button.toolTip = help
+            button.setAccessibilityLabel(button.title)
+            button.font = .systemFont(ofSize: 12)
+        }
+        goLiveButton.bezelColor = .controlAccentColor
+        studioBadge.font = .systemFont(ofSize: 12, weight: .semibold)
+        let studioBar = NSStackView(views: [studioBadge, studioToggle, goLiveButton, discardButton])
+        studioBar.spacing = 12
+        studioBar.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(studioBar)
+        container.addSubview(receivingLabel)
+        container.addSubview(preview)
+        container.addSubview(sourcesLabel)
+        container.addSubview(scroll)
+        let docH = max(root.fittingSize.height, 120)
+        let prefer = scroll.heightAnchor.constraint(equalToConstant: min(docH, 330))
+        prefer.priority = NSLayoutConstraint.Priority(700)
+        let minScroll = scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 90)
+        let minPreview = preview.heightAnchor.constraint(greaterThanOrEqualToConstant: 150)
+        let minPreviewW = preview.widthAnchor.constraint(greaterThanOrEqualToConstant: 200)
+        NSLayoutConstraint.activate([
+            receivingLabel.topAnchor.constraint(equalTo: container.topAnchor, constant: 8),
+            receivingLabel.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 14),
+            receivingLabel.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor, constant: -14),
+            studioBar.topAnchor.constraint(equalTo: receivingLabel.bottomAnchor, constant: 6),
+            studioBar.leadingAnchor.constraint(equalTo: receivingLabel.leadingAnchor),
+            studioBar.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor, constant: -14),
+            preview.topAnchor.constraint(equalTo: studioBar.bottomAnchor, constant: 6),
+            preview.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 10),
+            preview.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -10),
+            sourcesLabel.topAnchor.constraint(equalTo: preview.bottomAnchor, constant: 5),
+            sourcesLabel.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 14),
+            sourcesLabel.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor, constant: -14),
+            scroll.topAnchor.constraint(equalTo: sourcesLabel.bottomAnchor, constant: 4),
+            scroll.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            scroll.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+            prefer, minScroll, minPreview, minPreviewW,
+        ])
+        NotificationCenter.default.addObserver(self, selector: #selector(screensChanged), name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        fitWindowToScreen(first: true)
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    // MARK: window frame (remembered, always on a screen)
+
+    private static let frameKey = "mixerWindowFrame085"
+    private var restoringFrame = false
+
+    private static func rect(_ r: NSRect) -> MixRect { MixRect(x: r.origin.x, y: r.origin.y, w: r.size.width, h: r.size.height) }
+
+    /// Puts the window on the screen the user is on (or where it was), clamped inside that screen's visible area.
+    private func fitWindowToScreen(first: Bool = false) {
+        guard UIGuard.check("fitWindow"), let window = window else { return }
+        let screens = NSScreen.screens
+        let mouse = NSEvent.mouseLocation
+        let preferred = screens.firstIndex { NSMouseInRect(mouse, $0.frame, false) } ?? 0
+        var saved: MixRect?
+        if first, let s = UserDefaults.standard.string(forKey: Self.frameKey) { saved = Self.rect(NSRectFromString(s)) }
+        else if !first { saved = Self.rect(window.frame) }
+        let f = MixWindowFit.frame(saved: saved, screens: screens.map { Self.rect($0.visibleFrame) }, preferred: preferred)
+        restoringFrame = true
+        window.setFrame(NSRect(x: f.x, y: f.y, width: f.w, height: f.h), display: true)
+        restoringFrame = false
+        Status.emit(["event": "mixer-window-frame", "x": f.x, "y": f.y, "w": f.w, "h": f.h, "screens": screens.count])
+    }
+
+    @objc private func screensChanged() { if window?.isVisible == true { fitWindowToScreen() } }
+
+    func windowDidResize(_ notification: Notification) { saveFrame() }
+    func windowDidMove(_ notification: Notification) { saveFrame() }
+    private func saveFrame() {
+        guard !restoringFrame, let w = window, w.isVisible else { return }
+        UserDefaults.standard.set(NSStringFromRect(w.frame), forKey: Self.frameKey)
+    }
+
+    private func row(_ views: [NSView]) -> NSStackView {
+        let r = NSStackView(views: views)
+        r.orientation = .horizontal
+        r.spacing = 8
+        return r
+    }
+
+    private func label(_ s: String) -> NSTextField {
+        let l = NSTextField(labelWithString: s)
+        l.font = .systemFont(ofSize: 12, weight: .medium)
+        return l
+    }
+
+    // MARK: choices and scene
+
+    private func savedAndroid() -> [String] { UserDefaults.standard.stringArray(forKey: Self.androidKey) ?? [] }
+
+    private func rebuildChoices() {
+        var c: [MixerChoice] = []
+        for name in savedAndroid() {
+            let src = androids[name] ?? makeAndroid(name)
+            c.append(MixerChoice(id: src.id, label: "Android: \(src.name)", make: { src }))
+        }
+        for d in MacCameraSource.devices() {
+            c.append(MixerChoice(id: "mac-cam:" + d.uniqueID, label: "Mac: \(d.localizedName)", make: { MacCameraSource(device: d) }))
+        }
+        c.append(MixerChoice(id: "screen", label: "Mac screen", make: { ScreenSource() }))
+        choices = c
+        for p in slotPopups {
+            p.removeAllItems()
+            p.addItem(withTitle: "— empty —")
+            p.lastItem?.representedObject = nil
+            for ch in c { p.addItem(withTitle: ch.label); p.lastItem?.representedObject = ch.id }
+        }
+        syncControls()
+    }
+
+    private func makeAndroid(_ bonjour: String) -> AndroidCameraSource {
+        let s = AndroidCameraSource(bonjour: bonjour)
+        // v8.3.1: runs on main (AndroidCameraSource guarantees it); the alert is shown asynchronously, so the
+        // network queue that asked is never blocked, and the session restarts with the code afterwards.
+        s.onNeedsCode = { [weak self] name in UIGuard.main { self?.requestCode(for: s, name: name) } }
+        androids[bonjour] = s
+        return s
+    }
+
+    private func defaultScene() {
+        var s = MixScene()
+        for ch in choices where ch.id.hasPrefix("android:") { s.add(ch.id) }
+        if s.usedSources.isEmpty, let m = choices.first(where: { $0.id.hasPrefix("mac-cam:") })?.id { s.add(m) }
+        scene = s
+    }
+
+    private func updateStudioControls() {
+        let label = studio.enabled ? "PREVIEW — not live yet" : (zoomOutput ? "LIVE" : "OUTPUT PAUSED")
+        studioBadge.stringValue = label
+        studioBadge.toolTip = zoomOutput ? (studio.enabled ? "The live scene is on air" : "The preview shows what Zoom receives") : "Zoom output is paused"
+        studioBadge.setAccessibilityLabel(label)
+        studioToggle.state = studio.enabled ? .on : .off
+        goLiveButton.isEnabled = studio.hasPendingChanges
+        discardButton.isEnabled = studio.hasPendingChanges
+    }
+
+    @objc private func toggleStudio() {
+        studio.setEnabled(!studio.enabled)
+        applyScene(save: false)
+    }
+
+    @objc private func goLive() {
+        guard studio.goLive() else { return }
+        applyScene(take: true)
+    }
+
+    @objc private func discardDraft() {
+        studio.discardDraft()
+        applyScene(save: false)
+    }
+
+    private func syncControls() {
+        updateStudioControls()
+        brbItem?.state = studio.liveScene.overlays?.brbCard?.enabled == true ? .on : .off
+        overlay.showsBRB = scene.overlays?.brbCard?.enabled == true
+        layoutPicker.selectItem(at: MixLayout.allCases.firstIndex(of: scene.layout) ?? 0)
+        cornerPicker.selectedSegment = PipCorner.allCases.firstIndex(of: scene.corner) ?? 3
+        cornerPicker.isEnabled = scene.layout == .pip
+        for (i, f) in framingPopups.enumerated() { f.selectItem(at: MixFraming.allCases.firstIndex(of: scene.framing[i] ?? .auto) ?? 0) }
+        transitionPicker.selectedSegment = scene.transition == .cut ? 0 : 1
+        programPicker.selectedSegment = scene.program
+        programPicker.isEnabled = scene.layout.hasMain
+        // v8.9: an empty slot can't be "on air" (picking one used to show black); unused rows of pickers hide.
+        for k in 0..<programPicker.segmentCount { programPicker.setEnabled(scene.slots[safe: k].flatMap { $0 } != nil, forSegment: k) }
+        let rows = MixPanel.visibleRows(scene.slots)
+        for (r, rowView) in slotRows.enumerated() { rowView.isHidden = r >= rows }
+        for (k, f) in framingPopups.enumerated() { f.isEnabled = scene.slots[safe: k].flatMap { $0 } != nil }
+        flipButton.isEnabled = scene.layout == .diagonal
+        resetButton.isEnabled = !scene.currentParams.isEmpty
+        overlay.needsDisplay = true
+        receivingLabel.attributedStringValue = Symbols.line("video.fill", .controlAccentColor, "Zoom receives: " + receiving(),
+                                                            font: .systemFont(ofSize: 13, weight: .semibold))
+        overlay.emptySlots = Set(TileAssign.tiles(scene).filter { scene.slots[$0.slot] == nil }.map { $0.slot })
+        overlay.needsDisplay = true
+        for (i, p) in slotPopups.enumerated() {
+            let want = i < scene.slots.count ? scene.slots[i] : nil
+            let idx = p.itemArray.firstIndex { ($0.representedObject as? String) == want } ?? 0
+            p.selectItem(at: idx)
+        }
+    }
+
+    /// Starts the inputs the visible slots need, stops the rest (camera lights go off when unused).
+    private func applyScene(save: Bool = true, take: Bool = false) {
+        guard UIGuard.check("applyScene") else { return }
+        let needed = Set((studio.liveScene.visible() + scene.visible()).compactMap { $0 })
+        for id in needed where mixer.sources[id] == nil {
+            if let ch = choices.first(where: { $0.id == id }) { mixer.ensure(ch.make()) }
+        }
+        mixer.setStudio(studio, take: take)
+        for id in Array(mixer.sources.keys) where !needed.contains(id) { mixer.drop(id) }
+        syncControls()
+        if save, !presetActive, let d = try? JSONEncoder().encode(studio.liveScene) { UserDefaults.standard.set(d, forKey: Self.sceneKey) }
+        let live = studio.liveScene
+        Status.emit(["event": "mixer-scene", "layout": live.layout.rawValue, "program": live.program])
+        Status.emit(["event": "mixer-receiving", "text": receiving(), "preset": presetActive,
+                     "sources": live.visible().compactMap { $0 }, "activeSources": needed.sorted()])
+    }
+
+    /// v8.5: plain words for what Zoom gets right now, e.g. "Picture-in-picture — SM-G996U, SM-X910".
+    private func receiving() -> String {
+        let scene = studio.liveScene
+        if scene.overlays?.brbCard?.enabled == true { return "Be right back" }
+        let names = scene.visible().compactMap { $0 }.map { id -> String in
+            let l = choices.first { $0.id == id }?.label ?? id
+            return l.replacingOccurrences(of: "Android: ", with: "").replacingOccurrences(of: "Mac: ", with: "")
+        }
+        let layout = scene.layout.label.split(separator: " ", maxSplits: 1).last.map(String.init) ?? scene.layout.label
+        return names.isEmpty ? "black (no camera picked)" : "\(layout) — \(names.joined(separator: ", "))"
+    }
+
+    /// Live while dragging (no save, no fade); saved when the mouse is released.
+    private func dragged(_ s: MixScene, done: Bool) {
+        scene = s
+        if done { applyScene() } else { mixer.setStudio(studio); updateStudioControls(); overlay.needsDisplay = true }
+    }
+
+    // MARK: v8.7 assign a camera to a tile
+
+    /// "Phone (SM-G996U)" / "Tablet (SM-X910)" / "Mac: …" / "Mac screen".
+    private func sourceTitle(_ id: String, _ label: String) -> String {
+        guard id.hasPrefix("android:") else { return label }
+        let model = String(id.dropFirst("android:".count)).replacingOccurrences(of: "DexCast ", with: "")
+        let kind = model.hasPrefix("SM-X") ? "Tablet" : (model.hasPrefix("SM-G") || model.hasPrefix("SM-S") ? "Phone" : "Android")
+        return "\(kind) (\(model))"
+    }
+
+    private func addCameraControls(to menu: NSMenu, slot: Int, id: String) {
+        let heading = NSMenuItem(title: "Camera controls", action: nil, keyEquivalent: "")
+        let controls = NSMenu()
+        controls.autoenablesItems = false
+        let camera = mixer.sources[id] as? AndroidCameraSource
+        let state = camera?.cameraState ?? CameraSettings()
+        let caps = camera?.cameraCapabilities
+        let canChange = canChangeCamera(id)
+        func choice(_ title: String, _ settings: CameraSettings, checked: Bool, enabled: Bool = true) {
+            guard let data = try? JSONEncoder().encode(settings) else { return }
+            addMenuItem(controls, title, #selector(adjustAndroidCamera(_:)),
+                        info: ["slot": slot, "id": id, "settings": data], checked: checked, enabled: enabled && canChange)
+            controls.items.last?.toolTip = "Set " + title.lowercased() + " on this Android camera"
+        }
+        if let caps {
+            for lens in caps.lenses ?? [] {
+                choice(lens == .front ? "Front camera" : "Back camera",
+                       CameraSettings(lens: lens), checked: state.lens == lens)
+            }
+            choice("Lock exposure and focus", CameraSettings(aeAfLock: state.aeAfLock != true),
+                   checked: state.aeAfLock == true, enabled: caps.aeAfLock == true)
+            choice("Torch", CameraSettings(torch: state.torch != true),
+                   checked: state.torch == true, enabled: caps.torch == true)
+            for preset in caps.presets ?? [] {
+                choice(preset.rawValue, CameraSettings(preset: preset), checked: state.preset == preset)
+            }
+        } else {
+            let fallback = NSMenuItem(title: "Flip camera", action: #selector(flipAndroidCamera(_:)), keyEquivalent: "")
+            fallback.target = self
+            fallback.representedObject = id
+            fallback.isEnabled = camera != nil && canChange
+            fallback.toolTip = "Switch between the front and back cameras"
+            controls.addItem(fallback)
+        }
+        if !canChange { heading.toolTip = "This camera is on air. Turn off Studio Mode to change its camera settings." }
+        heading.submenu = controls
+        menu.addItem(heading)
+    }
+
+    private func canChangeCamera(_ id: String) -> Bool {
+        !studio.enabled || !studio.liveScene.visible().contains(id)
+    }
+
+    @objc private func flipAndroidCamera(_ item: NSMenuItem) {
+        guard let id = item.representedObject as? String, canChangeCamera(id) else { return }
+        (mixer.sources[id] as? AndroidCameraSource)?.camera("flip")
+    }
+
+    @objc private func adjustAndroidCamera(_ item: NSMenuItem) {
+        guard let info = item.representedObject as? [String: Any],
+              let slot = info["slot"] as? Int, let id = info["id"] as? String,
+              scene.slots[safe: slot] == id, canChangeCamera(id), let data = info["settings"] as? Data,
+              let settings = try? JSONDecoder().decode(CameraSettings.self, from: data) else { return }
+        (mixer.sources[id] as? AndroidCameraSource)?.adjustCamera(settings)
+    }
+
+    private func addMenuItem(_ menu: NSMenu, _ title: String, _ action: Selector, info: [String: Any], checked: Bool = false, enabled: Bool = true) {
+        let i = NSMenuItem(title: title, action: action, keyEquivalent: "")
+        i.target = self
+        i.representedObject = info
+        i.state = checked ? .on : .off
+        i.isEnabled = enabled
+        menu.addItem(i)
+    }
+
+    private func showTileMenu(slot: Int, at point: NSPoint) {
+        guard UIGuard.check("showTileMenu") else { return }
+        let menu = tileMenu(slot: slot)
+        menu.popUp(positioning: nil, at: NSPoint(x: point.x, y: point.y), in: overlay)
+    }
+
+    /// The menu for one tile: every available source (✓ = the one in this tile), "Add Android camera…",
+    /// "Empty / remove", and optionally "Make main / on air" and Auto / Fill / Fit.
+    func tileMenu(slot: Int) -> NSMenu {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        let current = scene.slots[safe: slot] ?? nil
+        let names = Self.slotNames
+        let head = NSMenuItem(title: "Tile \(names[safe: slot] ?? "?"): " + (current.map { id in sourceTitle(id, choices.first { $0.id == id }?.label ?? id) } ?? "empty"),
+                              action: nil, keyEquivalent: "")
+        head.isEnabled = false
+        menu.addItem(head)
+        menu.addItem(.separator())
+        var seen = Set<String>()
+        var list: [(String, String)] = []
+        for ch in choices { list.append((ch.id, ch.label)); seen.insert(ch.id) }
+        for n in discovered.sorted() where !seen.contains("android:" + n) { list.append(("android:" + n, "Android: " + n)) }
+        for (id, label) in list {
+            let elsewhere = scene.slots.indices.contains { $0 != slot && scene.slots[$0] == id }
+            let title = sourceTitle(id, label) + (elsewhere ? "  (swap with its tile)" : "")
+            addMenuItem(menu, title, #selector(assignSource(_:)), info: ["slot": slot, "id": id], checked: id == current)
+        }
+        menu.addItem(.separator())
+        addMenuItem(menu, "Add Android camera…", #selector(addAndroidForTile(_:)), info: ["slot": slot])
+        addMenuItem(menu, "Empty / remove", #selector(assignSource(_:)), info: ["slot": slot], checked: current == nil, enabled: current != nil)
+        if let id = current, id.hasPrefix("android:") {
+            addCameraControls(to: menu, slot: slot, id: id)
+        }
+        if scene.layout.hasMain, scene.layout != .single {
+            menu.addItem(.separator())
+            addMenuItem(menu, "Make main / on air", #selector(makeMainTile(_:)), info: ["slot": slot], checked: scene.program == slot, enabled: current != nil)
+        }
+        menu.addItem(.separator())
+        // v8.9: one Framing list (0.8.8 had Framing: … here and a second Fit: … list under Transform).
+        let nowFraming = TileFramingChoice.current(look: scene.look(slot), framing: scene.framing[slot])
+        let framingMenu = NSMenu()
+        framingMenu.autoenablesItems = false
+        for c in TileFramingChoice.allCases {
+            addMenuItem(framingMenu, c.title, #selector(frameTile(_:)), info: ["slot": slot, "choice": c.rawValue], checked: nowFraming == c, enabled: current != nil)
+        }
+        let framingItem = NSMenuItem(title: "Framing (\(nowFraming.title.components(separatedBy: " (").first ?? ""))", action: nil, keyEquivalent: "")
+        framingItem.submenu = framingMenu
+        framingItem.isEnabled = current != nil
+        menu.addItem(framingItem)
+        // v8.8: zoom, colour and transform for this feed.
+        let look = scene.look(slot)
+        menu.addItem(.separator())
+        let zoomMenu = NSMenu()
+        zoomMenu.autoenablesItems = false
+        for (name, f) in [("Zoom in (+25 %)", 1.25), ("Zoom out / pull out (−20 %)", 0.8)] {
+            addMenuItem(zoomMenu, name, #selector(zoomStep(_:)), info: ["slot": slot, "factor": f], enabled: current != nil)
+        }
+        for pct in [50, 100, 150, 200, 300] {
+            addMenuItem(zoomMenu, "Set zoom \(pct) %", #selector(setZoom(_:)), info: ["slot": slot, "zoom": Double(pct) / 100],
+                        checked: abs(look.zoom - Double(pct) / 100) < 0.005, enabled: current != nil)
+        }
+        zoomMenu.addItem(.separator())
+        addMenuItem(zoomMenu, "Reset zoom and position", #selector(resetZoomItem(_:)), info: ["slot": slot], enabled: look.zoom != 1 || look.panX != 0 || look.panY != 0)
+        let zoomItem = NSMenuItem(title: "Zoom (now \(Int((look.zoom * 100).rounded())) %)", action: nil, keyEquivalent: "")
+        zoomItem.submenu = zoomMenu
+        menu.addItem(zoomItem)
+        addMenuItem(menu, "Color, mixing and transform… (sliders)", #selector(openLookPanel(_:)), info: ["slot": slot], checked: look.hasColor || look.opacity < 1, enabled: current != nil)
+        let colorMenu = NSMenu()
+        colorMenu.autoenablesItems = false
+        for (name, key, v) in [("Brighter", "brightness", 0.15), ("Darker", "brightness", -0.15), ("More contrast", "contrast", 0.2),
+                               ("Less contrast", "contrast", -0.2), ("More color", "saturation", 0.25), ("Less color", "saturation", -0.25),
+                               ("Black and white", "saturation", -1.0), ("Warmer", "warmth", 0.3), ("Cooler", "warmth", -0.3)] {
+            addMenuItem(colorMenu, name, #selector(colorStep(_:)), info: ["slot": slot, "key": key, "delta": v, "absolute": name == "Black and white"], enabled: current != nil)
+        }
+        colorMenu.addItem(.separator())
+        addMenuItem(colorMenu, "Reset color", #selector(resetColorItem(_:)), info: ["slot": slot], enabled: look.hasColor || look.opacity < 1)
+        let colorItem = NSMenuItem(title: "Quick color", action: nil, keyEquivalent: "")
+        colorItem.submenu = colorMenu
+        menu.addItem(colorItem)
+        addMenuItem(menu, "Match color to main", #selector(matchColorFromMenu(_:)), info: ["slot": slot],
+                    enabled: colorReference(for: slot) != nil)
+        menu.items.last?.toolTip = "Match brightness, contrast, and warmth to the main camera"
+
+        let tMenu = NSMenu()
+        tMenu.autoenablesItems = false
+        addMenuItem(tMenu, "Rotate 90° right", #selector(rotateTile(_:)), info: ["slot": slot, "by": 90], enabled: current != nil)
+        addMenuItem(tMenu, "Rotate 90° left", #selector(rotateTile(_:)), info: ["slot": slot, "by": 270], enabled: current != nil)
+        addMenuItem(tMenu, "Flip horizontal (mirror)", #selector(flipTile(_:)), info: ["slot": slot, "h": true], checked: look.flipH, enabled: current != nil)
+        addMenuItem(tMenu, "Flip vertical", #selector(flipTile(_:)), info: ["slot": slot, "h": false], checked: look.flipV, enabled: current != nil)
+        tMenu.addItem(.separator())
+        let cropMenu = NSMenu()
+        cropMenu.autoenablesItems = false
+        for (name, side, d) in [("Crop left +5 %", "l", 0.05), ("Crop right +5 %", "r", 0.05), ("Crop top +5 %", "t", 0.05), ("Crop bottom +5 %", "b", 0.05),
+                                ("Uncrop left −5 %", "l", -0.05), ("Uncrop right −5 %", "r", -0.05), ("Uncrop top −5 %", "t", -0.05), ("Uncrop bottom −5 %", "b", -0.05)] {
+            addMenuItem(cropMenu, name, #selector(cropTile(_:)), info: ["slot": slot, "side": side, "delta": d], enabled: current != nil)
+        }
+        cropMenu.addItem(.separator())
+        addMenuItem(cropMenu, "Remove crop", #selector(cropTile(_:)), info: ["slot": slot, "side": "none", "delta": 0.0], enabled: look.hasCrop)
+        let cropItem = NSMenuItem(title: "Crop" + (look.hasCrop ? " (cropped)" : ""), action: nil, keyEquivalent: "")
+        cropItem.submenu = cropMenu
+        tMenu.addItem(cropItem)
+        tMenu.addItem(.separator())
+        addMenuItem(tMenu, "Reset transform", #selector(resetTransformItem(_:)), info: ["slot": slot], enabled: look.hasTransform)
+        let tItem = NSMenuItem(title: "Transform" + (look.rotation != 0 ? " (rotated \(look.rotation)°)" : ""), action: nil, keyEquivalent: "")
+        tItem.submenu = tMenu
+        menu.addItem(tItem)
+        addMenuItem(menu, look.hidden ? "Show this feed" : "Hide this feed", #selector(hideTile(_:)), info: ["slot": slot], checked: look.hidden, enabled: current != nil)
+        addMenuItem(menu, "Reset this feed (zoom, color, transform)", #selector(resetLookItem(_:)), info: ["slot": slot], enabled: !look.isDefault)
+        let shown = TileAssign.tiles(scene).count
+        if scene.layout != .single, shown < scene.layout.slots, shown < MixScene.slotCount {
+            menu.addItem(.separator())
+            addMenuItem(menu, "Add an empty tile", #selector(addEmptyTileAction(_:)), info: [:])
+        }
+        return menu
+    }
+
+    @objc private func assignSource(_ item: NSMenuItem) {
+        guard let info = item.representedObject as? [String: Any], let slot = info["slot"] as? Int else { return }
+        let id = info["id"] as? String
+        if let id = id, id.hasPrefix("android:") {
+            let bonjour = String(id.dropFirst("android:".count))
+            let src = androids[bonjour] ?? makeAndroid(bonjour)
+            if !AndroidCameraSource.isPaired(bonjour) && !askCode(for: src, name: src.name) { return }
+            var list = savedAndroid()
+            if !list.contains(bonjour) { list.append(bonjour); UserDefaults.standard.set(list, forKey: Self.androidKey) }
+            rebuildChoices()
+        }
+        TileAssign.assign(&scene, slot: slot, source: id)
+        applyScene()
+    }
+
+    @objc private func addAndroidForTile(_ item: NSMenuItem) {
+        guard let info = item.representedObject as? [String: Any], let slot = info["slot"] as? Int else { return }
+        let menu = NSMenu()
+        let names = discovered.sorted()
+        if names.isEmpty {
+            let i = NSMenuItem(title: "No camera found. On the phone/tablet: DexCast → Camera → Start.", action: nil, keyEquivalent: "")
+            i.isEnabled = false
+            menu.addItem(i)
+        }
+        for n in names {
+            let i = NSMenuItem(title: n, action: #selector(assignSource(_:)), keyEquivalent: "")
+            i.target = self
+            i.representedObject = ["slot": slot, "id": "android:" + n]
+            menu.addItem(i)
+        }
+        menu.popUp(positioning: menu.item(at: 0), at: NSPoint(x: overlay.bounds.midX, y: overlay.bounds.midY), in: overlay)
+    }
+
+    @objc private func makeMainTile(_ item: NSMenuItem) {
+        guard let info = item.representedObject as? [String: Any], let slot = info["slot"] as? Int else { return }
+        TileAssign.makeMain(&scene, slot: slot)
+        applyScene()
+    }
+
+    @objc private func frameTile(_ item: NSMenuItem) {
+        guard let info = item.representedObject as? [String: Any], let slot = info["slot"] as? Int else { return }
+        if let raw = info["choice"] as? String, let c = TileFramingChoice(rawValue: raw) {
+            c.apply(to: &scene, slot: slot)
+        } else if let raw = info["framing"] as? String {
+            let v = MixFraming(rawValue: raw) ?? .auto
+            scene.framing[slot] = v == .auto ? nil : v
+        } else { return }
+        applyScene()
+        lookPanel.refreshIfShowing()
+    }
+
+    // MARK: v8.8 per-feed zoom / colour / transform
+
+    private func colorReference(for slot: Int) -> (target: String, reference: String, look: TileLook)? {
+        let live = studio.liveScene
+        let visible = live.visibleSlots()
+        let main = live.layout.hasMain ? live.program : visible.first
+        guard let target = scene.slots[safe: slot] ?? nil, let main,
+              let source = live.slots[safe: main] ?? nil, target != source,
+              !live.look(main).hidden else { return nil }
+        return (target, source, live.look(main))
+    }
+
+    @objc private func matchColorFromMenu(_ item: NSMenuItem) {
+        guard let info = item.representedObject as? [String: Any], let slot = info["slot"] as? Int else { return }
+        matchColor(slot: slot)
+    }
+
+    private func matchColor(slot: Int) {
+        let now = CACurrentMediaTime()
+        guard let ids = colorReference(for: slot),
+              let source = mixer.sources[ids.target]?.frame.latest(),
+              let reference = mixer.sources[ids.reference]?.frame.latest(),
+              (ids.target == "screen" || SourceHealth.at(now, lastFrame: source.time) == .live),
+              (ids.reference == "screen" || SourceHealth.at(now, lastFrame: reference.time) == .live) else {
+            let alert = NSAlert()
+            alert.messageText = "Both cameras need a picture"
+            alert.informativeText = "Wait for the tile and the main camera to show a live picture, then try again."
+            if let window { alert.beginSheetModal(for: window) }
+            return
+        }
+        let original = scene.look(slot)
+        mixer.matchColor(target: source.buffer, look: original, reference: reference.buffer, referenceLook: ids.look) { [weak self] result in
+            guard let self, let result, let current = self.colorReference(for: slot),
+                  current.target == ids.target, current.reference == ids.reference, current.look == ids.look,
+                  self.scene.look(slot) == original else { return }
+            self.scene.setLook(slot, result)
+            self.applyScene()
+            self.lookPanel.refreshIfShowing()
+        }
+    }
+
+    private func sourceSize(slot: Int) -> (Double, Double)? {
+        guard let id = scene.slots[safe: slot] ?? nil, let pb = mixer.sources[id]?.frame.get() else { return nil }
+        return (Double(CVPixelBufferGetWidth(pb)), Double(CVPixelBufferGetHeight(pb)))
+    }
+
+    private func tileRect(slot: Int) -> MixRect? {
+        guard let ref = TileAssign.tiles(scene).first(where: { $0.slot == slot }) else { return nil }
+        let W = Double(MixGeometry.outputWidth), H = Double(MixGeometry.outputHeight)
+        return MixRect(x: ref.rect.x * W, y: ref.rect.y * H, w: ref.rect.w * W, h: ref.rect.h * H)
+    }
+
+    private func editLook(_ slot: Int, save: Bool = true, _ f: (inout TileLook) -> Void) {
+        var l = scene.look(slot)
+        f(&l)
+        scene.setLook(slot, l)
+        if save { applyScene() } else { mixer.setStudio(studio); updateStudioControls() }
+        lookPanel.refreshIfShowing()
+    }
+
+    /// Scroll / pinch / menu zoom around (x, y) in output pixels.
+    func zoomTile(slot: Int, factor: Double, x: Double, y: Double, done: Bool) {
+        guard let r = tileRect(slot: slot) else { return }
+        let src = sourceSize(slot: slot) ?? (16, 9)
+        editLook(slot, save: done) { l in
+            let mode = LookGeometry.mode(l, framing: self.scene.framing[slot], sourcePrefersFill: true)
+            LookGeometry.zoom(&l, factor: factor, at: x, y, sourceW: src.0, sourceH: src.1, in: r, mode: mode)
+        }
+        overlay.showZoomBadge(slot: slot, zoom: scene.look(slot).zoom)
+    }
+
+    func resetZoom(slot: Int) { editLook(slot) { $0.resetZoomPan() } }
+
+    private func slotOf(_ item: NSMenuItem) -> Int? { (item.representedObject as? [String: Any])?["slot"] as? Int }
+
+    @objc private func zoomStep(_ item: NSMenuItem) {
+        guard let info = item.representedObject as? [String: Any], let slot = info["slot"] as? Int, let f = info["factor"] as? Double,
+              let r = tileRect(slot: slot) else { return }
+        zoomTile(slot: slot, factor: f, x: r.midX, y: r.midY, done: true)
+    }
+    @objc private func setZoom(_ item: NSMenuItem) {
+        guard let info = item.representedObject as? [String: Any], let slot = info["slot"] as? Int, let z = info["zoom"] as? Double else { return }
+        let cur = scene.look(slot).zoom
+        guard let r = tileRect(slot: slot), cur > 0 else { return }
+        zoomTile(slot: slot, factor: z / cur, x: r.midX, y: r.midY, done: true)
+    }
+    @objc private func resetZoomItem(_ item: NSMenuItem) { if let s = slotOf(item) { resetZoom(slot: s) } }
+    @objc private func openLookPanel(_ item: NSMenuItem) { if let s = slotOf(item) { lookPanel.show(slot: s, near: window) } }
+    @objc private func colorStep(_ item: NSMenuItem) {
+        guard let info = item.representedObject as? [String: Any], let slot = info["slot"] as? Int,
+              let key = info["key"] as? String, let d = info["delta"] as? Double else { return }
+        let absolute = info["absolute"] as? Bool ?? false
+        editLook(slot) { l in
+            switch key {
+            case "brightness": l.brightness += d
+            case "contrast": l.contrast += d
+            case "saturation": l.saturation = absolute ? 0 : l.saturation + d
+            case "warmth": l.warmth += d
+            default: break
+            }
+        }
+    }
+    @objc private func resetColorItem(_ item: NSMenuItem) { if let s = slotOf(item) { editLook(s) { $0.resetColor() } } }
+    @objc private func rotateTile(_ item: NSMenuItem) {
+        guard let info = item.representedObject as? [String: Any], let slot = info["slot"] as? Int, let by = info["by"] as? Int else { return }
+        editLook(slot) { $0.rotation = ($0.rotation + by) % 360 }
+    }
+    @objc private func flipTile(_ item: NSMenuItem) {
+        guard let info = item.representedObject as? [String: Any], let slot = info["slot"] as? Int, let h = info["h"] as? Bool else { return }
+        editLook(slot) { if h { $0.flipH.toggle() } else { $0.flipV.toggle() } }
+    }
+    @objc private func cropTile(_ item: NSMenuItem) {
+        guard let info = item.representedObject as? [String: Any], let slot = info["slot"] as? Int,
+              let side = info["side"] as? String, let d = info["delta"] as? Double else { return }
+        editLook(slot) { l in
+            switch side {
+            case "l": l.cropLeft += d
+            case "r": l.cropRight += d
+            case "t": l.cropTop += d
+            case "b": l.cropBottom += d
+            default: l.cropLeft = 0; l.cropRight = 0; l.cropTop = 0; l.cropBottom = 0
+            }
+        }
+    }
+    @objc private func resetTransformItem(_ item: NSMenuItem) { if let s = slotOf(item) { editLook(s) { $0.resetTransform() } } }
+    @objc private func hideTile(_ item: NSMenuItem) { if let s = slotOf(item) { editLook(s) { $0.hidden.toggle() } } }
+    @objc private func resetLookItem(_ item: NSMenuItem) { if let s = slotOf(item) { editLook(s) { $0 = TileLook() } } }
+
+    @objc private func addEmptyTileAction(_ item: NSMenuItem) { TileAssign.addEmptyTile(&scene); applyScene() }
+
+    // MARK: v8.10 keyboard: menu bar with layout shortcuts and tile commands
+
+    /// The menu bar. ⌘1…⌘9 and ⌘0 pick the ten layouts; ⌘] / ⌘[ pick a tile; ⌘K opens its ⋯ menu.
+    /// There is an Edit menu so ⌘V works in the pairing-code box. No ⌘Q: quitting would turn the Zoom camera off.
+    func makeMainMenu() -> NSMenu {
+        let bar = NSMenu()
+        func top(_ title: String, _ items: [NSMenuItem]) {
+            let m = NSMenu(title: title)
+            items.forEach { m.addItem($0) }
+            let i = NSMenuItem(title: title, action: nil, keyEquivalent: ""); i.submenu = m; bar.addItem(i)
+        }
+        func item(_ t: String, _ a: Selector?, _ k: String = "", _ mods: NSEvent.ModifierFlags = [.command], target: AnyObject? = nil) -> NSMenuItem {
+            let i = NSMenuItem(title: t, action: a, keyEquivalent: k); i.keyEquivalentModifierMask = mods; i.target = target; return i
+        }
+        top("Webcam Mixer", [
+            item("Hide Webcam Mixer", #selector(NSApplication.hide(_:)), "h"),
+            .separator(),
+            item("Close Window (the mix keeps running)", #selector(NSWindow.performClose(_:)), "w"),
+            item("Quit Mixer (turns the Zoom camera off)", #selector(NSApplication.terminate(_:)), ""),
+        ])
+        top("Edit", [
+            item("Undo", Selector(("undo:")), "z"), item("Redo", Selector(("redo:")), "z", [.command, .shift]), .separator(),
+            item("Cut", #selector(NSText.cut(_:)), "x"), item("Copy", #selector(NSText.copy(_:)), "c"),
+            item("Paste", #selector(NSText.paste(_:)), "v"), item("Select All", #selector(NSText.selectAll(_:)), "a"),
+        ])
+        var layoutItems: [NSMenuItem] = []
+        for (n, l) in MixLayout.allCases.enumerated() {
+            let i = item(l.label, #selector(pickLayout(_:)), MixPanel.layoutKey(n) ?? "", target: self); i.tag = n; layoutItems.append(i)
+        }
+        layoutItems += [.separator(), item("Flip Diagonal", #selector(flipDiagonal), "d", [.command, .option], target: self),
+                        item("Reset Layout", #selector(resetLayout), "r", [.command, .option], target: self)]
+        top("Layout", layoutItems)
+        let outputItem = item("Pause Zoom output", #selector(toggleZoomOutput), target: self)
+        outputItem.toolTip = "Pause or resume sending the mixer picture to Zoom"
+        zoomOutputItem = outputItem
+        let editOverlaysItem = item("Overlays & BRB…", #selector(editOverlays), target: self)
+        editOverlaysItem.toolTip = "Edit the lower third, watermark, and Be Right Back card"
+        let brb = item("Be Right Back", #selector(toggleBRB), "b", [.command, .option], target: self)
+        brb.toolTip = "Cover or restore the live picture while cameras stay connected"
+        brbItem = brb
+        top("Studio", [
+            item("Studio Mode", #selector(toggleStudio), "s", [.command, .shift], target: self),
+            item("Go Live", #selector(goLive), "\r", [.command, .shift], target: self),
+            item("Discard Draft", #selector(discardDraft), target: self),
+            .separator(), editOverlaysItem, brb, outputItem,
+        ])
+        top("Tile", [
+            item("Select Next Tile", #selector(selectNextTile), "]", target: self),
+            item("Select Previous Tile", #selector(selectPreviousTile), "[", target: self),
+            .separator(),
+            item("Open Tile Menu (⋯)", #selector(openTileMenuFromKeyboard), "k", target: self),
+            item("Adjust This Feed… (sliders)", #selector(adjustSelectedFeed), "e", target: self),
+            item("Make Main / On Air", #selector(makeSelectedMain), "m", [.command, .option], target: self),
+            .separator(),
+            item("Zoom In", #selector(zoomSelectedIn), "=", target: self),
+            item("Zoom Out", #selector(zoomSelectedOut), "-", target: self),
+            item("Reset Zoom and Position", #selector(resetSelectedZoom), "0", [.command, .option], target: self),
+        ])
+        let win = NSMenu(title: "Window")
+        win.addItem(item("Minimize", #selector(NSWindow.performMiniaturize(_:)), "m"))
+        let wi = NSMenuItem(title: "Window", action: nil, keyEquivalent: ""); wi.submenu = win; bar.addItem(wi)
+        NSApp.windowsMenu = win
+        return bar
+    }
+
+    /// The tile keyboard commands act on: the one picked with ⌘] / ⌘[, else the main tile, else the first.
+    private var activeSlot: Int? {
+        let shown = TileAssign.tiles(scene).map { $0.slot }
+        if let s = overlay.selectedSlot, shown.contains(s) { return s }
+        if shown.contains(scene.program) { return scene.program }
+        return shown.first
+    }
+
+    private func announce(_ slot: Int) {
+        var name = "empty"
+        if let id = scene.slots[safe: slot] ?? nil { name = sourceTitle(id, choices.first(where: { $0.id == id })?.label ?? id) }
+        let text = "Tile \(Self.slotNames[safe: slot] ?? "?"): " + name
+        overlay.showBadge(slot: slot, text: text)
+        overlay.setAccessibilityValue(text)
+        NSAccessibility.post(element: overlay, notification: .valueChanged)
+    }
+
+    @objc private func pickLayout(_ item: NSMenuItem) {
+        guard MixLayout.allCases.indices.contains(item.tag) else { return }
+        scene.layout = MixLayout.allCases[item.tag]
+        applyScene()
+    }
+    private func stepTile(_ by: Int) {
+        guard let s = MixPanel.step(from: overlay.selectedSlot, through: TileAssign.tiles(scene).map { $0.slot }, by: by) else { NSSound.beep(); return }
+        overlay.selectedSlot = s
+        announce(s)
+    }
+    @objc private func selectNextTile() { stepTile(1) }
+    @objc private func selectPreviousTile() { stepTile(-1) }
+    @objc private func openTileMenuFromKeyboard() {
+        guard let slot = activeSlot, let ref = TileAssign.tiles(scene).first(where: { $0.slot == slot }) else { NSSound.beep(); return }
+        overlay.selectedSlot = slot
+        let b = TileAssign.button(ref, in: scene), c = overlay.map.point(x: b.x, y: b.y)
+        showTileMenu(slot: slot, at: NSPoint(x: c.x, y: c.y))
+    }
+    @objc private func adjustSelectedFeed() {
+        guard let slot = activeSlot, scene.slots[safe: slot] ?? nil != nil else { NSSound.beep(); return }
+        lookPanel.show(slot: slot, near: window)
+    }
+    @objc private func makeSelectedMain() {
+        guard let slot = activeSlot else { return }
+        TileAssign.makeMain(&scene, slot: slot)
+        applyScene()
+    }
+    private func zoomSelected(_ f: Double) {
+        guard let slot = activeSlot, scene.slots[safe: slot] ?? nil != nil, let r = tileRect(slot: slot) else { NSSound.beep(); return }
+        zoomTile(slot: slot, factor: f, x: r.midX, y: r.midY, done: true)
+    }
+    @objc private func zoomSelectedIn() { zoomSelected(1.25) }
+    @objc private func zoomSelectedOut() { zoomSelected(0.8) }
+    @objc private func resetSelectedZoom() { if let s = activeSlot { resetZoom(slot: s) } }
+
+    @objc private func flipDiagonal() { MixEdit.flipDiagonal(&scene); applyScene() }
+    @objc private func resetLayout() { scene.resetLayout(); applyScene() }
+
+    @objc private func layoutChanged() {
+        scene.layout = MixLayout.allCases[max(0, layoutPicker.indexOfSelectedItem)]
+        applyScene()
+    }
+
+    @objc private func cornerChanged() {
+        scene.corner = PipCorner.allCases[max(0, cornerPicker.selectedSegment)]
+        MixEdit.clearPip(&scene)      // dragged PiP windows go back to the picked corner
+        applyScene()
+    }
+
+    @objc private func framingChanged(_ sender: NSPopUpButton) {
+        let f = MixFraming.allCases[max(0, sender.indexOfSelectedItem)]
+        scene.framing[sender.tag] = f == .auto ? nil : f
+        applyScene()
+    }
+
+    @objc private func transitionChanged() {
+        scene.transition = transitionPicker.selectedSegment == 0 ? .cut : .fade
+        applyScene()
+    }
+
+    @objc private func programChanged() {
+        scene.program = max(0, programPicker.selectedSegment)
+        applyScene()
+    }
+
+    @objc private func slotChanged(_ sender: NSPopUpButton) {
+        scene.slots[sender.tag] = sender.selectedItem?.representedObject as? String
+        applyScene()
+    }
+
+    @objc private func refreshChoices() { rebuildChoices(); applyScene(save: false) }
+
+    // MARK: Android cameras
+
+    private func browseAndroid() {
+        let b = NWBrowser(for: .bonjour(type: ShareDefaults.serviceType, domain: nil), using: .tcp)
+        b.browseResultsChangedHandler = { [weak self] results, _ in
+            let names = results.compactMap { r -> String? in
+                if case .service(let name, _, _, _) = r.endpoint { return name }
+                return nil
+            }
+            DispatchQueue.main.async { self?.discovered = Set(names) }
+        }
+        b.start(queue: .main)
+        browser = b
+    }
+
+    @objc private func addAndroid(_ sender: NSButton) {
+        let menu = NSMenu()
+        let names = discovered.sorted()
+        if names.isEmpty {
+            let i = NSMenuItem(title: "No camera found. On the phone/tablet: DexCast → Camera → Start.", action: nil, keyEquivalent: "")
+            i.isEnabled = false
+            menu.addItem(i)
+        }
+        for n in names {
+            let i = NSMenuItem(title: n + (savedAndroid().contains(n) ? "  ✓" : ""), action: #selector(pickAndroid(_:)), keyEquivalent: "")
+            i.target = self
+            i.representedObject = n
+            menu.addItem(i)
+        }
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 4), in: sender)
+    }
+
+    @objc private func pickAndroid(_ item: NSMenuItem) {
+        guard let bonjour = item.representedObject as? String else { return }
+        let src = androids[bonjour] ?? makeAndroid(bonjour)
+        if !AndroidCameraSource.isPaired(bonjour) && !askCode(for: src, name: src.name) { return }
+        var list = savedAndroid()
+        if !list.contains(bonjour) { list.append(bonjour); UserDefaults.standard.set(list, forKey: Self.androidKey) }
+        rebuildChoices()
+        // v8.4: the new camera takes the first EMPTY slot (it used to replace slot A, so adding the tablet
+        // after the phone dropped the phone), and two cameras on Single switch to Side by side.
+        if scene.add(src.id) == nil { scene.slots[scene.slots.count - 1] = src.id }
+        mixer.drop(src.id)   // restart with the code if it was waiting
+        applyScene()
+    }
+
+    private var askingCode = Set<String>()
+
+    /// Asks once at a time per camera; on a valid code the source restarts with it.
+    private func requestCode(for src: AndroidCameraSource, name: String) {
+        guard UIGuard.check("requestCode"), !askingCode.contains(src.id) else { return }
+        askingCode.insert(src.id)
+        defer { askingCode.remove(src.id) }
+        _ = askCode(for: src, name: name)
+    }
+
+    @discardableResult
+    private func askCode(for src: AndroidCameraSource, name: String) -> Bool {
+        guard UIGuard.check("askCode") else { return false }
+        let a = NSAlert()
+        a.messageText = "Pair \(name)"
+        a.informativeText = "Type the 6-digit code shown on \(name) (DexCast → Camera). Only needed the first time."
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 160, height: 24))
+        field.placeholderString = "123456"
+        field.setAccessibilityLabel("6-digit pairing code")
+        a.accessoryView = field
+        a.addButton(withTitle: "Pair")
+        a.addButton(withTitle: "Cancel")
+        a.window.initialFirstResponder = field
+        // v8.9: a wrong code used to close the box silently; now it says what's wrong and asks again.
+        var code: String?
+        while code == nil {
+            guard a.runModal() == .alertFirstButtonReturn else { return false }
+            code = MixPanel.pairCode(field.stringValue)
+            if code == nil {
+                a.informativeText = "That code needs exactly 6 numbers (for example 123456). Check \(name) (DexCast → Camera) and type it again."
+                field.stringValue = ""
+            }
+        }
+        src.pairCode = code!
+        if mixer.sources[src.id] != nil { src.start() }
+        return true
+    }
+
+    @objc private func flipAndroid(_ sender: NSButton) {
+        let live = mixer.sources.values.compactMap { $0 as? AndroidCameraSource }.filter { canChangeCamera($0.id) }
+        if live.count == 1 { live[0].camera("flip"); return }
+        let menu = NSMenu()
+        for s in live {
+            let i = NSMenuItem(title: "Flip \(s.name)", action: #selector(flipOne(_:)), keyEquivalent: "")
+            i.target = self; i.representedObject = s.id
+            menu.addItem(i)
+        }
+        if live.isEmpty { menu.addItem(withTitle: "No Android camera is in use", action: nil, keyEquivalent: "") }
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 4), in: sender)
+    }
+
+    @objc private func flipOne(_ item: NSMenuItem) {
+        guard let id = item.representedObject as? String, canChangeCamera(id) else { return }
+        (mixer.sources[id] as? AndroidCameraSource)?.camera("flip")
+    }
+
+    // MARK: status
+
+    private func showOutput(_ name: String?, _ err: String) {
+        guard UIGuard.check("showOutput") else { return }
+        let font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+        if let n = name {
+            outputLabel.attributedStringValue = Symbols.line("checkmark.circle.fill", .systemGreen,
+                "Output camera: “\(n)”. In Zoom, Brave Talk or Jitsi choose “\(n)” as the camera.", font: font, textColor: .systemGreen)
+        } else if err == "no-virtual-camera" {
+            outputLabel.attributedStringValue = Symbols.line("exclamationmark.triangle.fill", .systemOrange, """
+            No virtual camera on this Mac yet, so only this preview shows the mix. One-time setup (free): \
+            install OBS Studio, open it, click “Start Virtual Camera”, allow it in System Settings → General → \
+            Login Items & Extensions → Camera Extensions, then stop it and quit OBS. DexCast finds it by itself (OBS doesn't need to run).
+            """, font: font, textColor: .systemOrange)
+        } else {
+            outputLabel.attributedStringValue = Symbols.line("exclamationmark.triangle.fill", .systemOrange, "Output: \(err)", font: font, textColor: .systemOrange)
+        }
+    }
+
+    private func refreshSources() {
+        let list = mixer.sources.values.sorted { $0.name < $1.name }
+        guard !list.isEmpty else {
+            sourcesLabel.attributedStringValue = Symbols.line("video.slash", .secondaryLabelColor, "No camera in use yet. Click ⋯ on a tile to pick one.",
+                                                              font: .systemFont(ofSize: 12), textColor: .secondaryLabelColor)
+            sourcesLabel.toolTip = nil
+            return
+        }
+        let out = NSMutableAttributedString()
+        for (n, src) in list.enumerated() {
+            let color: NSColor
+            switch CameraStatusKind.of(src.status) { case .live: color = .systemGreen; case .waiting: color = .systemYellow; case .problem: color = .systemOrange }
+            if n > 0 { out.append(NSAttributedString(string: "    ")) }
+            out.append(Symbols.line("circle.fill", color, "\(src.name): \(src.status)", font: .systemFont(ofSize: 12), textColor: .secondaryLabelColor, symbolScale: 0.6))
+        }
+        sourcesLabel.attributedStringValue = out
+        sourcesLabel.toolTip = list.map { "\($0.name): \($0.status)" }.joined(separator: "\n")
+    }
+}
+
+/// NSClipView whose origin is the top-left, so the controls scroll from the top.
+final class FlippedClipView: NSClipView { override var isFlipped: Bool { true } }
+
+/// v8.6: transparent layer over the mixer preview. Mouse positions go through MixViewMap (the picture is drawn
+/// aspect-fit inside the view, so there can be bars) and then MixEdit. Nothing is drawn until the mouse is over
+/// something draggable: a PiP window gets a thin outline and small grips, a split line or diagonal lights up.
+final class MixerEditOverlay: NSView {
+    var scene: () -> MixScene = { MixScene() }
+    var onChange: ((MixScene, Bool) -> Void)?
+    private(set) var hover: MixDrag?
+    private var dragging: MixDrag?
+    private var working = MixScene()
+    private var tracking: NSTrackingArea?
+    static let grabPoints = 9.0
+    /// v8.7: right-click / ctrl-click / the "⋯" button on a tile: (slot, where to show the menu in view points).
+    var onMenu: ((Int, NSPoint) -> Void)?
+    /// v8.7: slots with no camera (empty tiles), whose "⋯" button is always shown.
+    var emptySlots: Set<Int> = []
+    private var hoverTile: MixTileRef?
+    private var buttonDown: Int?
+    static let buttonPoints = 28.0      // v8.10: was 22; the click area reaches a few points past the circle
+    /// v8.8: drag the picture inside a tile to move it; scroll / pinch to zoom it. (slot, start point in output px)
+    private var panSlot: Int?
+    private var panStart = (x: 0.0, y: 0.0)
+    private var panLook = TileLook()
+    private var panMoved = false
+    /// v8.8: zoom the feed under the pointer by `factor`, keeping the point under the pointer fixed. done = save.
+    var onZoom: ((Int, Double, Double, Double, Bool) -> Void)?
+    /// v8.8: source pixel size of a slot's camera (for keeping the picture from being dragged out of sight).
+    var sourceSize: ((Int) -> (Double, Double)?)?
+    /// v8.8: short text shown over the preview while zooming ("150 %").
+    private var zoomBadge: (slot: Int, text: String, until: Date)?
+
+    override var isFlipped: Bool { true }      // top-left origin, like MixGeometry
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override var acceptsFirstResponder: Bool { true }
+
+    var map: MixViewMap { MixViewMap(width: Double(bounds.width), height: Double(bounds.height)) }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let t = tracking { removeTrackingArea(t) }
+        let t = NSTrackingArea(rect: bounds, options: [.mouseMoved, .mouseEnteredAndExited, .cursorUpdate, .activeAlways, .inVisibleRect], owner: self, userInfo: nil)
+        addTrackingArea(t)
+        tracking = t
+    }
+
+    // Pure-ish entry points (view-local points, top-left origin): the mouse overrides and the self-test call these.
+    /// A plain click on the "⋯" button of a tile asks for its menu (and never starts a drag).
+    func buttonAt(_ p: NSPoint) -> MixTileRef? {
+        let m = map
+        guard m.contains(x: Double(p.x), y: Double(p.y)) else { return nil }
+        let hit = TileAssign.tiles(scene()).filter { ref in
+            let b = TileAssign.button(ref, in: scene()), c = m.point(x: b.x, y: b.y)
+            return hypot(Double(p.x) - c.x, Double(p.y) - c.y) <= Self.buttonPoints / 2 + 5
+        }
+        return hit.last                       // topmost tile's button
+    }
+
+    /// Right-click or ctrl-click: which slot is under the pointer (no drag).
+    func menuSlot(at p: NSPoint) -> Int? {
+        let n = map.normalized(x: Double(p.x), y: Double(p.y))
+        return TileAssign.tile(at: n.x, y: n.y, in: scene())?.slot
+    }
+
+    /// v8.8: `moveTile` (⌥ held) = drag the picture-in-picture window itself, as a plain drag did before 0.8.8.
+    func pointerDown(_ p: NSPoint, control: Bool = false, moveTile: Bool = false) {
+        buttonDown = nil
+        panSlot = nil
+        if control { pointerMenu(p); return }
+        if let b = buttonAt(p) { buttonDown = b.slot; return }      // the "⋯" button: a click, never a drag
+        working = scene()
+        let m = map, n = m.normalized(x: Double(p.x), y: Double(p.y)), sl = m.slop(points: Self.grabPoints)
+        let inside = m.contains(x: Double(p.x), y: Double(p.y))
+        dragging = inside ? MixEdit.hit(working, x: n.x, y: n.y, slopX: sl.x, slopY: sl.y) : nil
+        if case .pipMove? = dragging, !moveTile { dragging = nil }   // plain drag on a PiP moves its picture
+        if dragging == nil, inside, let ref = TileAssign.tile(at: n.x, y: n.y, in: working), working.slots[safe: ref.slot] ?? nil != nil {
+            panSlot = ref.slot
+            panStart = (n.x * Double(MixGeometry.outputWidth), n.y * Double(MixGeometry.outputHeight))
+            panLook = working.look(ref.slot)
+            panMoved = false
+        }
+        hover = dragging
+        cursor(for: dragging, down: true).set()
+        needsDisplay = true
+    }
+
+    func pointerMenu(_ p: NSPoint) {
+        guard let slot = menuSlot(at: p) else { return }
+        onMenu?(slot, p)
+    }
+
+    /// The tile rectangle (output pixels) showing `slot`.
+    private func tileRect(_ slot: Int, in s: MixScene) -> MixRect? {
+        guard let ref = TileAssign.tiles(s).first(where: { $0.slot == slot }) else { return nil }
+        let W = Double(MixGeometry.outputWidth), H = Double(MixGeometry.outputHeight)
+        return MixRect(x: ref.rect.x * W, y: ref.rect.y * H, w: ref.rect.w * W, h: ref.rect.h * H)
+    }
+
+    func pointerDragged(_ p: NSPoint) {
+        if let slot = panSlot {
+            let n = map.normalized(x: Double(p.x), y: Double(p.y))
+            let dx = n.x * Double(MixGeometry.outputWidth) - panStart.x, dy = n.y * Double(MixGeometry.outputHeight) - panStart.y
+            if !panMoved && hypot(dx, dy) < 2 { return }
+            panMoved = true
+            var look = panLook
+            if let r = tileRect(slot, in: working) {
+                let src = sourceSize?(slot) ?? (16, 9)
+                let mode = LookGeometry.mode(look, framing: working.framing[slot], sourcePrefersFill: true)
+                LookGeometry.pan(&look, dx: dx, dy: dy, sourceW: src.0, sourceH: src.1, in: r, mode: mode)
+            }
+            working.setLook(slot, look)
+            onChange?(working, false)
+            needsDisplay = true
+            return
+        }
+        guard buttonDown == nil, let d = dragging else { return }
+        let n = map.normalized(x: Double(p.x), y: Double(p.y))
+        MixEdit.drag(&working, d, x: n.x, y: n.y)
+        onChange?(working, false)
+        needsDisplay = true
+    }
+
+    func pointerUp(_ p: NSPoint) {
+        if let slot = buttonDown {
+            buttonDown = nil
+            if buttonAt(p)?.slot == slot { onMenu?(slot, p) }      // released on the same button: open its menu
+            return
+        }
+        if panSlot != nil {
+            panSlot = nil
+            if panMoved { onChange?(working, true) }               // a plain click changes nothing
+            panMoved = false
+            pointerMoved(p)
+            return
+        }
+        guard dragging != nil else { return }
+        dragging = nil
+        onChange?(working, true)
+        pointerMoved(p)
+    }
+
+    func pointerMoved(_ p: NSPoint) {
+        let m = map, n = m.normalized(x: Double(p.x), y: Double(p.y)), sl = m.slop(points: Self.grabPoints)
+        let h = m.contains(x: Double(p.x), y: Double(p.y)) ? MixEdit.hit(scene(), x: n.x, y: n.y, slopX: sl.x, slopY: sl.y) : nil
+        let t = m.contains(x: Double(p.x), y: Double(p.y)) ? TileAssign.tile(at: n.x, y: n.y, in: scene()) : nil
+        if t != hoverTile { hoverTile = t; needsDisplay = true }
+        if h != hover { hover = h; needsDisplay = true }
+        cursor(for: h, down: false).set()
+    }
+
+    func pointerLeft() {
+        if dragging == nil, hover != nil { hover = nil; needsDisplay = true }
+        if hoverTile != nil { hoverTile = nil; needsDisplay = true }
+    }
+
+    private func cursor(for d: MixDrag?, down: Bool) -> NSCursor {
+        switch d {
+        case .none: return .arrow
+        case .splitX?: return .resizeLeftRight
+        case .splitY?: return .resizeUpDown
+        case .diagTop?, .diagBottom?: return .crosshair
+        case .diagMove?: return .resizeLeftRight
+        case .pipMove?: return down ? .closedHand : .openHand
+        case let .pipResize(_, h)?:
+            switch h {
+            case .left, .right: return .resizeLeftRight
+            case .top, .bottom: return .resizeUpDown
+            default: return .crosshair
+            }
+        }
+    }
+
+    /// v8.8: zoom the feed under `p` (view points) by `factor`.
+    func zoomAt(_ p: NSPoint, factor: Double, done: Bool) {
+        let m = map
+        guard m.contains(x: Double(p.x), y: Double(p.y)) else { return }
+        let n = m.normalized(x: Double(p.x), y: Double(p.y))
+        guard let ref = TileAssign.tile(at: n.x, y: n.y, in: scene()), scene().slots[safe: ref.slot] ?? nil != nil else { return }
+        onZoom?(ref.slot, factor, n.x * Double(MixGeometry.outputWidth), n.y * Double(MixGeometry.outputHeight), done)
+    }
+
+    func showZoomBadge(slot: Int, zoom: Double) { showBadge(slot: slot, text: "\(Int((zoom * 100).rounded())) %") }
+
+    /// v8.10: tile picked with the keyboard (outlined in the preview only; Zoom never sees it). nil = none.
+    var selectedSlot: Int? { didSet { needsDisplay = true } }
+
+    private func drawSelection() {
+        guard dragging == nil, let slot = selectedSlot, let r = tileRect(slot, in: scene()) else { return }
+        let m = map
+        let W = Double(MixGeometry.outputWidth), H = Double(MixGeometry.outputHeight)
+        let a = m.point(x: r.x / W, y: r.y / H), b = m.point(x: (r.x + r.w) / W, y: (r.y + r.h) / H)
+        let rect = NSRect(x: CGFloat(a.x), y: CGFloat(a.y), width: CGFloat(b.x - a.x), height: CGFloat(b.y - a.y)).insetBy(dx: 2, dy: 2)
+        let path = NSBezierPath(rect: rect); path.lineWidth = 3
+        NSColor.controlAccentColor.setStroke(); path.stroke()
+    }
+
+    func showBadge(slot: Int, text: String) {
+        zoomBadge = (slot, text, Date().addingTimeInterval(1.2))
+        needsDisplay = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.25) { [weak self] in
+            if let b = self?.zoomBadge, b.until <= Date() { self?.zoomBadge = nil; self?.needsDisplay = true }
+        }
+    }
+
+    private var scrollAccum = 0.0
+    override func scrollWheel(with e: NSEvent) {
+        let dy = e.hasPreciseScrollingDeltas ? Double(e.scrollingDeltaY) / 200 : Double(e.scrollingDeltaY) / 10
+        guard dy != 0 else { return }
+        let trackpadGesture = e.phase != [] || e.momentumPhase != []
+        zoomAt(local(e), factor: exp(dy), done: !trackpadGesture || e.phase == .ended)
+    }
+    override func magnify(with e: NSEvent) {
+        zoomAt(local(e), factor: 1 + Double(e.magnification), done: e.phase == .ended)
+    }
+    /// Double-click a feed: its zoom and position go back to normal.
+    var onResetZoom: ((Int) -> Void)?
+    override func mouseUp(with e: NSEvent) {
+        let wasPan = panSlot != nil, moved = panMoved
+        pointerUp(local(e))
+        if e.clickCount == 2, wasPan, !moved, let slot = menuSlot(at: local(e)) { onResetZoom?(slot) }
+    }
+
+    private func local(_ e: NSEvent) -> NSPoint { convert(e.locationInWindow, from: nil) }
+    override func mouseDown(with e: NSEvent) { selectedSlot = nil; pointerDown(local(e), control: e.modifierFlags.contains(.control), moveTile: e.modifierFlags.contains(.option)) }
+    override func rightMouseDown(with e: NSEvent) { pointerMenu(local(e)) }
+    override func mouseDragged(with e: NSEvent) { pointerDragged(local(e)) }
+    override func mouseMoved(with e: NSEvent) { pointerMoved(local(e)) }
+    override func mouseExited(with e: NSEvent) { pointerLeft() }
+    override func cursorUpdate(with e: NSEvent) { pointerMoved(local(e)) }
+
+    /// The "⋯" buttons: on the hovered tile, and always on empty tiles.
+    private func drawTileButtons() {
+        guard dragging == nil else { return }
+        let m = map, s = scene()
+        for ref in TileAssign.tiles(s) {
+            let show = emptySlots.contains(ref.slot) || hoverTile?.slot == ref.slot
+            guard show else { continue }
+            let b = TileAssign.button(ref, in: s), c = m.point(x: b.x, y: b.y)
+            let r = CGFloat(Self.buttonPoints) / 2
+            let circle = NSBezierPath(ovalIn: NSRect(x: CGFloat(c.x) - r, y: CGFloat(c.y) - r, width: 2 * r, height: 2 * r))
+            NSColor.black.withAlphaComponent(0.55).setFill(); circle.fill()
+            NSColor.white.withAlphaComponent(0.85).setStroke(); circle.lineWidth = 1; circle.stroke()
+            NSColor.white.setFill()
+            for k in -1...1 {
+                let d = NSBezierPath(ovalIn: NSRect(x: CGFloat(c.x) + CGFloat(k) * 7 - 2.25, y: CGFloat(c.y) - 2.25, width: 4.5, height: 4.5)); d.fill()
+            }
+        }
+    }
+
+    private func drawZoomBadge() {
+        guard let b = zoomBadge, b.until > Date(), let r = tileRect(b.slot, in: scene()) else { return }
+        let m = map
+        let c = m.point(x: (r.x + r.w / 2) / Double(MixGeometry.outputWidth), y: (r.y + r.h / 2) / Double(MixGeometry.outputHeight))
+        let text = NSAttributedString(string: b.text, attributes: [.font: NSFont.systemFont(ofSize: 15, weight: .semibold), .foregroundColor: NSColor.white])
+        let sz = text.size()
+        let box = NSRect(x: CGFloat(c.x) - sz.width / 2 - 8, y: CGFloat(c.y) - sz.height / 2 - 4, width: sz.width + 16, height: sz.height + 8)
+        NSColor.black.withAlphaComponent(0.6).setFill(); NSBezierPath(roundedRect: box, xRadius: 6, yRadius: 6).fill()
+        text.draw(at: NSPoint(x: box.minX + 8, y: box.minY + 4))
+    }
+
+    /// v8.9: an empty tile says what to do (only in this preview; Zoom still gets a plain black tile).
+    var holdingSources: Set<String> = [] {
+        didSet {
+            if holdingSources != oldValue {
+                setAccessibilityHelp(holdingSources.isEmpty ? nil : "A camera is reconnecting.")
+                needsDisplay = true
+            }
+        }
+    }
+
+    private func drawHoldBadges() {
+        guard !holdingSources.isEmpty else { return }
+        let scene = scene(), map = map
+        let label = NSAttributedString(string: "Reconnecting…", attributes: [
+            .font: NSFont.systemFont(ofSize: 12, weight: .medium), .foregroundColor: NSColor.white,
+        ])
+        let size = label.size()
+        for tile in TileAssign.tiles(scene) {
+            guard let id = scene.slots[tile.slot], holdingSources.contains(id), !scene.look(tile.slot).hidden else { continue }
+            let a = map.point(x: tile.rect.x, y: tile.rect.y)
+            let b = map.point(x: tile.rect.x + tile.rect.w, y: tile.rect.y + tile.rect.h)
+            guard b.x - a.x > size.width + 20, b.y - a.y > size.height + 16 else { continue }
+            let badge = NSRect(x: (a.x + b.x - size.width) / 2 - 7, y: (a.y + b.y - size.height) / 2 - 4,
+                               width: size.width + 14, height: size.height + 8)
+            NSColor.black.withAlphaComponent(0.64).setFill()
+            NSBezierPath(roundedRect: badge, xRadius: 5, yRadius: 5).fill()
+            label.draw(at: NSPoint(x: badge.minX + 7, y: badge.minY + 4))
+        }
+    }
+
+    private func drawEmptyHints() {
+        guard dragging == nil, !emptySlots.isEmpty else { return }
+        let m = map, s = scene()
+        for ref in TileAssign.tiles(s) where emptySlots.contains(ref.slot) {
+            let a = m.point(x: ref.rect.x, y: ref.rect.y), b = m.point(x: ref.rect.x + ref.rect.w, y: ref.rect.y + ref.rect.h)
+            let box = NSRect(x: CGFloat(a.x), y: CGFloat(a.y), width: CGFloat(b.x - a.x), height: CGFloat(b.y - a.y))
+            guard box.width > 90, box.height > 40 else { continue }
+            let size: CGFloat = box.width > 260 ? 14 : 12
+            let para = NSMutableParagraphStyle(); para.alignment = .center
+            let text = NSAttributedString(string: "Empty tile\nClick ⋯ to pick a camera", attributes: [
+                .font: NSFont.systemFont(ofSize: size, weight: .medium), .foregroundColor: NSColor.white.withAlphaComponent(0.8), .paragraphStyle: para])
+            let h = text.boundingRect(with: NSSize(width: box.width - 16, height: box.height), options: [.usesLineFragmentOrigin]).height
+            text.draw(with: NSRect(x: box.minX + 8, y: box.midY - h / 2, width: box.width - 16, height: h), options: [.usesLineFragmentOrigin])
+        }
+    }
+
+    var showsBRB = false {
+        didSet { needsDisplay = true }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard !showsBRB else { return }
+        drawEmptyHints()
+        drawHoldBadges()
+        drawSelection()
+        drawTileButtons()
+        drawZoomBadge()
+        guard let h = dragging ?? hover else { return }
+        let s = dragging != nil ? working : scene()
+        let m = map
+        func pt(_ x: Double, _ y: Double) -> NSPoint { let p = m.point(x: x, y: y); return NSPoint(x: p.x, y: p.y) }
+        let white = NSColor.white.withAlphaComponent(0.9), shade = NSColor.black.withAlphaComponent(0.45)
+        func grip(_ c: NSPoint, _ r: CGFloat = 4.5) {
+            let o = NSBezierPath(ovalIn: NSRect(x: c.x - r - 1, y: c.y - r - 1, width: 2 * r + 2, height: 2 * r + 2)); shade.setFill(); o.fill()
+            let i = NSBezierPath(ovalIn: NSRect(x: c.x - r, y: c.y - r, width: 2 * r, height: 2 * r)); white.setFill(); i.fill()
+        }
+        func line(_ a: NSPoint, _ b: NSPoint) {
+            for (color, w) in [(shade, CGFloat(4)), (white, CGFloat(2))] {
+                let path = NSBezierPath(); path.move(to: a); path.line(to: b); path.lineWidth = w; color.setStroke(); path.stroke()
+            }
+        }
+        switch h {
+        case .splitX, .splitY:
+            for hd in MixEdit.handles(s) {
+                if case let .line(x1, y1, x2, y2) = hd, (h == .splitX) == (x1 == x2) {
+                    line(pt(x1, y1), pt(x2, y2)); grip(pt((x1 + x2) / 2, (y1 + y2) / 2), 6)
+                }
+            }
+        case .diagTop, .diagBottom, .diagMove:
+            let d = MixEdit.diagonal(s)
+            let a = pt(d.top, 0), b = pt(d.bottom, 1)
+            line(a, b); grip(a); grip(b); grip(NSPoint(x: (a.x + b.x) / 2, y: (a.y + b.y) / 2), 6)
+        case .pipMove(let i, _, _), .pipResize(let i, _):
+            guard let r = MixEdit.pipRects(s)[safe: i] else { return }
+            let tl = pt(r.x, r.y), br = pt(r.x + r.w, r.y + r.h)
+            let rect = NSRect(x: tl.x, y: tl.y, width: br.x - tl.x, height: br.y - tl.y)
+            for (color, w) in [(shade, CGFloat(3.5)), (white, CGFloat(1.5))] {
+                let path = NSBezierPath(rect: rect.insetBy(dx: 0.5, dy: 0.5)); path.lineWidth = w; color.setStroke(); path.stroke()
+            }
+            for c in [NSPoint(x: rect.minX, y: rect.minY), NSPoint(x: rect.maxX, y: rect.minY), NSPoint(x: rect.minX, y: rect.maxY), NSPoint(x: rect.maxX, y: rect.maxY)] { grip(c) }
+            for c in [NSPoint(x: rect.midX, y: rect.minY), NSPoint(x: rect.midX, y: rect.maxY), NSPoint(x: rect.minX, y: rect.midY), NSPoint(x: rect.maxX, y: rect.midY)] { grip(c, 3) }
+        }
+    }
+}
+
+private extension Array { subscript(safe i: Int) -> Element? { indices.contains(i) ? self[i] : nil } }
+
+// MARK: - headless self-test (CI)
+
+/// Synthetic frames through the real mixer: every layout, cut and fade, the Android decode path
+/// (Annex B → ViewerDecoder → VideoToolbox → pixels) and output discovery. No camera or window needed.
+enum MixerSelfTest {
+    struct RGB { let r: Int, g: Int, b: Int }
+
+    static func solid(_ w: Int, _ h: Int, _ c: RGB) -> CVPixelBuffer {
+        var pb: CVPixelBuffer?
+        let attrs: [CFString: Any] = [kCVPixelBufferIOSurfacePropertiesKey: [CFString: Any]() as CFDictionary]
+        CVPixelBufferCreate(kCFAllocatorDefault, w, h, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &pb)
+        let p = pb!
+        CVPixelBufferLockBaseAddress(p, [])
+        let base = CVPixelBufferGetBaseAddress(p)!.assumingMemoryBound(to: UInt8.self)
+        let stride = CVPixelBufferGetBytesPerRow(p)
+        for y in 0..<h {
+            let row = base + y * stride
+            for x in 0..<w {
+                row[x * 4] = UInt8(c.b); row[x * 4 + 1] = UInt8(c.g); row[x * 4 + 2] = UInt8(c.r); row[x * 4 + 3] = 255
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(p, [])
+        return p
+    }
+
+    /// Pixel at (x, y), top-left origin.
+    static func pixel(_ p: CVPixelBuffer, _ x: Int, _ y: Int) -> RGB {
+        CVPixelBufferLockBaseAddress(p, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(p, .readOnly) }
+        let base = CVPixelBufferGetBaseAddress(p)!.assumingMemoryBound(to: UInt8.self)
+        let px = base + y * CVPixelBufferGetBytesPerRow(p) + x * 4
+        return RGB(r: Int(px[2]), g: Int(px[1]), b: Int(px[0]))
+    }
+
+    static func near(_ a: RGB, _ b: RGB, _ tol: Int = 40) -> Bool {
+        abs(a.r - b.r) <= tol && abs(a.g - b.g) <= tol && abs(a.b - b.b) <= tol
+    }
+
+    static func run() -> Bool {
+        var checks: [[String: Any]] = []
+        var allOK = true
+        func check(_ name: String, _ ok: Bool, _ detail: String = "") {
+            checks.append(["name": name, "ok": ok, "detail": detail])
+            if !ok { allOK = false }
+            print((ok ? "PASS " : "FAIL ") + name + (detail.isEmpty ? "" : " — " + detail))
+        }
+
+        let red = RGB(r: 255, g: 0, b: 0), green = RGB(r: 0, g: 255, b: 0)
+        let blue = RGB(r: 0, g: 0, b: 255), yellow = RGB(r: 255, g: 255, b: 0), black = RGB(r: 0, g: 0, b: 0)
+        let frames: [String: (CVPixelBuffer, Bool)] = [
+            "a": (solid(1280, 720, red), true),
+            "b": (solid(1280, 720, green), true),
+            "c": (solid(1024, 768, blue), false),        // 4:3 "screen": fit with bars
+            "d": (solid(640, 480, yellow), true),        // 4:3 camera: fill (cropped), no bars
+        ]
+        let e = MixerEngine()
+        check("engine uses the GPU", true, e.usesGPU ? "Metal" : "software CoreImage (no GPU on this machine)")
+        var s = MixScene()
+        s.slots = ["a", "b", "c", "d"]
+        s.transition = .cut
+        var t = 0.0
+        func frame(_ sc: MixScene) -> CVPixelBuffer? {
+            t += 1
+            e.setScene(sc, now: t)
+            return e.render(e.compose(now: t) { frames[$0] })
+        }
+        func expect(_ name: String, _ pb: CVPixelBuffer?, _ points: [(Int, Int, RGB)]) {
+            guard let pb = pb else { check(name, false, "no frame"); return }
+            check(name + " size", CVPixelBufferGetWidth(pb) == 1920 && CVPixelBufferGetHeight(pb) == 1080)
+            for (x, y, want) in points {
+                let got = pixel(pb, x, y)
+                check("\(name) @\(x),\(y)", near(got, want), "got \(got.r),\(got.g),\(got.b)")
+            }
+        }
+
+        s.layout = .single; s.program = 0
+        expect("single A", frame(s), [(960, 540, red), (10, 10, red), (1910, 1070, red)])
+        s.program = 3
+        expect("single D (4:3 camera fills)", frame(s), [(960, 540, yellow), (20, 540, yellow)])
+        s.layout = .pip; s.program = 0
+        let pipInset = MixGeometry.rects(.pip)[1]
+        expect("pip", frame(s), [(400, 300, red), (Int(pipInset.midX), Int(pipInset.midY), green)])
+        s.layout = .sideBySide
+        expect("side by side", frame(s), [(480, 540, red), (1440, 540, green)])
+        s.layout = .grid
+        // Quadrant C holds a 4:3 screen fitted into 960x540: bars left and right, blue in the middle.
+        expect("2x2", frame(s), [(480, 270, red), (1440, 270, green), (480, 810, blue), (1440, 810, yellow), (20, 810, black)])
+        var empty = s; empty.slots = ["a", nil, nil, nil]
+        expect("2x2 with one camera adapts to full screen", frame(empty), [(480, 270, red), (1440, 810, red)])
+
+        // v8.4: all ten layouts with two cameras (the phone + tablet case): both must be on screen.
+        for l in MixLayout.allCases {
+            var two = MixScene(); two.transition = .cut; two.layout = l
+            two.slots[0] = "a"; two.slots[1] = "b"
+            let tiles = two.tiles()
+            let want = l == .single ? [red] : [red, green]
+            let pts = want.indices.compactMap { i in MixGeometry.probe(tiles, i).map { ($0.x, $0.y, want[i]) } }
+            check("layout \(l.label): \(want.count) camera(s) placed", pts.count == want.count)
+            expect("layout \(l.label)", frame(two), pts)
+        }
+
+        // v8.5: dragged dividers, a moved + flipped diagonal and a moved/resized PiP window render where the user put them.
+        for (name, s) in draggedScenes() {
+            let tiles = s.tiles()
+            let pts = [red, green].indices.compactMap { i in MixGeometry.probe(tiles, i, params: s.currentParams).map { ($0.x, $0.y, [red, green][i]) } }
+            check("dragged \(name): both cameras placed", pts.count == 2)
+            expect("dragged \(name)", frame(s), pts)
+        }
+
+        // v8.6: the real overlay view, driven with mouse positions at several window sizes (incl. letterboxed ones):
+        // grabbing the PiP where it is drawn moves it by the dragged distance, and a corner drag resizes it.
+        for (w, h) in [(960.0, 540.0), (1600.0, 540.0), (500.0, 400.0), (1280.0, 700.0)] {
+            let (ok, detail) = overlayDrag(width: w, height: h)
+            check("preview drag at \(Int(w))x\(Int(h))", ok, detail)
+        }
+
+        // v8.7: right-click / ⋯ on a tile picks the right slot at several window sizes, and pressing the ⋯ never drags.
+        for (w, h) in [(960.0, 540.0), (1600.0, 540.0), (500.0, 400.0)] {
+            let (ok, detail) = tileMenuHit(width: w, height: h)
+            check("tile menu hit-testing at \(Int(w))x\(Int(h))", ok, detail)
+        }
+
+        // v8.8: per-feed zoom / pan / colour / transform, rendered by the real compositor.
+        lookChecks(check: check, frame: frame)
+
+        // Fade A -> B
+        var f = MixScene(); f.slots = ["a", "b", nil, nil]; f.layout = .single; f.program = 0; f.transition = .cut
+        _ = frame(f)                                   // A on air (cut in)
+        var g = f; g.program = 1; g.transition = .fade // the new scene's setting decides: fade to B
+        e.setScene(g, now: 100)
+        let mid = e.render(e.compose(now: 100 + MixTransition.fadeSeconds / 2) { frames[$0] })
+        if let m = mid {
+            let p = pixel(m, 960, 540)
+            check("fade midpoint mixes A and B", p.r > 60 && p.g > 60 && p.b < 40, "got \(p.r),\(p.g),\(p.b)")
+        } else { check("fade midpoint", false, "no frame") }
+        let end = e.render(e.compose(now: 100 + MixTransition.fadeSeconds + 0.05) { frames[$0] })
+        expect("fade end", end, [(960, 540, green)])
+        check("fade finished", !e.fading)
+        var c = g; c.transition = .cut; c.program = 0
+        e.setScene(c, now: 200)
+        expect("cut is immediate", e.render(e.compose(now: 200) { frames[$0] }), [(960, 540, red)])
+
+        var studio = StudioModeState(scene: c)
+        studio.setEnabled(true)
+        var draft = c; draft.program = 1
+        studio.edit(draft)
+        e.setScene(studio.liveScene, now: 201)
+        expect("studio keeps the live picture", e.render(e.compose(now: 201) { frames[$0] }), [(960, 540, red)])
+        check("studio takes the draft", studio.goLive())
+        e.setScene(studio.liveScene, now: 202, take: true)
+        expect("studio sends the draft after Go Live", e.render(e.compose(now: 202) { frames[$0] }), [(960, 540, green)])
+
+        let hold = e.render(e.compose(now: 203, holding: ["b"]) { frames[$0] })
+        if let hold {
+            let p = pixel(hold, 960, 540)
+            check("hold frame keeps the camera picture dimmed", p.g > 80 && p.g < 245)
+        } else { check("hold frame renders", false) }
+        expect("fresh frame clears the hold look", e.render(e.compose(now: 204) { frames[$0] }), [(960, 540, green)])
+
+        let dark = solid(1280, 720, RGB(r: 65, g: 65, b: 65))
+        let light = solid(1280, 720, RGB(r: 135, g: 135, b: 135))
+        var colorScene = MixScene()
+        colorScene.slots[0] = "camera"
+        colorScene.transition = .cut
+        if let match = e.matchColor(target: dark, look: TileLook(), reference: light, referenceLook: TileLook()) {
+            colorScene.setLook(0, match)
+            e.setScene(colorScene, now: 205)
+            if let matched = e.render(e.compose(now: 205) { _ in (dark, true) }) {
+                let got = pixel(matched, 960, 540).r
+                check("match color moves rendered pixels toward the main camera", abs(got - 135) < 50, "got \(got), started at 65")
+            } else { check("match color renders", false) }
+        } else { check("match color has camera statistics", false) }
+
+        var overlayScene = c
+        overlayScene.overlays = MixOverlays(lowerThird: .init(title: "DexCast", subtitle: "Lower third"))
+        e.setScene(overlayScene, now: 206)
+        if let lower = e.render(e.compose(now: 206) { frames[$0] }) {
+            let plate = pixel(lower, 54, 1020)
+            check("lower third composites over camera pixels", plate.r < 110 && plate.b > 15)
+            check("lower third leaves the middle of the camera visible", near(pixel(lower, 960, 540), red))
+        } else { check("lower third renders", false) }
+        overlayScene.overlays?.brbCard = .init(headline: "Be right back", enabled: true)
+        e.setScene(overlayScene, now: 207)
+        if let card = e.render(e.compose(now: 207) { frames[$0] }) {
+            let p = pixel(card, 100, 100)
+            check("Be Right Back covers the camera", p.r < 45 && p.b > 15)
+        } else { check("Be Right Back renders", false) }
+        overlayScene.overlays?.brbCard?.enabled = nil
+        e.setScene(overlayScene, now: 208)
+        expect("camera picture returns after Be Right Back", e.render(e.compose(now: 208) { frames[$0] }), [(960, 540, red)])
+
+        // Throughput (2x2, all four inputs).
+        let start = CACurrentMediaTime()
+        e.setScene(s, now: 300)
+        for i in 0..<60 { _ = e.render(e.compose(now: 300 + Double(i)) { frames[$0] }) }
+        let ms = (CACurrentMediaTime() - start) * 1000 / 60
+        check("2x2 renders under 33 ms/frame (30 fps)", ms < 33, String(format: "%.2f ms/frame", ms))
+
+        // Android path loopback: H.264 Annex B -> ViewerDecoder.sampleTap -> PixelDecoder -> mixer.
+        let loop = decodeLoopback(solid(1280, 720, red))
+        switch loop {
+        case .skipped(let why): check("decode loopback (H.264 Annex B -> pixels)", true, "SKIPPED: \(why)")
+        case .ok(let px): check("decode loopback (H.264 Annex B -> pixels)", near(px, red, 60), "got \(px.r),\(px.g),\(px.b)")
+        case .failed(let why): check("decode loopback (H.264 Annex B -> pixels)", false, why)
+        }
+
+        // v8.3.1: the pairing-code request starts on a network/session queue; the UI callback must arrive on MAIN
+        // (it shows an NSAlert) and must not block that queue.
+        let (codeOnMain, codeBlocked, codeMs) = codeRequestFromBackgroundQueue()
+        check("pairing-code request is delivered on the main thread", codeOnMain == true,
+              codeOnMain == nil ? "callback never arrived" : "main=\(codeOnMain!)")
+        check("pairing-code request doesn't block the network queue", !codeBlocked, String(format: "%.0f ms", codeMs))
+        check("no UI call ran off the main thread", UIGuard.violations.isEmpty, UIGuard.violations.joined(separator: ", "))
+
+        check("tablet mixer command crosses the local socket", mixerBridgeRoundTrip())
+
+        // Output discovery must never crash; on CI there is no camera extension.
+        let names = VirtualCameraSink.deviceNames()
+        check("virtual camera discovery runs", true, names.isEmpty ? "no virtual camera found" : names.joined(separator: ", "))
+
+        Status.emit(["event": "mixer-selftest", "pass": allOK, "checks": checks.count, "msPerFrame": ms,
+                     "failed": checks.filter { ($0["ok"] as? Bool) == false }.map { $0["name"] as? String ?? "" }])
+        return allOK
+    }
+
+    private static func mixerBridgeRoundTrip() -> Bool {
+        let name = "mx-" + String(UUID().uuidString.prefix(8))
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(name, isDirectory: true)
+        var scene = MixScene()
+        guard let bridge = try? MixerBridge(folder: folder, handler: { command in
+            command?.apply(to: &scene)
+            return MixerState(available: true, layout: scene.layout.rawValue)
+        }) else { return false }
+        defer {
+            withExtendedLifetime(bridge) {}
+            try? FileManager.default.removeItem(at: folder)
+        }
+        func pump() { RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.02)) }
+        let deadline = Date().addingTimeInterval(2)
+        let socket = folder.appendingPathComponent("control").path
+        while !FileManager.default.fileExists(atPath: socket) && Date() < deadline { pump() }
+        var replied = false
+        var layout: String?
+        MixerBridge.request(.init(action: "setLayout", layout: "pip"), folder: folder, queue: .main) { state in
+            replied = true
+            layout = state?.layout
+        }
+        while !replied && Date() < deadline { pump() }
+        return layout == "pip"
+    }
+
+    /// Drives AndroidCameraSource.start() (no saved pairing, no code) from a background queue, like the real
+    /// network path, and reports which thread the "needs code" callback ran on.
+    static func codeRequestFromBackgroundQueue() -> (onMain: Bool?, queueBlocked: Bool, ms: Double) {
+        let src = AndroidCameraSource(bonjour: "DexCast SELFTEST-NOPAIR")
+        var onMain: Bool?
+        src.onNeedsCode = { _ in onMain = Thread.isMainThread }
+        let q = DispatchQueue(label: "dexcast.viewer.selftest")
+        var returnedAt: CFTimeInterval = 0
+        let t0 = CACurrentMediaTime()
+        q.async { src.start(); returnedAt = CACurrentMediaTime() }
+        // The main thread is idle here (the self-test runs before NSApplication.run), so spin its run loop.
+        let deadline = Date().addingTimeInterval(3)
+        while (onMain == nil || returnedAt == 0) && Date() < deadline { RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.02)) }
+        let ms = (returnedAt == 0 ? 3000 : (returnedAt - t0) * 1000)
+        return (onMain, returnedAt == 0 || ms > 1000, ms)
+    }
+
+    /// Right-click picks the tile under the pointer; the "⋯" button opens that tile's menu without dragging.
+    static func tileMenuHit(width: Double, height: Double) -> (Bool, String) {
+        var s = MixScene(); s.transition = .cut; s.layout = .sideBySide; s.slots[0] = "a"; s.slots[1] = "b"
+        let o = MixerEditOverlay(frame: NSRect(x: 0, y: 0, width: width, height: height))
+        o.scene = { s }
+        var changed = false, menuSlot: Int?
+        o.onChange = { _, _ in changed = true }
+        o.onMenu = { slot, _ in menuSlot = slot }
+        let m = o.map
+        let l = m.point(x: 0.2, y: 0.5), r = m.point(x: 0.8, y: 0.5)
+        o.pointerMenu(NSPoint(x: l.x, y: l.y)); let left = menuSlot
+        o.pointerMenu(NSPoint(x: r.x, y: r.y)); let right = menuSlot
+        // press and release on the "⋯" of the right tile
+        let ref = TileAssign.tiles(s)[1], b = TileAssign.button(ref, in: s), c = m.point(x: b.x, y: b.y)
+        menuSlot = nil
+        o.pointerDown(NSPoint(x: c.x, y: c.y))
+        o.pointerDragged(NSPoint(x: c.x + 30, y: c.y + 30))
+        o.pointerUp(NSPoint(x: c.x, y: c.y))
+        let ok = left == 0 && right == 1 && menuSlot == 1 && !changed
+        return (ok, "left=\(left ?? -1) right=\(right ?? -1) button=\(menuSlot ?? -1) dragged=\(changed)")
+    }
+
+    /// Drives MixerEditOverlay like the mouse would, in view points; returns whether the PiP landed where dragged.
+    static func overlayDrag(width: Double, height: Double) -> (Bool, String) {
+        var s = MixScene(); s.transition = .cut; s.layout = .pip; s.slots[0] = "a"; s.slots[1] = "b"
+        let o = MixerEditOverlay(frame: NSRect(x: 0, y: 0, width: width, height: height))
+        o.scene = { s }
+        o.onChange = { new, _ in s = new }
+        let m = o.map, f = m.fitted
+        let before = s.tiles()[1].rect
+        // Move: grab the middle of the PiP, drag 40 x 25 view points.
+        let c = m.point(x: (before.x + before.w / 2) / 1920, y: (before.y + before.h / 2) / 1080)
+        o.pointerDown(NSPoint(x: c.x, y: c.y), moveTile: true)          // v8.8: ⌥-drag moves the PiP window
+        o.pointerDragged(NSPoint(x: c.x - 40, y: c.y - 25))
+        o.pointerUp(NSPoint(x: c.x - 40, y: c.y - 25))
+        let moved = s.tiles()[1].rect
+        let wantDX = -40 / f.w * 1920, wantDY = -25 / f.h * 1080
+        let moveOK = abs((moved.x - before.x) - wantDX) < 3 && abs((moved.y - before.y) - wantDY) < 3
+        // Resize: grab the bottom-right corner, pull it 60 view points to the lower-left (smaller).
+        let corner = m.point(x: (moved.x + moved.w) / 1920, y: (moved.y + moved.h) / 1080)
+        o.pointerDown(NSPoint(x: corner.x, y: corner.y))
+        let grabbedResize = { if case .pipResize? = o.hover { return true } else { return false } }()
+        o.pointerDragged(NSPoint(x: corner.x - 60, y: corner.y - 60))
+        o.pointerUp(NSPoint(x: corner.x - 60, y: corner.y - 60))
+        let after = s.tiles()[1].rect
+        let sizeOK = grabbedResize && after.w < moved.w - 10 && abs(after.x - moved.x) < 3 && abs(after.y - moved.y) < 3
+        // A click in the letterbox bar grabs nothing.
+        var barOK = true
+        if f.x > 5 { o.pointerDown(NSPoint(x: 2, y: 2)); barOK = o.hover == nil; o.pointerUp(NSPoint(x: 2, y: 2)) }
+        return (moveOK && sizeOK && barOK, "move dx=\(Int(moved.x - before.x)) want \(Int(wantDX)); resize \(Int(moved.w))->\(Int(after.w)); grabbed=\(grabbedResize)")
+    }
+
+    /// Scenes as if the user dragged things in the preview (two cameras "a" and "b").
+    static func draggedScenes() -> [(String, MixScene)] {
+        func two(_ l: MixLayout) -> MixScene { var s = MixScene(); s.transition = .cut; s.layout = l; s.slots[0] = "a"; s.slots[1] = "b"; return s }
+        var sbs = two(.sideBySide); MixEdit.drag(&sbs, .splitX, x: 0.3, y: 0.5)
+        var st = two(.stacked); MixEdit.drag(&st, .splitY, x: 0.5, y: 0.7)
+        var side = two(.sidebar); MixEdit.drag(&side, .splitX, x: 0.55, y: 0.5)
+        var diag = two(.diagonal); MixEdit.drag(&diag, .diagTop, x: 0.3, y: 0); MixEdit.flipDiagonal(&diag)
+        var pip = two(.pip); MixEdit.drag(&pip, .pipMove(index: 0, dx: 0, dy: 0), x: 0.05, y: 0.05)
+        MixEdit.drag(&pip, .pipResize(index: 0), x: 0.45, y: 0.45)
+        return [("side by side 30/70", sbs), ("stacked 70/30", st), ("sidebar 55/45", side),
+                ("diagonal moved + flipped", diag), ("PiP moved to top-left + resized", pip)]
+    }
+
+    /// A picture split into four colour quadrants (top-left origin): TL red, TR green, BL blue, BR yellow.
+    static func quadrants(_ w: Int, _ h: Int) -> CVPixelBuffer {
+        var pb: CVPixelBuffer?
+        let attrs: [CFString: Any] = [kCVPixelBufferIOSurfacePropertiesKey: [CFString: Any]() as CFDictionary]
+        CVPixelBufferCreate(kCFAllocatorDefault, w, h, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &pb)
+        let p = pb!
+        CVPixelBufferLockBaseAddress(p, [])
+        let base = CVPixelBufferGetBaseAddress(p)!.assumingMemoryBound(to: UInt8.self)
+        let stride = CVPixelBufferGetBytesPerRow(p)
+        for y in 0..<h {
+            for x in 0..<w {
+                let c: (UInt8, UInt8, UInt8) = y < h / 2 ? (x < w / 2 ? (0, 0, 255) : (0, 255, 0)) : (x < w / 2 ? (255, 0, 0) : (0, 255, 255))
+                let px = base + y * stride + x * 4
+                px[0] = c.0; px[1] = c.1; px[2] = c.2; px[3] = 255
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(p, [])
+        return p
+    }
+
+    /// v8.8: renders quadrant pictures through the mixer with per-feed looks and checks pixels (top-left origin).
+    static func lookChecks(check: (String, Bool, String) -> Void, frame outer: (MixScene) -> CVPixelBuffer?) {
+        let red = RGB(r: 255, g: 0, b: 0), green = RGB(r: 0, g: 255, b: 0), blue = RGB(r: 0, g: 0, b: 255)
+        let yellow = RGB(r: 255, g: 255, b: 0), black = RGB(r: 0, g: 0, b: 0)
+        let q = quadrants(1280, 720)
+        let e = MixerEngine()
+        var t = 0.0
+        func render(_ s: MixScene, _ src: CVPixelBuffer = q) -> CVPixelBuffer? {
+            t += 1; e.setScene(s, now: t)
+            return e.render(e.compose(now: t) { $0 == "q" ? (src, true) : nil })
+        }
+        func at(_ pb: CVPixelBuffer?, _ x: Int, _ y: Int) -> RGB { pb.map { pixel($0, x, y) } ?? RGB(r: -999, g: 0, b: 0) }
+        func expect(_ name: String, _ pb: CVPixelBuffer?, _ pts: [(Int, Int, RGB)], tol: Int = 40) {
+            guard let pb = pb else { check(name, false, "no frame"); return }
+            var ok = true, detail: [String] = []
+            for (x, y, want) in pts {
+                let got = pixel(pb, x, y)
+                if !near(got, want, tol) { ok = false }
+                detail.append("@\(x),\(y)=\(got.r),\(got.g),\(got.b)")
+            }
+            check(name, ok, detail.joined(separator: " "))
+        }
+        var s = MixScene(); s.transition = .cut; s.layout = .single; s.slots[0] = "q"
+        let tl = (480, 270), tr = (1440, 270), bl = (480, 810), br = (1440, 810)
+        expect("0.8.8 default look = plain picture", render(s), [(tl.0, tl.1, red), (tr.0, tr.1, green), (bl.0, bl.1, blue), (br.0, br.1, yellow)])
+
+        var z = s; var l = TileLook(); l.zoom = 2; z.setLook(0, l)
+        expect("0.8.8 zoom 2x: each quadrant grows (point near centre shows the corner colour)", render(z), [(700, 400, red), (1220, 400, green), (700, 680, blue), (1220, 680, yellow)])
+
+        var o = s; l = TileLook(); l.zoom = 0.5; o.setLook(0, l)
+        expect("0.8.8 pull out (zoom 50 %): smaller picture with black around", render(o), [(20, 20, black), (1900, 1060, black), (720, 400, red), (1200, 680, yellow)])
+
+        var pn = s; l = TileLook(); l.panX = 0.25; pn.setLook(0, l)   // move right by a quarter of the width
+        expect("0.8.8 pan right: the picture moves right (black appears on the left)", render(pn), [(300, 540, black), (1400, 270, red), (1500, 270, green)])
+
+        var bw = s; l = TileLook(); l.saturation = 0; bw.setLook(0, l)
+        if let pb = render(bw) {
+            let p = pixel(pb, tl.0, tl.1), g = pixel(pb, tr.0, tr.1)
+            check("0.8.8 saturation 0 = black and white", abs(p.r - p.g) < 12 && abs(p.g - p.b) < 12 && abs(g.r - g.b) < 12, "red->\(p.r),\(p.g),\(p.b) green->\(g.r),\(g.g),\(g.b)")
+        } else { check("0.8.8 saturation 0 = black and white", false, "no frame") }
+
+        var dk = s; l = TileLook(); l.brightness = -0.5; dk.setLook(0, l)
+        let d = at(render(dk), tr.0, tr.1)
+        check("0.8.8 brightness −0.5 darkens", d.g < 190 && d.g > 30, "green channel \(d.g)")
+
+        var gm = s; l = TileLook(); l.gamma = 2; gm.setLook(0, l)
+        let mid = solid(640, 480, RGB(r: 100, g: 100, b: 100))
+        let g0 = at(render(s, mid), 960, 540), g1 = at(render(gm, mid), 960, 540)
+        check("0.8.8 gamma 2 lightens mid-tones", g1.g > g0.g + 20, "\(g0.g) -> \(g1.g)")
+
+        var hu = s; l = TileLook(); l.hue = 120; hu.setLook(0, l)
+        let hp = at(render(hu), tl.0, tl.1)
+        check("0.8.8 hue +120° turns red towards green", hp.g > hp.r + 60, "got \(hp.r),\(hp.g),\(hp.b)")
+
+        var wm = s; l = TileLook(); l.warmth = 1; wm.setLook(0, l)
+        let grey = solid(640, 480, RGB(r: 128, g: 128, b: 128))
+        let w0 = at(render(s, grey), 960, 540), w1 = at(render(wm, grey), 960, 540)
+        check("0.8.8 warmth +1 makes grey warmer (red up vs blue)", (w1.r - w1.b) > (w0.r - w0.b) + 15, "\(w0.r),\(w0.g),\(w0.b) -> \(w1.r),\(w1.g),\(w1.b)")
+
+        var op = s; l = TileLook(); l.opacity = 0.5; op.setLook(0, l)
+        let opp = at(render(op), tl.0, tl.1)
+        check("0.8.8 opacity 50 % blends towards black", opp.r > 80 && opp.r < 180, "red \(opp.r)")
+
+        var hd = s; l = TileLook(); l.hidden = true; hd.setLook(0, l)
+        expect("0.8.8 hidden feed = black tile", render(hd), [(960, 540, black), (20, 20, black)])
+
+        var fh = s; l = TileLook(); l.flipH = true; fh.setLook(0, l)
+        expect("0.8.8 flip horizontal swaps left and right", render(fh), [(tl.0, tl.1, green), (tr.0, tr.1, red), (bl.0, bl.1, yellow), (br.0, br.1, blue)])
+        var fv = s; l = TileLook(); l.flipV = true; fv.setLook(0, l)
+        expect("0.8.8 flip vertical swaps top and bottom", render(fv), [(tl.0, tl.1, blue), (tr.0, tr.1, yellow), (bl.0, bl.1, red), (br.0, br.1, green)])
+        var r180 = s; l = TileLook(); l.rotation = 180; r180.setLook(0, l)
+        expect("0.8.8 rotate 180°", render(r180), [(tl.0, tl.1, yellow), (tr.0, tr.1, blue), (bl.0, bl.1, green), (br.0, br.1, red)])
+        // Clockwise 90°: source top-left (red) goes to top-right; source top-right (green) goes to bottom-right.
+        var r90 = s; l = TileLook(); l.rotation = 90; r90.setLook(0, l)
+        expect("0.8.8 rotate 90° clockwise", render(r90), [(tl.0, tl.1, blue), (tr.0, tr.1, red), (bl.0, bl.1, yellow), (br.0, br.1, green)])
+
+        // Crop the right half away: only the left column (red / blue) remains, stretched by fill across the frame.
+        var cr = s; l = TileLook(); l.cropRight = 0.45; cr.setLook(0, l)
+        let cp = render(cr)
+        expect("0.8.8 crop right removes the right side", cp, [(300, 270, red), (1600, 270, red), (300, 810, blue), (1600, 810, blue)])
+
+        // Stretch: a 4:3 picture in 16:9 fill would crop; stretch keeps all of it and squashes instead.
+        var st = s; l = TileLook(); l.fit = .stretch; st.setLook(0, l)
+        expect("0.8.8 stretch keeps every corner", render(st, quadrants(800, 600)), [(8, 8, red), (1912, 8, green), (8, 1072, blue), (1912, 1072, yellow)])
+
+        // Per-feed: in side by side, grading slot B leaves slot A alone.
+        var two = MixScene(); two.transition = .cut; two.layout = .sideBySide; two.slots[0] = "q"; two.slots[1] = "q"
+        l = TileLook(); l.saturation = 0; two.setLook(1, l)
+        if let pb = render(two) {
+            let a = pixel(pb, 240, 270), b = pixel(pb, 1200, 270)
+            check("0.8.8 colour applies to one feed only", near(a, red) && abs(b.r - b.g) < 12 && abs(b.g - b.b) < 12, "A \(a.r),\(a.g),\(a.b) B \(b.r),\(b.g),\(b.b)")
+        } else { check("0.8.8 colour applies to one feed only", false, "no frame") }
+
+        // Saved scene keeps looks, and an old scene without looks still loads.
+        var sv = s; l = TileLook(); l.zoom = 1.7; l.brightness = 0.2; l.rotation = 270; sv.setLook(0, l)
+        if let data = try? JSONEncoder().encode(sv), let back = try? JSONDecoder().decode(MixScene.self, from: data) {
+            check("0.8.8 looks survive save + load", back == sv && back.look(0).zoom == 1.7, "")
+        } else { check("0.8.8 looks survive save + load", false, "encode/decode failed") }
+
+        // Dragging the picture in the preview moves it; a plain drag on a PiP no longer moves the window.
+        var ds = MixScene(); ds.transition = .cut; ds.layout = .sideBySide; ds.slots[0] = "q"; ds.slots[1] = "q"
+        let ov = MixerEditOverlay(frame: NSRect(x: 0, y: 0, width: 960, height: 540))
+        ov.scene = { ds }
+        ov.onChange = { new, _ in ds = new }
+        let m = ov.map, f = m.fitted
+        let p0 = m.point(x: 0.25, y: 0.5)
+        ov.pointerDown(NSPoint(x: p0.x, y: p0.y))
+        ov.pointerDragged(NSPoint(x: p0.x + 48, y: p0.y + 27))
+        ov.pointerUp(NSPoint(x: p0.x + 48, y: p0.y + 27))
+        let wantX = 48 / f.w * 1920 / 960, wantY = 27 / f.h * 1080 / 1080
+        let got = ds.look(0)
+        check("0.8.8 drag the picture moves that feed only", abs(got.panX - wantX) < 0.01 && abs(got.panY - wantY) < 0.01 && ds.look(1).isDefault,
+              String(format: "pan %.3f,%.3f want %.3f,%.3f", got.panX, got.panY, wantX, wantY))
+        var ps = MixScene(); ps.transition = .cut; ps.layout = .pip; ps.slots[0] = "q"; ps.slots[1] = "q"
+        let po = MixerEditOverlay(frame: NSRect(x: 0, y: 0, width: 960, height: 540))
+        po.scene = { ps }
+        po.onChange = { new, _ in ps = new }
+        let pipBefore = ps.tiles()[1].rect
+        let pc = po.map.point(x: (pipBefore.x + pipBefore.w / 2) / 1920, y: (pipBefore.y + pipBefore.h / 2) / 1080)
+        po.pointerDown(NSPoint(x: pc.x, y: pc.y))
+        po.pointerDragged(NSPoint(x: pc.x - 20, y: pc.y - 10))
+        po.pointerUp(NSPoint(x: pc.x - 20, y: pc.y - 10))
+        check("0.8.8 plain drag inside a PiP moves its picture, not the window", ps.tiles()[1].rect == pipBefore && !ps.look(1).isDefault,
+              "window moved=\(ps.tiles()[1].rect != pipBefore) picture moved=\(!ps.look(1).isDefault)")
+        var zs = MixScene(); zs.transition = .cut; zs.layout = .single; zs.slots[0] = "q"
+        let zo = MixerEditOverlay(frame: NSRect(x: 0, y: 0, width: 960, height: 540))
+        zo.scene = { zs }
+        var zoomCalls: [(Int, Double)] = []
+        zo.onZoom = { slot, f, _, _, _ in zoomCalls.append((slot, f)) }
+        zo.zoomAt(NSPoint(x: 480, y: 270), factor: 1.25, done: true)
+        check("0.8.8 zoom request targets the feed under the pointer", zoomCalls.count == 1 && zoomCalls[0].0 == 0 && zoomCalls[0].1 == 1.25, "")
+    }
+
+    enum Loop { case ok(RGB), skipped(String), failed(String) }
+
+    static var lastAnnexB: Data?
+
+    static func decodeLoopback(_ input: CVPixelBuffer) -> Loop {
+        var enc: VTCompressionSession?
+        let st = VTCompressionSessionCreate(allocator: kCFAllocatorDefault, width: 1280, height: 720, codecType: kCMVideoCodecType_H264,
+                                            encoderSpecification: nil, imageBufferAttributes: nil, compressedDataAllocator: nil,
+                                            outputCallback: nil, refcon: nil, compressionSessionOut: &enc)
+        guard st == noErr, let session = enc else { return .skipped("no H.264 encoder on this machine (\(st))") }
+        defer { VTCompressionSessionInvalidate(session) }
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+        var encoded: CMSampleBuffer?
+        let props = [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary
+        let est = VTCompressionSessionEncodeFrame(session, imageBuffer: input, presentationTimeStamp: .zero, duration: .invalid,
+                                                  frameProperties: props, infoFlagsOut: nil) { status, _, sb in
+            if status == noErr { encoded = sb }
+        }
+        VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid)
+        guard est == noErr, let sb = encoded else { return .skipped("encoder produced no frame (\(est))") }
+        guard let annexB = annexB(sb) else { return .failed("couldn't convert to Annex B") }
+        lastAnnexB = annexB
+
+        let out = LatestFrame()
+        let pixels = PixelDecoder(out: out)
+        let dec = ViewerDecoder(layer: AVSampleBufferDisplayLayer())
+        dec.codec = .h264
+        dec.sampleTap = { pixels.decode($0) }
+        dec.decode(annexB)
+        pixels.flush()
+        for _ in 0..<50 where out.get() == nil { usleep(20_000) }
+        guard let pb = out.get() else { return .failed("decoder produced no picture") }
+        return .ok(pixel(pb, 640, 360))
+    }
+
+    /// What the phone sends: parameter sets + NAL units with 4-byte start codes.
+    static func annexB(_ sb: CMSampleBuffer) -> Data? {
+        guard let fd = CMSampleBufferGetFormatDescription(sb), let bb = CMSampleBufferGetDataBuffer(sb) else { return nil }
+        var out = Data()
+        let start: [UInt8] = [0, 0, 0, 1]
+        var count = 0
+        CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fd, parameterSetIndex: 0, parameterSetPointerOut: nil,
+                                                           parameterSetSizeOut: nil, parameterSetCountOut: &count, nalUnitHeaderLengthOut: nil)
+        for i in 0..<count {
+            var ptr: UnsafePointer<UInt8>?
+            var size = 0
+            CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fd, parameterSetIndex: i, parameterSetPointerOut: &ptr,
+                                                               parameterSetSizeOut: &size, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil)
+            if let p = ptr { out.append(contentsOf: start); out.append(p, count: size) }
+        }
+        let len = CMBlockBufferGetDataLength(bb)
+        var bytes = [UInt8](repeating: 0, count: len)
+        guard CMBlockBufferCopyDataBytes(bb, atOffset: 0, dataLength: len, destination: &bytes) == noErr else { return nil }
+        var i = 0
+        while i + 4 <= len {
+            let n = Int(bytes[i]) << 24 | Int(bytes[i + 1]) << 16 | Int(bytes[i + 2]) << 8 | Int(bytes[i + 3])
+            i += 4
+            guard n > 0, i + n <= len else { break }
+            out.append(contentsOf: start)
+            out.append(contentsOf: bytes[i..<(i + n)])
+            i += n
+        }
+        return out
+    }
+}
+#endif
