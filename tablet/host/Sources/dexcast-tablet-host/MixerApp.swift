@@ -110,6 +110,14 @@ final class MixerController {
         }
     }
 
+    func matchColor(target: CVPixelBuffer, look: TileLook, reference: CVPixelBuffer, referenceLook: TileLook,
+                    completion: @escaping (TileLook?) -> Void) {
+        q.async {
+            let result = self.engine.matchColor(target: target, look: look, reference: reference, referenceLook: referenceLook)
+            DispatchQueue.main.async { completion(result) }
+        }
+    }
+
     private func sync() {
         let snap = sources.mapValues { ($0.frame, $0.fills) }
         q.async {
@@ -416,6 +424,8 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         overlay.onZoom = { [weak self] slot, f, x, y, done in self?.zoomTile(slot: slot, factor: f, x: x, y: y, done: done) }
         overlay.onResetZoom = { [weak self] slot in self?.resetZoom(slot: slot) }
         overlay.sourceSize = { [weak self] slot in self?.sourceSize(slot: slot) }
+        lookPanel.matchColor = { [weak self] slot in self?.matchColor(slot: slot) }
+        lookPanel.canMatchColor = { [weak self] slot in self?.colorReference(for: slot) != nil }
         lookPanel.look = { [weak self] slot in self?.scene.look(slot) ?? TileLook() }
         lookPanel.apply = { [weak self] slot, l in self?.scene.setLook(slot, l); self?.applyScene() }
         lookPanel.framing = { [weak self] slot in self?.scene.framing[slot] }
@@ -812,6 +822,9 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         let colorItem = NSMenuItem(title: "Quick color", action: nil, keyEquivalent: "")
         colorItem.submenu = colorMenu
         menu.addItem(colorItem)
+        addMenuItem(menu, "Match color to main", #selector(matchColorFromMenu(_:)), info: ["slot": slot],
+                    enabled: colorReference(for: slot) != nil)
+        menu.items.last?.toolTip = "Match brightness, contrast, and warmth to the main camera"
 
         let tMenu = NSMenu()
         tMenu.autoenablesItems = false
@@ -898,6 +911,45 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     }
 
     // MARK: v8.8 per-feed zoom / colour / transform
+
+    private func colorReference(for slot: Int) -> (target: String, reference: String, look: TileLook)? {
+        let live = studio.liveScene
+        let visible = live.visibleSlots()
+        let main = live.layout.hasMain ? live.program : visible.first
+        guard let target = scene.slots[safe: slot] ?? nil, let main,
+              let source = live.slots[safe: main] ?? nil, target != source,
+              !live.look(main).hidden else { return nil }
+        return (target, source, live.look(main))
+    }
+
+    @objc private func matchColorFromMenu(_ item: NSMenuItem) {
+        guard let info = item.representedObject as? [String: Any], let slot = info["slot"] as? Int else { return }
+        matchColor(slot: slot)
+    }
+
+    private func matchColor(slot: Int) {
+        let now = CACurrentMediaTime()
+        guard let ids = colorReference(for: slot),
+              let source = mixer.sources[ids.target]?.frame.latest(),
+              let reference = mixer.sources[ids.reference]?.frame.latest(),
+              (ids.target == "screen" || SourceHealth.at(now, lastFrame: source.time) == .live),
+              (ids.reference == "screen" || SourceHealth.at(now, lastFrame: reference.time) == .live) else {
+            let alert = NSAlert()
+            alert.messageText = "Both cameras need a picture"
+            alert.informativeText = "Wait for the tile and the main camera to show a live picture, then try again."
+            if let window { alert.beginSheetModal(for: window) }
+            return
+        }
+        let original = scene.look(slot)
+        mixer.matchColor(target: source.buffer, look: original, reference: reference.buffer, referenceLook: ids.look) { [weak self] result in
+            guard let self, let result, let current = self.colorReference(for: slot),
+                  current.target == ids.target, current.reference == ids.reference, current.look == ids.look,
+                  self.scene.look(slot) == original else { return }
+            self.scene.setLook(slot, result)
+            self.applyScene()
+            self.lookPanel.refreshIfShowing()
+        }
+    }
 
     private func sourceSize(slot: Int) -> (Double, Double)? {
         guard let id = scene.slots[safe: slot] ?? nil, let pb = mixer.sources[id]?.frame.get() else { return nil }
@@ -1785,6 +1837,20 @@ enum MixerSelfTest {
             check("hold frame keeps the camera picture dimmed", p.g > 80 && p.g < 245)
         } else { check("hold frame renders", false) }
         expect("fresh frame clears the hold look", e.render(e.compose(now: 204) { frames[$0] }), [(960, 540, green)])
+
+        let dark = solid(1280, 720, RGB(r: 65, g: 65, b: 65))
+        let light = solid(1280, 720, RGB(r: 135, g: 135, b: 135))
+        var colorScene = MixScene()
+        colorScene.slots[0] = "camera"
+        colorScene.transition = .cut
+        if let match = e.matchColor(target: dark, look: TileLook(), reference: light, referenceLook: TileLook()) {
+            colorScene.setLook(0, match)
+            e.setScene(colorScene, now: 205)
+            if let matched = e.render(e.compose(now: 205) { _ in (dark, true) }) {
+                let got = pixel(matched, 960, 540).r
+                check("match color moves rendered pixels toward the main camera", abs(got - 135) < 50, "got \(got), started at 65")
+            } else { check("match color renders", false) }
+        } else { check("match color has camera statistics", false) }
 
         // Throughput (2x2, all four inputs).
         let start = CACurrentMediaTime()

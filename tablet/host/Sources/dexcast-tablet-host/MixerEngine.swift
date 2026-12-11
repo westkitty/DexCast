@@ -200,6 +200,44 @@ final class MixerEngine {
         return img.cropped(to: ext)
     }
 
+    func matchColor(target: CVPixelBuffer, look: TileLook, reference: CVPixelBuffer, referenceLook: TileLook) -> TileLook? {
+        let targetImage = CIImage(cvPixelBuffer: target)
+        var baseline = look
+        baseline.brightness = 0
+        baseline.contrast = 1
+        baseline.warmth = 0
+        baseline.opacity = 1
+        var referenceGrade = referenceLook
+        referenceGrade.opacity = 1
+        guard let targetStats = colorStats(grade(targetImage, baseline)),
+              let referenceStats = colorStats(grade(CIImage(cvPixelBuffer: reference), referenceGrade)) else { return nil }
+        return ColorMatch.solve(target: targetStats, reference: referenceStats, look: look)
+    }
+
+    private func colorStats(_ image: CIImage) -> FrameColorStats? {
+        let edge = image.extent
+        guard !edge.isEmpty else { return nil }
+        let w = 32, h = 18
+        let scaled = image.transformed(by: CGAffineTransform(translationX: -edge.minX, y: -edge.minY))
+            .transformed(by: CGAffineTransform(scaleX: CGFloat(w) / edge.width, y: CGFloat(h) / edge.height))
+        var pixels = [UInt8](repeating: 0, count: w * h * 4)
+        pixels.withUnsafeMutableBytes { bytes in
+            guard let address = bytes.baseAddress else { return }
+            ctx.render(scaled, toBitmap: address, rowBytes: w * 4, bounds: CGRect(x: 0, y: 0, width: w, height: h),
+                       format: .RGBA8, colorSpace: colorSpace)
+        }
+        var luma = 0.0, squares = 0.0, red = 0.0, blue = 0.0
+        for i in stride(from: 0, to: pixels.count, by: 4) {
+            let r = Double(pixels[i]) / 255, g = Double(pixels[i + 1]) / 255, b = Double(pixels[i + 2]) / 255
+            let y = 0.2126 * r + 0.7152 * g + 0.0722 * b
+            luma += y; squares += y * y; red += r; blue += b
+        }
+        let count = Double(w * h), mean = luma / count
+        let divisor = max(0.1, mean) * count
+        return FrameColorStats(meanLuma: mean, stdLuma: sqrt(max(0, squares / count - mean * mean)),
+                               rGain: red / divisor, bGain: blue / divisor)
+    }
+
     /// Renders into a fresh IOSurface-backed buffer from the pool (what the virtual camera and preview get).
     func render(_ img: CIImage) -> CVPixelBuffer? {
         guard let pool = pool else { return nil }

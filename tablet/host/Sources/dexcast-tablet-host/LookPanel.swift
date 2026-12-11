@@ -8,6 +8,9 @@ final class LookPanelController: NSObject, NSWindowDelegate {
     private(set) var slot = 0
     private var panel: NSPanel?
     var look: (Int) -> TileLook = { _ in TileLook() }
+    var matchColor: (Int) -> Void = { _ in }
+    var canMatchColor: (Int) -> Bool = { _ in false }
+    private let matchButton = NSButton(title: "Match color to main", target: nil, action: nil)
     var apply: (Int, TileLook) -> Void = { _, _ in }
     var title: (Int) -> String = { "Tile \($0)" }
     /// v8.10: the tile's framing, so this panel and the ⋯ menu show and set the same one Framing choice.
@@ -88,6 +91,12 @@ final class LookPanelController: NSObject, NSWindowDelegate {
 
         // v8.10: four clear groups, each with its own reset; every slider has a ↺ to put just that one back.
         group(root, "Color and mixing", rows: Self.colorRows, reset: ("Reset color", #selector(resetColor)))
+        matchButton.target = self
+        matchButton.action = #selector(matchColorClicked)
+        matchButton.font = .systemFont(ofSize: 12)
+        matchButton.setAccessibilityLabel("Match color to main")
+        matchButton.toolTip = "Match brightness, contrast, and warmth to the main camera"
+        root.addArrangedSubview(line([fixed(label("")), matchButton]))
 
         group(root, "Framing and rotation", rows: [], reset: nil)
         fitPicker.target = self; fitPicker.action = #selector(fitChanged)
@@ -221,7 +230,10 @@ final class LookPanelController: NSObject, NSWindowDelegate {
         }
     }
 
+    @objc private func matchColorClicked() { matchColor(slot) }
+
     func sync() {
+        matchButton.isEnabled = canMatchColor(slot)
         let l = look(slot)
         heading.stringValue = title(slot)
         for r in Self.allRows {
