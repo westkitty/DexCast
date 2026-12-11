@@ -193,9 +193,9 @@ struct WebcamPanel: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Webcam Mixer")
                         .font(.system(size: 22, weight: .black))
-                    Text("Mix your phone and tablet cameras, this Mac's camera and the Mac screen into one camera for Zoom, Brave Talk and Jitsi. Ten layouts (single, side by side, stacked, picture-in-picture, 2×2, 3×3, big + strip, main + sidebar, spotlight, diagonal), with cut or fade. In the mixer's preview, drag the dividers, the diagonal and the pictures; click ⋯ on a tile for its camera, framing, color and more. Keyboard: ⌘1 … ⌘0 pick a layout, ⌘K opens a tile's menu.")
-                        .font(.system(size: 12))
-                        .foregroundColor(.secondary)
+                    Text("Choose what appears as your camera in video calls.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
                 }
             }
             Text("What Zoom gets").font(.system(size: 15, weight: .bold))
@@ -234,14 +234,22 @@ struct WebcamPanel: View {
             if !mixer.lastError.isEmpty {
                 Text(mixer.lastError).font(.system(size: 12)).foregroundColor(.orange)
             }
-            Text("Only the mixer feeds “OBS Virtual Camera”. “The mix” sends exactly what you arranged in the mixer, whether its window is open or closed (closing the window keeps it running). “Only <device>” sends that one camera full screen without touching your mix; opening the mixer switches back to the mix. View windows never change what Zoom gets.")
-                .font(.system(size: 12))
-                .foregroundColor(.secondary)
             if mixer.needsSetup {
                 Text("One-time setup for the output camera (free): install OBS Studio, open it, click “Start Virtual Camera”, allow it in System Settings → General → Login Items & Extensions → Camera Extensions, then stop it and quit OBS. DexCast feeds that camera directly; OBS doesn't need to run. In your call, pick “OBS Virtual Camera”.")
                     .font(.system(size: 12))
                     .foregroundColor(.orange)
             }
+            DisclosureGroup("Mixer tips") {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Close the mixer window to keep the mix on air. Use Stop camera to turn off the output.")
+                    Text("Choose an individual camera to send it full screen. Open the mixer to return to the mix.")
+                    Text("Drag in the mixer to frame a shot. Press ⌘K for the selected tile’s options or ⌘1 through ⌘0 to change the layout.")
+                }
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .padding(.top, 6)
+            }
+            .frame(maxWidth: 520, alignment: .leading)
         }
         .padding(20)
     }

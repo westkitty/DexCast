@@ -297,6 +297,7 @@ struct TabletView: View {
     @ObservedObject var tablet: TabletMirrorController
     @ObservedObject var devices = TabletViewers.shared
     @AppStorage("tabletDirection") private var direction = "macToTablet"
+    @State private var confirmingForgetPairings = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -343,38 +344,39 @@ struct TabletView: View {
                            status: tablet.clientName.isEmpty ? "idle" : "ok")
             }
 
-            HStack(spacing: 10) {
-                Button(action: { tablet.toggle() }) {
-                    Label(tablet.running ? "Stop Tablet Mirror" : "Start Tablet Mirror",
-                          systemImage: tablet.running ? "stop.fill" : "play.fill")
-                        .font(.system(size: 14, weight: .bold))
-                        .padding(.vertical, 10).padding(.horizontal, 16)
-                        .background(RoundedRectangle(cornerRadius: 10).fill(tablet.running ? Color.red.opacity(0.7) : Color.cyan.opacity(0.7)))
-                }
-                .buttonStyle(.plain)
-                Button(action: { tablet.prepareUSB() }) {
-                    Label("Use USB cable (adb reverse)", systemImage: "cable.connector")
-                        .font(.system(size: 12, weight: .medium))
-                        .padding(.vertical, 10).padding(.horizontal, 12)
-                        .background(RoundedRectangle(cornerRadius: 10).fill(Color.white.opacity(0.06)))
-                }
-                .buttonStyle(.plain)
-                Picker("Codec", selection: $tablet.codec) {
-                    Text("HEVC").tag("hevc")
-                    Text("H.264").tag("h264")
-                }
-                .frame(width: 160)
-                Picker("Mode", selection: Binding(get: { tablet.extend }, set: { tablet.setExtend($0) })) {
-                    Text("Mirror").tag(false)
-                    Text("Extend").tag(true)
-                }
-                .pickerStyle(.segmented)
-                .frame(width: 170)
-                .disabled(tablet.castWindowID != nil)
-                .help("Extend makes the tablet a second display for this Mac (experimental). Switching reconnects the tablet.")
-                Toggle("Mac audio", isOn: $tablet.sendAudio)
+            Button(action: tablet.toggle) {
+                Label(tablet.running ? "Stop casting" : "Start casting",
+                      systemImage: tablet.running ? "stop.fill" : "play.fill")
+                    .frame(minHeight: 36)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(tablet.running ? .red : .accentColor)
+
+            DisclosureGroup("Connection options") {
+                VStack(alignment: .leading, spacing: 10) {
+                    Button(action: tablet.prepareUSB) {
+                        Label("Use USB cable", systemImage: "cable.connector")
+                    }
+                    .help("Prepare a USB connection to the Android device")
+                    Picker("Video format", selection: $tablet.codec) {
+                        Text("HEVC").tag("hevc")
+                        Text("H.264").tag("h264")
+                    }
+                    .frame(maxWidth: 200)
                     .disabled(tablet.running)
-                .disabled(tablet.running)
+                    Picker("Display mode", selection: Binding(get: { tablet.extend }, set: { tablet.setExtend($0) })) {
+                        Text("Mirror").tag(false)
+                        Text("Extend").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(maxWidth: 240)
+                    .disabled(tablet.castWindowID != nil)
+                    .help("Extend makes the tablet a second display. Switching reconnects the tablet.")
+                    Toggle("Include Mac audio", isOn: $tablet.sendAudio)
+                        .disabled(tablet.running)
+                }
+                .padding(.top, 8)
             }
 
             HStack(spacing: 10) {
@@ -400,7 +402,15 @@ struct TabletView: View {
                 }
                 if !tablet.trustedTabletName.isEmpty {
                     Text("Last paired: \(tablet.trustedTabletName)").font(.system(size: 12)).foregroundColor(.secondary)
-                    Button("Forget Android pairings") { tablet.forgetTablet() }
+                    Button("Forget Android pairings…") { confirmingForgetPairings = true }
+                        .help("Remove the saved trust for all Android receivers")
+                        .confirmationDialog("Forget all Android receivers?",
+                                            isPresented: $confirmingForgetPairings, titleVisibility: .visible) {
+                            Button("Forget all pairings", role: .destructive) { tablet.forgetTablet() }
+                            Button("Cancel", role: .cancel) {}
+                        } message: {
+                            Text("Each Android device will need the Mac’s pairing code the next time it connects.")
+                        }
                 }
             }
             .onAppear { tablet.refreshAccessibility() }

@@ -10,6 +10,7 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.LinearLayout
@@ -97,6 +98,12 @@ class QuickOverlay(private val context: Context, private val actions: Actions, p
             background = handleBackground()
             setPadding(dp(18), dp(10), dp(18), dp(10))
             gravity = Gravity.CENTER
+            minimumHeight = dp(48)
+            minimumWidth = dp(48)
+            setOnClickListener {
+                buttons.visibility = if (buttons.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+                refresh()
+            }
         }
         muteButton = button("Mute") { actions.toggleMute() }
         qualityButton = button("Quality: Auto") { actions.setQuality(OverlayLogic.nextQuality(actions.quality())) }
@@ -105,17 +112,33 @@ class QuickOverlay(private val context: Context, private val actions: Actions, p
         val stop = button("■ Stop", Color.argb(235, 200, 50, 50)) { actions.stop() }
         handleView = handle
         buttons = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
+            orientation = LinearLayout.VERTICAL
             visibility = View.GONE
-            for (b in listOf(muteButton, qualityButton, recButton))
-                addView(b, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { setMargins(dp(6), 0, 0, 0) })
+            for (b in listOf(muteButton, qualityButton, recButton)) {
+                addView(b, LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { topMargin = dp(6) })
+            }
         }
-        val r = LinearLayout(context).apply {
+        val header = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             addView(handle)
-            addView(stop, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { setMargins(dp(6), 0, 0, 0) })
-            addView(buttons)
+            addView(stop, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { marginStart = dp(6) })
+        }
+        val r = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(header)
+            addView(buttons, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT,
+            ))
+            addOnLayoutChangeListener { view, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
+                if (right - left != oldRight - oldLeft || bottom - top != oldBottom - oldTop) {
+                    move(view, lp.x, lp.y)
+                }
+            }
         }
         lp = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
@@ -135,24 +158,34 @@ class QuickOverlay(private val context: Context, private val actions: Actions, p
     }
 
     private fun attachDrag(handle: View, r: View) {
-        val slop = dp(8).toFloat()
+        val slop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
         var downX = 0f; var downY = 0f; var startX = 0; var startY = 0
+        var dragging = false
         handle.setOnTouchListener { _, ev ->
             when (ev.actionMasked) {
-                MotionEvent.ACTION_DOWN -> { downX = ev.rawX; downY = ev.rawY; startX = lp.x; startY = lp.y }
+                MotionEvent.ACTION_DOWN -> {
+                    downX = ev.rawX; downY = ev.rawY; startX = lp.x; startY = lp.y
+                    dragging = false
+                    handle.isPressed = true
+                }
                 MotionEvent.ACTION_MOVE -> {
                     val dx = ev.rawX - downX; val dy = ev.rawY - downY
-                    if (!OverlayLogic.isTap(dx, dy, slop)) move(r, startX + dx.toInt(), startY + dy.toInt())
+                    if (dragging || !OverlayLogic.isTap(dx, dy, slop)) {
+                        dragging = true
+                        handle.isPressed = false
+                        move(r, startX + dx.toInt(), startY + dy.toInt())
+                    }
                 }
                 MotionEvent.ACTION_UP -> {
-                    if (OverlayLogic.isTap(ev.rawX - downX, ev.rawY - downY, slop)) {
-                        buttons.visibility = if (buttons.visibility == View.VISIBLE) View.GONE else View.VISIBLE
-                        refresh()
+                    handle.isPressed = false
+                    if (!dragging && OverlayLogic.isTap(ev.rawX - downX, ev.rawY - downY, slop)) {
+                        handle.performClick()
                     } else {
                         context.getSharedPreferences(ShareService.PREFS, Context.MODE_PRIVATE).edit()
                             .putInt("overlayX", lp.x).putInt("overlayY", lp.y).apply()
                     }
                 }
+                MotionEvent.ACTION_CANCEL -> handle.isPressed = false
             }
             true
         }
@@ -161,6 +194,7 @@ class QuickOverlay(private val context: Context, private val actions: Actions, p
     private fun move(r: View, x: Int, y: Int) {
         val b = wm.screenBounds()
         val (cx, cy) = OverlayLogic.clamp(x, y, r.width, r.height, b.width(), b.height())
+        if (cx == lp.x && cy == lp.y) return
         lp.x = cx; lp.y = cy
         try { wm.updateViewLayout(r, lp) } catch (_: Exception) {}
     }
@@ -174,7 +208,13 @@ class QuickOverlay(private val context: Context, private val actions: Actions, p
 
     fun refresh() {
         if (root == null) return
-        handleView?.let { it.text = OverlayLogic.handleLabel(camera, cameraLive()); it.background = handleBackground() }
+        handleView?.let {
+            it.text = OverlayLogic.handleLabel(camera, cameraLive())
+            it.background = handleBackground()
+            val action = if (buttons.visibility == View.VISIBLE) "Close controls" else "Open controls"
+            it.contentDescription = if (camera) "${it.text}. $action" else "$action for DexCast"
+            it.tooltipText = action
+        }
         muteButton.text = if (actions.muted()) "Unmute" else "Mute"
         qualityButton.text = OverlayLogic.qualityLabel(actions.quality())
         recButton.text = if (actions.recording()) "■ Stop rec" else "● Record"

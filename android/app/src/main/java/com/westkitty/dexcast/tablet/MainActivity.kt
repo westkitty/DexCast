@@ -1,6 +1,8 @@
 package com.westkitty.dexcast.tablet
 
+import android.animation.ValueAnimator
 import android.app.Activity
+import android.content.res.ColorStateList
 import android.content.Context
 import android.graphics.Color
 import android.graphics.Typeface
@@ -73,7 +75,15 @@ class MainActivity : Activity() {
     private var mixerExpanded = false
     private val monitorSwipe by lazy { MonitorSwipe(minTravelPx = dp(140).toFloat()) }
     private var swipeTipShown = false
-    private val hidePill = Runnable { switchPill.animate().alpha(0f).setDuration(200).withEndAction { switchPill.visibility = View.GONE }.start() }
+    private val hidePill = Runnable {
+        if (ValueAnimator.areAnimatorsEnabled()) {
+            switchPill.animate().alpha(0f).setDuration(200)
+                .withEndAction { switchPill.visibility = View.GONE }
+                .start()
+        } else {
+            switchPill.visibility = View.GONE
+        }
+    }
     private lateinit var controls: LinearLayout
     private lateinit var controlsScroller: View
     private lateinit var statusText: TextView
@@ -87,6 +97,9 @@ class MainActivity : Activity() {
 
     private var discovery: Discovery? = null
     private var discoveredHosts: List<Pair<String, String>>? = null
+    private val showEmptyMacSearch = Runnable {
+        if (discoveredHosts == null) showHosts(emptyList())
+    }
     private var conn: HostConnection? = null
     /** Bumped for every connection so callbacks from an old, closing connection are ignored. */
     @Volatile private var connGen = 0
@@ -182,7 +195,7 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        discovery?.start()
+        startMacSearch()
         goImmersive()
         resumeTarget?.let { t ->
             resumeTarget = null
@@ -194,6 +207,10 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         super.onPause()
+        main.removeCallbacks(showEmptyMacSearch)
+        main.removeCallbacks(hidePill)
+        switchPill.animate().cancel()
+        switchPill.visibility = View.GONE
         discovery?.stop()
         if (conn != null || reconnectPending) resumeTarget = lastTarget
         stopConnection("Paused")
@@ -358,21 +375,20 @@ class MainActivity : Activity() {
         form.addView(label("Start Cast to Tablet on the Mac. Then choose it here.", 20f, Color.rgb(215, 215, 215))
             .apply { setPadding(0, dp(8), 0, dp(16)) })
         form.addView(label("Macs on this Wi-Fi", 22f))
-        hostsBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(8), 0, dp(12)) }
-        hostsBox.addView(label("Searching…", 20f, Color.rgb(170, 170, 170)))
+        hostsBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(8), 0, dp(12))
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
         form.addView(hostsBox)
         form.addView(tool("Search again") {
             discovery?.stop()
-            discoveredHosts = null
-            hostsBox.removeAllViews()
-            hostsBox.addView(label("Searching…", 20f, Color.rgb(170, 170, 170)))
             if (conn == null) statusText.text = ""
-            discovery?.start()
+            startMacSearch()
         }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
             .apply { bottomMargin = dp(20) })
         val prefs = getSharedPreferences("dexcast", MODE_PRIVATE)
-        form.addView(label("Or type the Mac's address", 22f).apply { setPadding(0, 0, 0, dp(8)) })
-        ipField = field("Mac IP address, e.g. 10.0.0.42", prefs.getString("ip", ""), InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
+        ipField = field("Example: 10.0.0.42", prefs.getString("ip", ""), InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
         codeField = field("6-digit code on the Mac",
             if (prefs.contains("hostToken")) "" else prefs.getString("code", ""), InputType.TYPE_CLASS_NUMBER)
         codeField.setSingleLine(true)
@@ -385,7 +401,7 @@ class MainActivity : Activity() {
             isChecked = prefs.getBoolean("usb", false)
         }
         autoBox = CheckBox(this).apply {
-            text = "Connect automatically when DexCast opens (wakes the Mac)"
+            text = "Connect when View my Mac opens"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
             setTextColor(Color.WHITE)
             minHeight = dp(64)
@@ -393,7 +409,22 @@ class MainActivity : Activity() {
             setOnCheckedChangeListener { _, on -> prefs.edit().putBoolean("autoConnect", on).apply() }
         }
         val fieldLp = { LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(14) } }
-        form.addView(ipField, fieldLp()); form.addView(codeField, fieldLp()); form.addView(usbBox, fieldLp()); form.addView(autoBox, fieldLp())
+        val checkboxTint = ColorStateList(
+            arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
+            intArrayOf(Color.rgb(119, 169, 255), Color.rgb(168, 180, 198)),
+        )
+        usbBox.buttonTintList = checkboxTint
+        autoBox.buttonTintList = checkboxTint
+        fun setupField(title: String, field: EditText) {
+            field.id = View.generateViewId()
+            form.addView(label(title, 18f).apply {
+                labelFor = field.id
+                setPadding(0, 0, 0, dp(4))
+            })
+            form.addView(field, fieldLp())
+        }
+        setupField("Mac address", ipField)
+        setupField("Pairing code", codeField)
         val actions = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         connectButton = button("Connect") { connect(ipField.text.toString()) }.apply { background = rounded(ACCENT); minWidth = dp(120) }
         cancelButton = button("Stop trying") { userDisconnect() }.apply { background = rounded(DANGER); visibility = View.GONE }
@@ -405,12 +436,14 @@ class MainActivity : Activity() {
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
         form.addView(statusText)
+        form.addView(usbBox, fieldLp())
+        form.addView(autoBox, fieldLp())
         form.addView(label("While viewing, tap the DexCast pill to open or close controls. Swipe with four fingers toward the other monitor to switch screens.", 18f, Color.rgb(190, 190, 190))
             .apply { setPadding(0, dp(24), 0, dp(12)) })
         form.addView(tool("Share this screen to my Mac") { startActivity(android.content.Intent(this, ShareActivity::class.java)) },
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(8) })
         form.addView(tool("Phone ↔ Tablet") { startActivity(android.content.Intent(this, PeerActivity::class.java)) })
-        connectPanel.addView(form)
+        connectPanel.addView(BigUi(this).centeredSetup(form))
         buildMixerStrip()
         root.addView(connectPanel, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
     }
@@ -529,12 +562,25 @@ class MainActivity : Activity() {
         popup.show()
     }
 
+    private fun startMacSearch() {
+        main.removeCallbacks(showEmptyMacSearch)
+        discoveredHosts = null
+        hostsBox.removeAllViews()
+        hostsBox.addView(label("Searching for Macs…", 20f, BigUi.SOFT))
+        main.postDelayed(showEmptyMacSearch, 4_000)
+        discovery?.start()
+    }
+
     private fun showHosts(hosts: List<Pair<String, String>>) {
+        main.removeCallbacks(showEmptyMacSearch)
         if (hosts == discoveredHosts) return
         discoveredHosts = hosts
         hostsBox.removeAllViews()
         if (hosts.isEmpty()) {
-            hostsBox.addView(label("None yet. Type the Mac's IP address below.", 20f, Color.rgb(170, 170, 170)))
+            hostsBox.addView(label(
+                "No Mac found yet. Start Cast to Tablet on the Mac, then search again or enter its address.",
+                20f, BigUi.SOFT,
+            ))
         }
         for ((name, addr) in hosts) {
             val b = button("$name  ($addr)") {
