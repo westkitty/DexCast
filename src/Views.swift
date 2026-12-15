@@ -307,7 +307,12 @@ struct SidebarView: View {
                     state.runAction("log")
                 }
                 MiniActionButton(title: "Reset ADB", icon: "arrow.clockwise") {
-                    state.runAction("reset-adb")
+                    // C10/C16: a deliberate step, never automatic — it disconnects every ADB device and tool.
+                    let a = NSAlert()
+                    a.messageText = "Reset ADB?"
+                    a.informativeText = "This restarts the ADB server, which disconnects every Android device and any other app using ADB (for example Android Studio). Phones and tablets reconnect afterwards."
+                    a.addButton(withTitle: "Reset ADB"); a.addButton(withTitle: "Cancel")
+                    if a.runModal() == .alertFirstButtonReturn { state.runAction("reset-adb") }
                 }
             }
 

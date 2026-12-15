@@ -495,6 +495,9 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         }
         restoreSafeGuides()
         shortcuts = loadShortcuts()
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.recoverAfterWake()
+        }
         let after = UserDefaults.standard.integer(forKey: "mixerContinuityAfter")
         mixer.setContinuity(enabled: after > 0, after: Double(max(after, 1)))
         NSApp.mainMenu = makeMainMenu()
@@ -3065,6 +3068,28 @@ extension MixerAppDelegate: NSMenuDelegate {
         guard overlay.editorZoom.isFit, let slot = overlay.selectedSlot,
               let r = TileAssign.tiles(scene).first(where: { $0.slot == slot })?.rect else { return nil }
         return (r.x + r.w / 2, r.y + r.h / 2)
+    }
+
+    // MARK: C12 sleep / wake
+
+    /// After wake, give cameras a few seconds; restart only those still not delivering. Healthy ones are untouched.
+    func recoverAfterWake() {
+        Status.emit(["event": "mixer-wake"])
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+            guard let self = self else { return }
+            let used = self.studio.liveScene.usedSources.union(self.studio.draftScene.usedSources)
+            let stale = used.filter { id in !id.hasPrefix("sim:") && (self.lastAges[id] ?? .infinity) > 3 }
+            var restarted: [String] = []
+            for id in stale.sorted() {
+                guard let ch = self.choices.first(where: { $0.id == id }) else { continue }
+                self.mixer.restart(ch.make())
+                restarted.append(self.sourceTitle(id, ch.label))
+            }
+            if !restarted.isEmpty {
+                Status.emit(["event": "mixer-wake-recover", "sources": restarted])
+                self.showNotice("After sleep, reconnecting " + restarted.joined(separator: ", ") + ". Cameras that were fine weren't touched.")
+            }
+        }
     }
 
     // MARK: Q18 per-camera recovery
