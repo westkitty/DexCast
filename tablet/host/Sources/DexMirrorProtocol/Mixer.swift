@@ -294,6 +294,8 @@ public struct MixScene: Equatable, Codable {
     public var overlays: MixOverlays? = nil
     /// Confidence release (Q04): slots whose geometry/framing is locked. Optional so older scenes load unchanged.
     public var locks: [Int]? = nil
+    /// Q22: PiP stacking order of the inset slots (first = bottom). Only used by the PiP layout; nil = A–I order.
+    public var order: [Int]? = nil
 
     public var currentParams: MixParams {
         get { params[layout.rawValue] ?? MixParams() }
@@ -318,17 +320,25 @@ public struct MixScene: Equatable, Codable {
         looks = try? c.decodeIfPresent([Int: TileLook].self, forKey: .looks)
         overlays = try? c.decodeIfPresent(MixOverlays.self, forKey: .overlays)
         locks = (try? c.decodeIfPresent([Int].self, forKey: .locks))?.filter { (0..<Self.slotCount).contains($0) }
+        order = (try? c.decodeIfPresent([Int].self, forKey: .order))?.filter { (0..<Self.slotCount).contains($0) }
     }
 
     /// Slot indexes shown, in tile order: the main first for main-based layouts, then the other filled
     /// slots in A–I order. Empty slots are skipped, so the layout adapts to how many cameras there are.
+    /// PiP stacking: slots in `order` first (in that order), the rest after them in A–I order.
+    func stacked(_ xs: [Int]) -> [Int] {
+        guard layout == .pip, let o = order, !o.isEmpty else { return xs }
+        func rank(_ x: Int) -> Int { o.firstIndex(of: x) ?? (o.count + x) }
+        return xs.sorted { rank($0) < rank($1) }
+    }
+
     public func visibleSlots() -> [Int] {
-        let filled = slots.indices.filter { slots[$0] != nil }
+        let filled = stacked(slots.indices.filter { slots[$0] != nil })
         // v8.7: slots marked as an "empty tile" (shown black so a camera can be assigned to it) are shown too, after
         // the cameras, as long as the layout has room for them.
         let marks = (emptyTiles ?? []).filter { slots.indices.contains($0) && slots[$0] == nil }
         if layout != .single, !marks.isEmpty, filled.count + marks.count <= layout.slots {
-            var order = filled + marks
+            var order = stacked(filled + marks)
             if layout.hasMain, let p = order.firstIndex(of: program), p != 0 { order.remove(at: p); order.insert(program, at: 0) }
             return order
         }

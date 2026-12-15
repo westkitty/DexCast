@@ -358,6 +358,7 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             if !list.contains(name) { list.append(name); UserDefaults.standard.set(list, forKey: Self.androidKey) }
         }
         NSApp.mainMenu = makeMainMenu()
+        watchMenuTracking()
         if !headless { buildWindow() }
         browseAndroid()
         rebuildChoices()
@@ -1059,7 +1060,29 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
 
     private func savedAndroid() -> [String] { UserDefaults.standard.stringArray(forKey: Self.androidKey) ?? [] }
 
+    /// C06: a slot picker or menu that is open is never rebuilt under the pointer; the refresh runs when it closes.
+    private var menuGate = MenuTrackingGate()
+    private var menuGateObservers: [NSObjectProtocol] = []
+
+    private func watchMenuTracking() {
+        guard menuGateObservers.isEmpty else { return }
+        let nc = NotificationCenter.default
+        menuGateObservers.append(nc.addObserver(forName: NSMenu.didBeginTrackingNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.menuGate.began()
+        })
+        menuGateObservers.append(nc.addObserver(forName: NSMenu.didEndTrackingNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self = self, self.menuGate.ended() else { return }
+            self.rebuildChoicesNow()
+            self.applyScene(save: false)
+        })
+    }
+
     private func rebuildChoices() {
+        guard menuGate.request() else { return }        // a menu is open: refresh once it closes
+        rebuildChoicesNow()
+    }
+
+    private func rebuildChoicesNow() {
         var c: [MixerChoice] = []
         for name in savedAndroid() {
             let src = androids[name] ?? makeAndroid(name)
