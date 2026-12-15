@@ -2075,6 +2075,7 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         win.addItem(item("Fit Editor", #selector(editorZoomFit), "0", [.command, .control], target: self))
         win.addItem(.separator())
         win.addItem(item("Keyboard Shortcuts…", #selector(showShortcutEditor), "k", [.command, .option], target: self))
+        win.addItem(item("Devices…", #selector(showDeviceManager), "d", [.command, .option], target: self))
         win.addItem(.separator())
         win.addItem(item("Program Monitor (what the call sees)", #selector(toggleProgramMonitor), "p", [.command, .control], target: self))
         win.addItem(item("Inspect Selected Camera", #selector(inspectSelected), "i", [.command, .option], target: self))
@@ -3260,6 +3261,36 @@ extension MixerAppDelegate: NSMenuDelegate {
 
     /// Restarts only this camera's input. Other cameras, the output and the call keep running; while it comes back
     /// its tile holds the last good frame (shown as "No fresh frames"), never another person's camera.
+    // MARK: M04 device manager
+
+    private lazy var deviceManager = DeviceManagerWindow(hooks: .init(
+        rows: { [unowned self] in
+            let local = self.choices.filter { !$0.id.hasPrefix("android:") }.map { ($0.id, $0.label) }
+            let store = DeviceTrustStore()
+            let paired = store.all().compactMap { t in t.bonjour.map { DeviceOverview.Paired(bonjour: $0, needsPairing: t.requiresPairing == true) } }
+            var extra: [String: [String]] = [:]
+            for (id, src) in self.mixer.sources {
+                if let a = src as? AndroidCameraSource, a.cameraCapabilities != nil { extra[id] = ["camera controls"] }
+            }
+            for (id, _) in self.mixer.sources where id.hasPrefix("android:") { extra[id, default: []].append("camera") }
+            return DeviceOverview.rows(registry: self.devices, local: local, discovered: self.discovered, paired: paired,
+                                       connected: Set(self.mixer.sources.keys), extraRoles: extra)
+        },
+        rename: { [unowned self] id in
+            let m = NSMenuItem(); m.representedObject = ["id": id]; self.renameCameraItem(m)
+        },
+        toggleFavorite: { [unowned self] id in self.devices.toggleFavorite(id); self.saveDevices() },
+        forgetPairing: { [unowned self] bonjour in
+            DeviceTrustStore().forget(bonjour)
+            Status.emit(["event": "mixer-device-forgotten", "device": bonjour])
+            self.showNotice("This Mac no longer trusts \(bonjour). A connection already running keeps going until it stops; next time, enter the code it shows.")
+        },
+        reconnect: { [unowned self] id in
+            let m = NSMenuItem(); m.representedObject = ["id": id]; self.reconnectCameraItem(m)
+        }))
+
+    @objc func showDeviceManager() { deviceManager.show() }
+
     @objc func reconnectCameraItem(_ item: NSMenuItem) {
         guard let id = info(item)["id"] as? String, let ch = choices.first(where: { $0.id == id }) else { NSSound.beep(); return }
         Status.emit(["event": "mixer-source-reconnect", "source": id])

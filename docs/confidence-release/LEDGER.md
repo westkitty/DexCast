@@ -25,66 +25,66 @@ No item here has been run on real hardware. This session ran on Linux: protocol 
 | Q14 | Pop-out program monitor | IMPLEMENTED | Window ▸ Program Monitor ⌃⌘P (`FrameWindow`, reuses sent buffers, Keep on top) | c6fb42a | not self-tested |
 | Q15 | Restore window arrangements | IMPLEMENTED | existing `MixWindowFit` clamp on display change + Window ▸ Reset Window Position | 29c7c55 | per-display memory = last frame only |
 | Q16 | Visual camera tally | VERIFIED | `Tally.of` tested; overlay `drawTallies` (word + colour); self-test output unchanged | 1607b58, d463014 |  |
-| Q17 | Device health | NOT STARTED |  |  | needs Android battery/thermal reporting over the protocol and real devices |
+| Q17 | Device health | HARDWARE UNVERIFIED | `DeviceHealth` (feature `device-health`, sanitize, stale after 30 s, explicit unknown) + DeviceHealthTests; Android `DeviceHealthProbe` every 15 s + DeviceHealthTest.kt; viewer tooltip/View menu, one warning | 3c65a79 | only sent to viewers that ask; real battery/thermal readings untested |
 | Q18 | Per-device recovery | IMPLEMENTED | tile menu Reconnect This Camera → `MixerController.restart` (last good frame held) | c6fb42a | Android-side service restart not included |
 | Q19 | Privacy panic | VERIFIED | Privacy ⇧⌘P, fails closed (card or disconnect); menu bar Privacy via local socket | ad2057d, 2c4138b | audio: mixer sends none; user told to mute call mic (no audio control exists) |
 | Q20 | Pre-call readiness | IMPLEMENTED | `Readiness.evaluate` tested; Check Readiness sheet lists unresolved only | ad2057d |  |
-| Q21 | Canvas magnifier | NOT STARTED |  |  | editor-only zoom needs MixViewMap zoom/pan support |
+| Q21 | Canvas magnifier | VERIFIED | editor-only zoom/pan (⌃⌘= / ⌃⌘- / ⌃⌘0); MixerBatch2Tests zoom/pan hit-mapping; self-test `editor magnifier never reaches the output` | bd617b7 |  |
 | Q22 | PiP stacking order | VERIFIED | `MixScene.order`, `PipEditor.restack`; StudioEditTests; self-test Bring to Front | 1607b58, d463014 |  |
 | Q23 | Duplicate a tile | VERIFIED | `TileAssign.duplicate` reuses source by id (one capture); tested | 1607b58, d463014 |  |
-| Q24 | Multi-tile align/size | IMPLEMENTED | align/distribute/match tested; UI = Align Other Windows (relative to the clicked window) | 1607b58, d463014 | no multi-selection UI: acts on all unlocked windows |
+| Q24 | Multi-tile align/size | IMPLEMENTED | align/distribute/match tested; ⇧-click multi-select (⇧⌘] select all windows) feeds the same actions | 1607b58, d463014, bd617b7 | multi-select UI not self-tested |
 | Q25 | Output-safe guides | VERIFIED | `SafeGuide`; Guides menu; self-test draws on preview and output unchanged | d463014, 2c4138b | labelled simulated |
 | Q26 | Local source inspection | IMPLEMENTED | Inspect This Camera / ⌥⌘I local window | c6fb42a | double-click reset gesture untouched |
-| Q27 | Before/after look compare | NOT STARTED |  |  |  |
+| Q27 | Before/after look compare | IMPLEMENTED | Compare Look (hold to see the tile without its look) on the preview only | bd617b7 | not self-tested |
 | Q28 | Look presets | IMPLEMENTED | `LookPresetLibrary` tested; Look Presets submenu (save/apply/delete) | 1607b58, d463014 | rename only in model, not in UI |
 | Q29 | Non-destructive source replacement | IMPLEMENTED | `SourceReplacement` tested; replacement sheet when a scene's cameras are missing | 1607b58, d463014 | no candidate preview thumbnail |
-| Q30 | Drag source onto tile | NOT STARTED |  |  | no source tray exists yet (see C05) |
-| Q31 | Pinned scene strip | IMPLEMENTED | pinned (⌃⌘1–9) and recent scenes in Scenes menu | d463014 | no compact strip or remote-deck access yet |
+| Q30 | Drag source onto tile | IMPLEMENTED | source tray chips are drag sources; drop on a tile assigns (draft in Studio Mode) | bd617b7 | self-test drives assignment, not a real drag session |
+| Q31 | Pinned scene strip | IMPLEMENTED | pinned/recent scenes in Scenes menu + scene strip under the preview; pinned scenes on the Android deck (M06) | d463014, bd617b7, 8c629cc |  |
 | Q32 | Draft change summary | IMPLEMENTED | `SceneDiff` tested; Go Live tooltip; Review Draft Changes; quit-from-menu warning | d463014, 29c7c55 |  |
 | Q33 | Previous scene recall | VERIFIED | `SceneRecall` tested; Recall Previous Scene ⌥⌘Z with missing-source check | 1607b58, d463014 |  |
-| Q34 | Custom keyboard shortcuts | NOT STARTED |  |  |  |
-| Q35 | Local audio rehearsal | NOT STARTED |  |  | DexCast has no audio path in the mixer; needs hardware |
-| Q36 | Hold-to-talk/mute | NOT STARTED |  |  | no DexCast-owned audio route to control |
-| Q37 | View-only/input modes | NOT STARTED |  |  |  |
-| Q38 | Viewer size/orientation | NOT STARTED |  |  |  |
-| Q39 | Clipboard policy | NOT STARTED |  |  |  |
-| Q40 | File-transfer queue | NOT STARTED |  |  |  |
-| Q41 | Sender screen/power | NOT STARTED |  |  | needs Android device policy testing |
-| Q42 | Remote navigation controls | NOT STARTED |  |  |  |
-| Q43 | Recording markers | NOT STARTED |  |  |  |
-| Q44 | Recording browser | NOT STARTED |  |  |  |
+| Q34 | Custom keyboard shortcuts | VERIFIED | Window ▸ Keyboard Shortcuts… ⌥⌘K (search, change, none, reset, copy reference); MixerBatch2Tests refuses reserved/typing keys and conflicts | bd617b7 | Flip Diagonal moved to ⌥⌘F |
+| Q35 | Local audio rehearsal | HARDWARE UNVERIFIED | Help ▸ Test Microphone… (AudioTest.swift): asks macOS permission, level/peak meter, 5 s in-memory record and playback, nothing saved, listens only while open; NSMicrophoneUsageDescription added | af188bc | says plainly it can't tell whether a call app hears you; no automated test (needs a microphone) |
+| Q36 | Hold-to-talk/mute | HARDWARE UNVERIFIED | viewer `Hold to Mute` button and View ▸ Mute Tablet Audio on This Mac ⌥⌘U (local playback only; recordings keep sound) | af188bc | DexCast owns no call-microphone route, so no push-to-talk for calls; untested on hardware |
+| Q37 | View-only/input modes | VERIFIED | `ViewerInputGate` (tested: view-only drops input, leaving control releases held pointer); ⌃⌘I; release on resign-key | d713b51 |  |
+| Q38 | Viewer size/orientation | VERIFIED | `ViewerSizing` native/fit + pointer mapping at each scale/orientation (ViewerModelTests); Fit ⌘0, Actual Size ⌘1, Follow Device Rotation, keep on screen | d713b51 | VideoFit edge-rounding bug found and fixed |
+| Q39 | Clipboard policy | VERIFIED | `ClipboardPolicies` per device, new devices off, one-time legacy migration, `ClipboardEcho` (tested); Share Clipboard submenu, Send Mac Clipboard Now ⌥⌘V | d713b51 | device→Mac on demand not supported by the protocol: shown disabled |
+| Q40 | File-transfer queue | IMPLEMENTED | `TransferQueue` (bounded, cancel, retry; tested); Transfers… ⌥⌘T window; cancel ends the stream so the receiver discards the part | d713b51, fd7bb63 | window not self-tested |
+| Q41 | Sender screen/power | HARDWARE UNVERIFIED | Android `PowerPlan` (tested): keep-awake and dim-this-window toggles, touch brightens 10 s, restored on pause | 8f41bce | turning the panel fully off is not supported by Android for apps: said in the UI |
+| Q42 | Remote navigation controls | IMPLEMENTED | Back/Home/Recents titlebar buttons, disabled in view-only or when disconnected | d713b51 |  |
+| Q43 | Recording markers | VERIFIED | `RecordingManifest` markers/timecode/sidecar (RecordingTests); viewer ⌥⌘M/⌥⇧⌘M, mixer ⌃⌘M/⌃⇧⌘M, `marker [name]` host command, Android deck Marker | d184fb3, 8c629cc |  |
+| Q44 | Recording browser | VERIFIED | `RecordingEntry` status/search/sort (RecordingTests); RecordingBrowser window (never deletes); self-test `recording browser lists the session as complete with its marker` | d184fb3 |  |
 | Q45 | Menu-bar confidence indicator | IMPLEMENTED | src/AppDelegate.swift mixer section + icon state; `mixer --control privacy` | 2c4138b | main app has no automated UI test |
 | M01 | Scene library | IMPLEMENTED | `SceneLibrary` (tested: names, pin, recent, safe delete/restore, export/import, examples, schema); Scenes menu | 1607b58, d463014 | no scene preview thumbnails |
-| M02 | Director workspace | NOT STARTED |  |  | Program Monitor (Q14) is a first piece |
-| M03 | Intelligent framing | NOT STARTED |  |  | must not be simulated; needs on-device validation |
+| M02 | Director workspace | IMPLEMENTED | Director View ⌃⌘D (program + preview + scenes) and Program Monitor ⌃⌘P | bd617b7 | layout not self-tested |
+| M03 | Intelligent framing | HARDWARE UNVERIFIED | opt-in per camera (tile ▸ Auto Framing): Vision `VNDetectHumanRectanglesRequest` on this Mac, `FramingTracker` dead zone/smoothing/2.5 s hold/pause/instant off (FramingTests); self-test: no person in an empty picture | e5645f4 | not simulated; never tested with a real person on camera |
 | M04 | Unified device manager | IN PROGRESS | `DeviceRegistry` model (roles, nickname, favorite); nicknames/favorites in the mixer | 1607b58, 29c7c55 | no device-manager window yet |
-| M05 | Audio mixer | NOT STARTED |  |  | no audio path; virtual microphone needs separate qualification |
-| M06 | Remote Deck | IN PROGRESS | Android deck gained Privacy (authenticated bridge unchanged) | 394cc19 | scenes/recording on the deck not done |
-| M07 | Adaptive multi-camera perf | NOT STARTED |  |  | needs measured hardware workloads |
-| M08 | Broadcast continuity | IN PROGRESS | existing 20 s hold + truth/tally report stale honestly; per-camera reconnect | ad2057d, c6fb42a | no configurable fallback card yet |
-| M09 | Multi-source capture studio | NOT STARTED |  |  |  |
-| M10 | Routines | NOT STARTED |  |  |  |
-| C01 | Intent landing surface | NOT STARTED |  |  |  |
-| C02 | Session command bar | IN PROGRESS | mixer status line + menu bar summary with Privacy/Stop | ad2057d, 2c4138b | no persistent bar in the main dashboard |
-| C03 | Simple/Director workspaces | IN PROGRESS | Compact Mode | 29c7c55 | no Director workspace |
+| M05 | Audio mixer | BLOCKED | Q35/Q36 cover DexCast-owned local audio only | af188bc | the mixer carries no audio and DexCast ships no virtual microphone; adding one needs a qualified audio driver (out of scope without authorization and hardware) |
+| M06 | Remote Deck | VERIFIED | MixerState scenes (pinned first, max 12)/liveScene/recording/ack; recallScene (Studio-aware) and addMarker validated (MixerDeckTests, Kotlin deckScenesMarkersAndAcks); Android Scenes popup, Marker, Confirmed | 394cc19, 8c629cc | same authenticated bridge; untested on a device |
+| M07 | Adaptive multi-camera perf | HARDWARE UNVERIFIED | `FeedDemand`/`FeedPlanner` (FeedPlannerTests: tile-size tiers, draft prewarm, immediate upgrade, 10 s downgrade, no oscillation, pins); Android cameras follow it once a second; tile ▸ Stream Quality pin | 87781fb | Mac camera/screen sources unchanged (local); no measured CPU/network savings |
+| M08 | Broadcast continuity | VERIFIED | `ContinuityCard` covers after timeout, recovers with hysteresis (MixerBatch2Tests); truth reports fallback | bd617b7 |  |
+| M09 | Multi-source capture studio | VERIFIED | Studio ▸ Record… ⌃⌘R: Program.mov + chosen cameras + session.dexcast.json; disk admission 2 GB / stop at 500 MB; self-test writes a movie with the right duration | d184fb3, 1759d23, 87781fb | video only (the mixer has no sound) |
+| M10 | Routines | IMPLEMENTED | `Routine`/`RoutineRun` (RoutineTests); main app RoutineRunner checks each step against real state, with timeouts, retry failed | af9df57 | main-app UI has no automated test |
+| C01 | Intent landing surface | IMPLEMENTED | Home tab “What do you want to do?” (Home.swift), default tab | af9df57 | compiled on CI; no UI test |
+| C02 | Session command bar | IMPLEMENTED | CommandBar at the top of the dashboard: webcam state, Privacy, Stop Webcam/Casting/Viewing, recording | af9df57 |  |
+| C03 | Simple/Director workspaces | IMPLEMENTED | Compact Mode ⌥⌘C and Director View ⌃⌘D | 29c7c55, bd617b7 |  |
 | C04 | Live output truth | VERIFIED | `OutputTruth.evaluate` tested; mixer emits `mixer-truth`; DexCast no longer says Ready on connect | ad2057d | consumer (call app) reported as unknown |
-| C05 | Source tray clarity | NOT STARTED |  |  |  |
+| C05 | Source tray clarity | IMPLEMENTED | source tray with live/stale/off state per camera | bd617b7 |  |
 | C06 | Stable menus/dialogs | IMPLEMENTED | `MenuTrackingGate` (tested) defers source-menu rebuilds while a menu is open | 1607b58 |  |
 | C07 | Native design/accessibility | IN PROGRESS | 12 pt+ text, word+colour states, VoiceOver grip buttons, Android 48 dp/18 sp deck button | 0bdc940–394cc19 | no VoiceOver/TalkBack run (hardware) |
 | C08 | Consistent microcopy | IN PROGRESS | new copy uses plain verbs and names the destination |  |  |
 | C09 | Session lifecycle model | IMPLEMENTED | `SessionLifecycle` tested; mixer launch guarded, start timeout | ad2057d | only the mixer process uses it |
 | C10 | Readiness flow | IN PROGRESS | Readiness flow inside the mixer | ad2057d | not app-wide |
-| C11 | Pairing/reconnect | NOT STARTED |  |  |  |
-| C12 | Sleep/wake/USB/Wi-Fi recovery | NOT STARTED |  |  | needs sleep/wake, USB and Wi-Fi testing on hardware |
+| C11 | Pairing/reconnect | IN PROGRESS | per-camera Reconnect (Q18), restart of stalled cameras after wake | c6fb42a, e89b5d8 | pairing flow itself unchanged |
+| C12 | Sleep/wake/USB/Wi-Fi recovery | HARDWARE UNVERIFIED | mixer restarts only cameras stalled > 3 s, 5 s after wake | e89b5d8 | USB/Wi-Fi changes not handled beyond existing reconnects |
 | C13 | Frame-delivery preflight | VERIFIED | fresh-frame age drives truth/tally; stale never shown as live (tests) | ad2057d |  |
 | C14 | Privacy/focus accidents | IN PROGRESS | Privacy fails closed; on mixer, menu bar and Android deck; draft/live separation | ad2057d, 2c4138b, 394cc19 | no screen-exposure confirmation work |
 | C15 | Atomic snapshots | VERIFIED | `SnapshotStore` (atomic, previous copy, corrupt kept, schema) + `RunMarker`; tested | ad2057d |  |
-| C16 | Ownership-aware cleanup | NOT STARTED |  |  |  |
+| C16 | Ownership-aware cleanup | IMPLEMENTED | stop-mirrors kills only the saved scrcpy PID (checked by name); `pkill -x sunshine`; no automatic `adb kill-server`; Reset ADB asks first | e89b5d8 | shell script has no automated test here (zsh absent locally) |
 | C17 | Help/Doctor + flight recorder | IMPLEMENTED | `FlightRecorder` + `DiagnosticReport` (tested redaction/bounds); Help ▸ Save/Copy Diagnostic Report | c6fb42a | mixer process only; no main-app Doctor window |
-| C18 | Upgrade/rollback confidence | NOT STARTED |  |  | no signing or release changes made (not authorized) |
+| C18 | Upgrade/rollback confidence | IMPLEMENTED | Versions panel on Home; Android update warns while a session is live | af9df57 | no signing or release changes made (not authorized) |
 | C19 | Command palette | IMPLEMENTED | Command Palette ⇧⌘K over all mixer menu commands; `CommandSearch` tested | 29c7c55 | mixer only, not the main app |
 | C20 | Safe defaults | IN PROGRESS | remembers window, compact mode, guides, privacy (privacy restores as on, never silently off) |  |  |
-| C21 | Recovery center | IN PROGRESS | inline notices; readiness sheet with next steps | ad2057d |  |
-| C22 | Output/destination chooser | NOT STARTED |  |  |  |
-| C23 | Demonstration-safe + rehearsal | NOT STARTED |  |  |  |
+| C21 | Recovery center | IN PROGRESS | inline notices; readiness sheet; routine failures offer Retry | ad2057d, af9df57 |  |
+| C22 | Output/destination chooser | IMPLEMENTED | destination summary shown before Start casting | af9df57 |  |
+| C23 | Demonstration-safe + rehearsal | VERIFIED | Rehearsal with simulated cameras, labelled, never reported as live (MixerBatch2Tests `testTruthReportsFallbackAndRehearsal`); recording refused during rehearsal | bd617b7, d184fb3 |  |
 | C24 | Performance and polish | IN PROGRESS | no new per-frame allocations beyond buffer reuse; render 8.7–10.2 ms/frame on CI runner | 2c4138b | no Instruments/thermal measurements (hardware) |
