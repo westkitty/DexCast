@@ -323,7 +323,7 @@ public enum Tally: String, Codable {
     public var label: String {
         switch self {
         case .live: return "LIVE"; case .preview: return "PREVIEW"; case .hidden: return "Hidden"
-        case .frozen: return "Frozen"; case .reconnecting: return "Reconnecting"; case .unavailable: return "Unavailable"
+        case .frozen: return "Frozen"; case .reconnecting: return "No fresh frames"; case .unavailable: return "Unavailable"
         case .idle: return "Not shown"
         }
     }

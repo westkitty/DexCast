@@ -5,6 +5,7 @@ import AVFoundation
 import CoreImage
 import CoreMedia
 import Network
+import UniformTypeIdentifiers
 import QuartzCore
 import VideoToolbox
 import DexMirrorProtocol
@@ -320,6 +321,16 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     /// C15: atomic, versioned scene snapshot with the previous good copy kept; UserDefaults stays as a legacy copy.
     private let sceneStore = SnapshotStore<MixScene>(url: MixerAppDelegate.supportURL("mixer-scene.json"), schema: 1)
     private let runMarker = RunMarker(url: MixerAppDelegate.supportURL("mixer-running"))
+    /// M01 / Q31: named scenes, kept atomically with a previous good copy.
+    private let libraryStore = SnapshotStore<SceneLibrary>(url: MixerAppDelegate.supportURL("scene-library.json"), schema: 1)
+    private lazy var library: SceneLibrary = libraryStore.load().value ?? SceneLibrary()
+    /// Q28: reusable looks.
+    private let lookPresetStore = SnapshotStore<LookPresetLibrary>(url: MixerAppDelegate.supportURL("look-presets.json"), schema: 1)
+    private lazy var lookPresets: LookPresetLibrary = lookPresetStore.load().value ?? LookPresetLibrary()
+    /// Q10: copied look (this session only).
+    private var lookClip: LookClipboard?
+    /// Q33: the live scene before the last scene switch.
+    private var recall = SceneRecall()
     private var wasInterrupted = false
     private let noticeLabel = NSTextField(wrappingLabelWithString: "")
 
@@ -357,7 +368,9 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             var list = savedAndroid()
             if !list.contains(name) { list.append(name); UserDefaults.standard.set(list, forKey: Self.androidKey) }
         }
+        restoreSafeGuides()
         NSApp.mainMenu = makeMainMenu()
+        refreshScenesMenu()
         watchMenuTracking()
         if !headless { buildWindow() }
         browseAndroid()
@@ -759,6 +772,7 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
 
     private func showTruth(_ truth: OutputTruth, ages: [String: Double]) {
         lastAges = ages
+        updateTallies()
         guard truth != lastTruth else { return }
         lastTruth = truth
         let (symbol, color): (String, NSColor) = {
@@ -1137,7 +1151,9 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
 
     @objc private func goLive() {
         overlay.cancelGesture()
+        let before = studio.liveScene
         guard studio.goLive() else { return }
+        recall.applied(old: before, new: studio.liveScene)
         draftUndo.removeAllActions()
         applyScene(take: true)
     }
@@ -1173,6 +1189,7 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         overlay.emptySlots = Set(TileAssign.tiles(scene).filter { scene.slots[$0.slot] == nil }.map { $0.slot })
         if let sel = overlay.selectedSlot, !TileAssign.tiles(scene).contains(where: { $0.slot == sel }) { overlay.selectedSlot = nil }
         positionToolbar()
+        updateStudioExtras()
         overlay.needsDisplay = true
         for (i, p) in slotPopups.enumerated() {
             let want = i < scene.slots.count ? scene.slots[i] : nil
@@ -1421,6 +1438,7 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         menu.addItem(tItem)
         addMenuItem(menu, look.hidden ? "Show this feed" : "Hide this feed", #selector(hideTile(_:)), info: ["slot": slot], checked: look.hidden, enabled: current != nil)
         addMenuItem(menu, "Reset this feed (zoom, color, transform)", #selector(resetLookItem(_:)), info: ["slot": slot], enabled: !look.isDefault)
+        addArrangeItems(to: menu, slot: slot)
         let shown = TileAssign.tiles(scene).count
         if scene.layout != .single, shown < scene.layout.slots, shown < MixScene.slotCount {
             menu.addItem(.separator())
@@ -1671,8 +1689,27 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             item("Studio Mode", #selector(toggleStudio), "s", [.command, .shift], target: self),
             item("Go Live", #selector(goLive), "\r", [.command, .shift], target: self),
             item("Discard Draft", #selector(discardDraft), target: self),
+            item("Review Draft Changes…", #selector(reviewDraft), target: self),
+            item("Recall Previous Scene", #selector(recallPrevious), "z", [.command, .option], target: self),
             .separator(), editOverlaysItem, brb, outputItem,
         ])
+        let scenesRoot = NSMenuItem(title: "Scenes", action: nil, keyEquivalent: "")
+        let scenesMenu = NSMenu(title: "Scenes")
+        scenesMenu.delegate = self
+        scenesMenu.autoenablesItems = false
+        scenesRoot.submenu = scenesMenu
+        bar.addItem(scenesRoot)
+        let guidesRoot = NSMenuItem(title: "Guides", action: nil, keyEquivalent: "")
+        let guidesMenu = NSMenu(title: "Guides")
+        for g in SafeGuide.allCases {
+            let i = item(g.label, #selector(toggleSafeGuide(_:)), "", [], target: self); i.representedObject = g.rawValue
+            i.state = overlay.safeGuides.contains(g) ? .on : .off
+            guidesMenu.addItem(i)
+        }
+        guidesMenu.addItem(.separator())
+        guidesMenu.addItem(item("Hide All Guides", #selector(clearSafeGuides), "", [], target: self))
+        guidesRoot.submenu = guidesMenu
+        bar.addItem(guidesRoot)
         top("Tile", [
             item("Select Next Tile", #selector(selectNextTile), "]", target: self),
             item("Select Previous Tile", #selector(selectPreviousTile), "[", target: self),
@@ -1927,6 +1964,431 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
 }
 
 /// NSClipView whose origin is the top-left, so the controls scroll from the top.
+// MARK: - Confidence release, everyday studio (Q09/Q10/Q16/Q22–Q25/Q28/Q29/Q31–Q33, M01)
+
+extension MixerAppDelegate: NSMenuDelegate {
+    /// The Scenes menu is rebuilt each time it opens, so it always shows the current library.
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        guard menu.title == "Scenes" else { return }
+        menu.removeAllItems()
+        func add(_ m: NSMenu, _ t: String, _ a: Selector, _ id: String? = nil, enabled: Bool = true, checked: Bool = false) {
+            let i = NSMenuItem(title: t, action: a, keyEquivalent: ""); i.target = self; i.representedObject = id
+            i.isEnabled = enabled; i.state = checked ? .on : .off; m.addItem(i)
+        }
+        func header(_ t: String) -> NSMenuItem {
+            if #available(macOS 14.0, *) { return NSMenuItem.sectionHeader(title: t) }
+            let i = NSMenuItem(title: t, action: nil, keyEquivalent: ""); i.isEnabled = false; return i
+        }
+        add(menu, "Save Current Scene As…", #selector(saveSceneAs))
+        menu.addItem(.separator())
+        let pinned = library.pinned
+        if !pinned.isEmpty {
+            menu.addItem(header("Pinned"))
+            for (n, sc) in pinned.enumerated() {
+                let i = NSMenuItem(title: sc.name, action: #selector(applyLibraryScene(_:)), keyEquivalent: n < 9 ? String(n + 1) : "")
+                i.keyEquivalentModifierMask = [.command, .control]; i.target = self; i.representedObject = sc.id; menu.addItem(i)
+            }
+        }
+        let recent = library.recentScenes.filter { $0.pinned != true }
+        if !recent.isEmpty {
+            menu.addItem(header("Recent"))
+            for sc in recent.prefix(5) { add(menu, sc.name, #selector(applyLibraryScene(_:)), sc.id) }
+        }
+        let all = NSMenu(); all.autoenablesItems = false
+        for sc in library.scenes {
+            let sub = NSMenu(); sub.autoenablesItems = false
+            add(sub, "Apply", #selector(applyLibraryScene(_:)), sc.id)
+            add(sub, "Update to Current Scene", #selector(updateLibraryScene(_:)), sc.id)
+            add(sub, sc.pinned == true ? "Unpin" : "Pin", #selector(pinLibraryScene(_:)), sc.id, checked: sc.pinned == true)
+            add(sub, "Rename…", #selector(renameLibraryScene(_:)), sc.id)
+            add(sub, "Duplicate", #selector(duplicateLibraryScene(_:)), sc.id)
+            add(sub, "Move Up", #selector(moveLibrarySceneUp(_:)), sc.id, enabled: library.scenes.first?.id != sc.id)
+            add(sub, "Move Down", #selector(moveLibrarySceneDown(_:)), sc.id, enabled: library.scenes.last?.id != sc.id)
+            sub.addItem(.separator())
+            add(sub, "Delete (can be restored)", #selector(deleteLibraryScene(_:)), sc.id)
+            let it = NSMenuItem(title: sc.name + (sc.example == true ? "  (example)" : ""), action: nil, keyEquivalent: ""); it.submenu = sub
+            all.addItem(it)
+        }
+        if library.scenes.isEmpty { let e = NSMenuItem(title: "No saved scenes yet", action: nil, keyEquivalent: ""); e.isEnabled = false; all.addItem(e) }
+        let allItem = NSMenuItem(title: "All Scenes", action: nil, keyEquivalent: ""); allItem.submenu = all
+        menu.addItem(.separator()); menu.addItem(allItem)
+        if !library.trash.isEmpty {
+            let tr = NSMenu(); tr.autoenablesItems = false
+            for sc in library.trash.reversed() { add(tr, sc.name, #selector(restoreLibraryScene(_:)), sc.id) }
+            let ti = NSMenuItem(title: "Restore Deleted Scene", action: nil, keyEquivalent: ""); ti.submenu = tr
+            menu.addItem(ti)
+        }
+        menu.addItem(.separator())
+        add(menu, "Add Example Scenes", #selector(addExampleScenes))
+        add(menu, "Export Scenes…", #selector(exportScenes), enabled: !library.scenes.isEmpty)
+        add(menu, "Import Scenes…", #selector(importScenesAction))
+    }
+
+    // MARK: tile menu: arrange, looks
+
+    func addArrangeItems(to menu: NSMenu, slot: Int) {
+        let current = scene.slots[safe: slot] ?? nil
+        let locked = scene.isLocked(slot)
+        let names = Self.slotNames
+        menu.addItem(.separator())
+        // Q09 swap the cameras of two tiles; positions and looks stay where they are.
+        let others = TileAssign.tiles(scene).map { $0.slot }.filter { $0 != slot }
+        if !others.isEmpty {
+            let sw = NSMenu(); sw.autoenablesItems = false
+            for o in others {
+                let who = (scene.slots[o]).map { id in sourceTitle(id, choices.first { $0.id == id }?.label ?? id) } ?? "empty"
+                addMenuItem(sw, "Tile \(names[safe: o] ?? "?"): \(who)", #selector(swapTilesItem(_:)), info: ["slot": slot, "other": o],
+                            enabled: current != nil || scene.slots[o] != nil)
+            }
+            let i = NSMenuItem(title: "Swap Camera With", action: nil, keyEquivalent: ""); i.submenu = sw; menu.addItem(i)
+        }
+        // Q22 stacking (PiP windows only).
+        if let pos = PipEditor.stackPosition(scene, slot: slot), pos.count > 1 {
+            let st = NSMenu(); st.autoenablesItems = false
+            for m in StackMove.allCases {
+                let can = !locked && ((m == .forward || m == .front) ? pos.index < pos.count : pos.index > 1)
+                addMenuItem(st, m.label, #selector(restackItem(_:)), info: ["slot": slot, "move": m.rawValue], enabled: can)
+            }
+            let i = NSMenuItem(title: "Arrange (layer \(pos.index) of \(pos.count))", action: nil, keyEquivalent: ""); i.submenu = st; menu.addItem(i)
+        }
+        // Q24 align every other window to this one.
+        if scene.layout == .pip, PipEditor.inset(ofSlot: slot, in: scene) != nil {
+            let insets = Array(scene.visibleSlots().dropFirst())
+            if insets.count >= 2 {
+                let al = NSMenu(); al.autoenablesItems = false
+                for a in PipEditor.Align.allCases { addMenuItem(al, a.label, #selector(alignItem(_:)), info: ["slot": slot, "align": a.rawValue]) }
+                addMenuItem(al, "Match Size to This Window", #selector(matchSizeItem(_:)), info: ["slot": slot])
+                if insets.count >= 3 {
+                    al.addItem(.separator())
+                    addMenuItem(al, "Distribute Horizontally", #selector(distributeItem(_:)), info: ["slot": slot, "h": true])
+                    addMenuItem(al, "Distribute Vertically", #selector(distributeItem(_:)), info: ["slot": slot, "h": false])
+                }
+                let i = NSMenuItem(title: "Align Other Windows", action: nil, keyEquivalent: ""); i.submenu = al; menu.addItem(i)
+            }
+        }
+        // Q23 duplicate.
+        addMenuItem(menu, "Duplicate Tile", #selector(duplicateTileItem(_:)), info: ["slot": slot],
+                    enabled: current != nil && scene.layout != .single && TileAssign.tiles(scene).count < scene.layout.slots)
+        // Q10 copy / paste look.
+        addMenuItem(menu, "Copy Look", #selector(copyLookItem(_:)), info: ["slot": slot], enabled: current != nil)
+        let pm = NSMenu(); pm.autoenablesItems = false
+        addMenuItem(pm, "Everything", #selector(pasteLookItem(_:)), info: ["slot": slot, "parts": LookClipboard.Part.allCases.map(\.rawValue)], enabled: lookClip != nil)
+        pm.addItem(.separator())
+        for p in LookClipboard.Part.allCases {
+            let blocked = locked && (p == .crop || p == .rotation || p == .framing)
+            addMenuItem(pm, p.label + " only", #selector(pasteLookItem(_:)), info: ["slot": slot, "parts": [p.rawValue]], enabled: lookClip != nil && !blocked)
+        }
+        let pi = NSMenuItem(title: "Paste Look", action: nil, keyEquivalent: ""); pi.submenu = pm; pi.isEnabled = lookClip != nil && current != nil
+        menu.addItem(pi)
+        // Q28 look presets.
+        let lp = NSMenu(); lp.autoenablesItems = false
+        for p in lookPresets.presets { addMenuItem(lp, p.name, #selector(applyLookPresetItem(_:)), info: ["slot": slot, "name": p.name], enabled: !locked) }
+        if !lookPresets.presets.isEmpty { lp.addItem(.separator()) }
+        addMenuItem(lp, "Save This Look as Preset…", #selector(saveLookPresetItem(_:)), info: ["slot": slot], enabled: current != nil)
+        if !lookPresets.presets.isEmpty {
+            let del = NSMenu(); del.autoenablesItems = false
+            for p in lookPresets.presets { addMenuItem(del, p.name, #selector(deleteLookPresetItem(_:)), info: ["name": p.name]) }
+            let di = NSMenuItem(title: "Delete Preset", action: nil, keyEquivalent: ""); di.submenu = del; lp.addItem(di)
+        }
+        let li = NSMenuItem(title: "Look Presets", action: nil, keyEquivalent: ""); li.submenu = lp; menu.addItem(li)
+    }
+
+    private func info(_ item: NSMenuItem) -> [String: Any] { item.representedObject as? [String: Any] ?? [:] }
+
+    @objc func swapTilesItem(_ item: NSMenuItem) {
+        guard let a = info(item)["slot"] as? Int, let b = info(item)["other"] as? Int else { return }
+        guard TileAssign.swap(&scene, a, b) else { NSSound.beep(); return }
+        applyScene()
+    }
+    @objc func restackItem(_ item: NSMenuItem) {
+        guard let slot = info(item)["slot"] as? Int, let m = (info(item)["move"] as? String).flatMap(StackMove.init(rawValue:)) else { return }
+        guard PipEditor.restack(&scene, slot: slot, m) else { NSSound.beep(); return }
+        applyScene()
+    }
+    @objc func alignItem(_ item: NSMenuItem) {
+        guard let slot = info(item)["slot"] as? Int, let a = (info(item)["align"] as? String).flatMap(PipEditor.Align.init(rawValue:)) else { return }
+        let others = Array(scene.visibleSlots().dropFirst()).filter { $0 != slot }
+        guard PipEditor.align(&scene, slots: [slot] + others, a) else { showNotice("Nothing to move: the other windows are already aligned or locked."); return }
+        applyScene()
+    }
+    @objc func matchSizeItem(_ item: NSMenuItem) {
+        guard let slot = info(item)["slot"] as? Int else { return }
+        let others = Array(scene.visibleSlots().dropFirst()).filter { $0 != slot }
+        guard PipEditor.matchSize(&scene, slots: [slot] + others) else { showNotice("Nothing to resize: the windows already match or are locked."); return }
+        applyScene()
+    }
+    @objc func distributeItem(_ item: NSMenuItem) {
+        guard let h = info(item)["h"] as? Bool else { return }
+        guard PipEditor.distribute(&scene, slots: Array(scene.visibleSlots().dropFirst()), horizontal: h) else { NSSound.beep(); return }
+        applyScene()
+    }
+    @objc func duplicateTileItem(_ item: NSMenuItem) {
+        guard let slot = info(item)["slot"] as? Int else { return }
+        guard let n = TileAssign.duplicate(&scene, slot: slot) else { showNotice("No free tile in this layout. Pick a layout with more tiles first."); return }
+        overlay.selectedSlot = n
+        applyScene()
+    }
+    @objc func copyLookItem(_ item: NSMenuItem) {
+        guard let slot = info(item)["slot"] as? Int else { return }
+        lookClip = LookClipboard(look: scene.look(slot))
+        showNotice("Look copied from tile \(Self.slotNames[safe: slot] ?? "?"). Use Paste Look on another tile.")
+    }
+    @objc func pasteLookItem(_ item: NSMenuItem) {
+        guard let slot = info(item)["slot"] as? Int, var clip = lookClip, let parts = info(item)["parts"] as? [String] else { return }
+        clip.parts = Set(parts.compactMap(LookClipboard.Part.init(rawValue:)))
+        if scene.isLocked(slot) { clip.parts.subtract([.crop, .rotation, .framing]) }
+        let out = clip.paste(onto: scene.look(slot))
+        guard out != scene.look(slot) else { return }
+        scene.setLook(slot, out)
+        applyScene()
+    }
+    @objc func applyLookPresetItem(_ item: NSMenuItem) {
+        guard let slot = info(item)["slot"] as? Int, let name = info(item)["name"] as? String,
+              !scene.isLocked(slot), let l = lookPresets.apply(name, to: scene.look(slot)) else { return }
+        scene.setLook(slot, l)
+        applyScene()
+    }
+    @objc func saveLookPresetItem(_ item: NSMenuItem) {
+        guard let slot = info(item)["slot"] as? Int else { return }
+        let look = scene.look(slot)
+        askName(title: "Save look as preset", message: "Applies color, crop, rotation and zoom to any tile later.", initial: "") { [weak self] name in
+            guard let self = self else { return }
+            guard self.lookPresets.save(name, look) else { NSSound.beep(); return }
+            self.saveLookPresets()
+        }
+    }
+    @objc func deleteLookPresetItem(_ item: NSMenuItem) {
+        guard let name = info(item)["name"] as? String else { return }
+        lookPresets.remove(name)
+        saveLookPresets()
+        showNotice("Deleted the look preset “\(name)”.")
+    }
+    private func saveLookPresets() {
+        do { try lookPresetStore.save(lookPresets) } catch { showNotice("Couldn't save look presets: \(error.localizedDescription)") }
+    }
+
+    /// One-line text sheet. Calls back only on OK with a non-empty answer.
+    private func askName(title: String, message: String, initial: String, _ done: @escaping (String) -> Void) {
+        guard let window = window else { return }
+        let a = NSAlert()
+        a.messageText = title; a.informativeText = message
+        let f = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24)); f.stringValue = initial
+        a.accessoryView = f
+        a.addButton(withTitle: "Save"); a.addButton(withTitle: "Cancel")
+        a.window.initialFirstResponder = f
+        a.beginSheetModal(for: window) { r in
+            let t = f.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            if r == .alertFirstButtonReturn, !t.isEmpty { done(t) }
+        }
+    }
+
+    // MARK: Q16 tally, Q32 draft summary
+
+    private var availableSources: Set<String> {
+        Set(choices.map(\.id)).union(mixer.sources.keys).union(discovered.map { "android:" + $0 })
+    }
+
+    func updateTallies() {
+        let live = studio.liveScene, draft = scene, avail = availableSources
+        var t: [Int: Tally] = [:]
+        for ref in TileAssign.tiles(draft) {
+            guard let id = draft.slots[ref.slot] else { continue }
+            t[ref.slot] = Tally.of(slot: ref.slot, live: live, draft: draft, studio: studio.enabled, age: lastAges[id], available: avail.contains(id))
+        }
+        overlay.tallies = t
+    }
+
+    func updateStudioExtras() {
+        updateTallies()
+        let lines = draftSummary()
+        goLiveButton.toolTip = lines.isEmpty ? "Nothing to send: the draft matches what the call sees." : "Go Live sends:\n• " + lines.joined(separator: "\n• ")
+    }
+
+    private func draftSummary() -> [String] {
+        SceneDiff.summary(live: studio.liveScene, draft: studio.draftScene) { [weak self] id in
+            self?.sourceTitle(id, self?.choices.first { $0.id == id }?.label ?? id) ?? id
+        }
+    }
+
+    @objc func reviewDraft() {
+        guard let window = window else { return }
+        let a = NSAlert()
+        if !studio.enabled {
+            a.messageText = "Studio Mode is off"
+            a.informativeText = "Edits go straight to the call. Turn on Studio Mode (⇧⌘S) to prepare changes first."
+            a.addButton(withTitle: "OK")
+            a.beginSheetModal(for: window); return
+        }
+        let lines = draftSummary()
+        a.messageText = lines.isEmpty ? "No changes in the draft" : "Go Live will change:"
+        a.informativeText = lines.isEmpty ? "The call sees the same scene as the draft." : "• " + lines.joined(separator: "\n• ")
+        if lines.isEmpty { a.addButton(withTitle: "OK") } else { a.addButton(withTitle: "Go Live"); a.addButton(withTitle: "Keep Editing") }
+        a.beginSheetModal(for: window) { [weak self] r in
+            if !lines.isEmpty, r == .alertFirstButtonReturn { self?.goLive() }
+        }
+    }
+
+    // MARK: Q25 guides
+
+    @objc func toggleSafeGuide(_ item: NSMenuItem) {
+        guard let g = (item.representedObject as? String).flatMap(SafeGuide.init(rawValue:)) else { return }
+        if overlay.safeGuides.contains(g) { overlay.safeGuides.remove(g) } else { overlay.safeGuides.insert(g) }
+        item.state = overlay.safeGuides.contains(g) ? .on : .off
+        UserDefaults.standard.set(overlay.safeGuides.map(\.rawValue), forKey: "mixerSafeGuides")
+    }
+    @objc func clearSafeGuides() {
+        overlay.safeGuides = []
+        UserDefaults.standard.set([String](), forKey: "mixerSafeGuides")
+        if let m = NSApp.mainMenu?.item(withTitle: "Guides")?.submenu { m.items.forEach { if $0.action == #selector(toggleSafeGuide(_:)) { $0.state = .off } } }
+    }
+    func restoreSafeGuides() {
+        overlay.safeGuides = Set((UserDefaults.standard.stringArray(forKey: "mixerSafeGuides") ?? []).compactMap(SafeGuide.init(rawValue:)))
+    }
+
+    // MARK: Q33 recall, M01 scenes, Q29 replacement
+
+    /// Puts `target` into the editor (the draft in Studio Mode, else live). Missing sources ask for a replacement first.
+    private func switchScene(to target: MixScene, name: String) {
+        var t = target
+        // Keep the current break-card state: a scene switch never turns Be Right Back on or off.
+        let brbOn = scene.overlays?.brbCard?.enabled == true
+        if brbOn {
+            var o = t.overlays ?? MixOverlays()
+            var card = o.brbCard ?? scene.overlays?.brbCard ?? MixOverlays.BRBCard()
+            card.enabled = true; o.brbCard = card; t.overlays = o
+        } else { t.overlays?.brbCard?.enabled = nil }
+        let missing = SourceReplacement.missing(t, available: availableSources)
+        if missing.isEmpty { commitSwitch(t, name: name); return }
+        askReplacements(for: t, missing: missing, name: name)
+    }
+
+    private func commitSwitch(_ t: MixScene, name: String) {
+        overlay.cancelGesture()
+        let before = studio.liveScene
+        scene = t
+        applyScene()
+        if !studio.enabled { recall.applied(old: before, new: studio.liveScene) }
+        showNotice(studio.enabled ? "“\(name)” is in the draft. Press Go Live to send it." : "Switched to “\(name)”.")
+    }
+
+    private func askReplacements(for t: MixScene, missing: [String], name: String) {
+        guard let window = window else { return }
+        let a = NSAlert()
+        a.messageText = "Some cameras in “\(name)” aren't available"
+        a.informativeText = "Pick a replacement for each, or leave it empty. The saved scene is not changed."
+        let stack = NSStackView(); stack.orientation = .vertical; stack.alignment = .leading
+        var pops: [(String, NSPopUpButton)] = []
+        for id in missing {
+            let label = NSTextField(labelWithString: sourceTitle(id, choices.first { $0.id == id }?.label ?? id) + ":")
+            let p = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 300, height: 26), pullsDown: false)
+            p.addItem(withTitle: "Leave empty"); p.lastItem?.representedObject = nil
+            for c in SourceReplacement.candidates(for: id, in: t, available: Array(availableSources).sorted()) {
+                p.addItem(withTitle: sourceTitle(c, choices.first { $0.id == c }?.label ?? c)); p.lastItem?.representedObject = c
+            }
+            if p.numberOfItems > 1 { p.selectItem(at: 1) }
+            stack.addArrangedSubview(label); stack.addArrangedSubview(p)
+            pops.append((id, p))
+        }
+        stack.frame = NSRect(x: 0, y: 0, width: 320, height: CGFloat(pops.count) * 56)
+        a.accessoryView = stack
+        a.addButton(withTitle: "Use This Scene"); a.addButton(withTitle: "Cancel")
+        a.beginSheetModal(for: window) { [weak self] r in
+            guard let self = self, r == .alertFirstButtonReturn else { return }
+            var out = t
+            for (id, p) in pops {
+                if let new = p.selectedItem?.representedObject as? String { out = SourceReplacement.replace(out, id, with: new) }
+                else { for i in out.slots.indices where out.slots[i] == id { out.slots[i] = nil } }
+            }
+            self.commitSwitch(out, name: name)
+        }
+    }
+
+    @objc func recallPrevious() {
+        guard let p = recall.previous else { showNotice("No previous scene yet. It appears after you switch scenes or go live."); return }
+        switchScene(to: p, name: "Previous scene")
+    }
+
+    private func saveLibrary() {
+        do { try libraryStore.save(library) } catch { showNotice("Couldn't save scenes: \(error.localizedDescription)") }
+        refreshScenesMenu()
+    }
+    /// Filled now as well as on open, so the ⌃⌘1…9 pinned-scene shortcuts work before the menu was ever opened.
+    func refreshScenesMenu() {
+        if let m = NSApp.mainMenu?.item(withTitle: "Scenes")?.submenu { menuNeedsUpdate(m) }
+    }
+    private func sceneID(_ item: NSMenuItem) -> String? { item.representedObject as? String }
+
+    @objc func saveSceneAs() {
+        let current = scene
+        askName(title: "Save scene", message: "Saves the layout, cameras, positions and looks. Be Right Back is never saved as on.",
+                initial: "Scene \(library.scenes.count + 1)") { [weak self] name in
+            guard let self = self else { return }
+            let n = self.library.add(name, current)
+            self.saveLibrary()
+            self.showNotice("Saved “\(n.name)”.")
+        }
+    }
+    @objc func applyLibraryScene(_ item: NSMenuItem) {
+        guard let id = sceneID(item), let sc = library.scenes.first(where: { $0.id == id }) else { return }
+        library.markApplied(id); saveLibrary()
+        switchScene(to: sc.scene, name: sc.name)
+    }
+    @objc func updateLibraryScene(_ item: NSMenuItem) {
+        guard let id = sceneID(item), let sc = library.scenes.first(where: { $0.id == id }) else { return }
+        library.update(id, scene: scene); saveLibrary()
+        showNotice("Updated “\(sc.name)” to the current scene.")
+    }
+    @objc func pinLibraryScene(_ item: NSMenuItem) { if let id = sceneID(item) { library.togglePin(id); saveLibrary() } }
+    @objc func renameLibraryScene(_ item: NSMenuItem) {
+        guard let id = sceneID(item), let sc = library.scenes.first(where: { $0.id == id }) else { return }
+        askName(title: "Rename scene", message: "", initial: sc.name) { [weak self] name in
+            guard let self = self else { return }
+            if self.library.rename(id, name) { self.saveLibrary() } else { self.showNotice("A scene named “\(name)” already exists.") }
+        }
+    }
+    @objc func duplicateLibraryScene(_ item: NSMenuItem) { if let id = sceneID(item), library.duplicate(id) != nil { saveLibrary() } }
+    @objc func moveLibrarySceneUp(_ item: NSMenuItem) { if let id = sceneID(item) { library.move(id, by: -1); saveLibrary() } }
+    @objc func moveLibrarySceneDown(_ item: NSMenuItem) { if let id = sceneID(item) { library.move(id, by: 1); saveLibrary() } }
+    @objc func deleteLibraryScene(_ item: NSMenuItem) {
+        guard let id = sceneID(item), let sc = library.scenes.first(where: { $0.id == id }) else { return }
+        library.delete(id); saveLibrary()
+        showNotice("Deleted “\(sc.name)”. Scenes ▸ Restore Deleted Scene brings it back.")
+    }
+    @objc func restoreLibraryScene(_ item: NSMenuItem) { if let id = sceneID(item), library.restore(id) { saveLibrary() } }
+    @objc func addExampleScenes() {
+        let ids = availableSources
+        func first(_ f: (String) -> Bool) -> String? { ids.sorted().first(where: f) }
+        let before = library.scenes.count
+        library.addExamples(phone: first { $0.hasPrefix("android:") && !$0.contains("SM-X") },
+                            tablet: first { $0.hasPrefix("android:") && $0.contains("SM-X") },
+                            macCam: first { $0.hasPrefix("mac-cam:") }, screen: first { $0.hasPrefix("screen") })
+        saveLibrary()
+        let n = library.scenes.count - before
+        showNotice(n == 0 ? "No example fits the cameras available now (or they already exist)." : "Added \(n) example scene\(n == 1 ? "" : "s"). Find them under Scenes ▸ All Scenes.")
+    }
+    @objc func exportScenes() {
+        guard let window = window else { return }
+        let p = NSSavePanel(); p.nameFieldStringValue = "DexCast Scenes.json"; p.allowedContentTypes = [.json]
+        p.beginSheetModal(for: window) { [weak self] r in
+            guard let self = self, r == .OK, let url = p.url else { return }
+            do { try self.library.export().write(to: url, options: .atomic); self.showNotice("Exported \(self.library.scenes.count) scenes.") }
+            catch { self.showNotice("Couldn't export: \(error.localizedDescription)") }
+        }
+    }
+    @objc func importScenesAction() {
+        guard let window = window else { return }
+        let p = NSOpenPanel(); p.allowedContentTypes = [.json]; p.allowsMultipleSelection = false
+        p.beginSheetModal(for: window) { [weak self] r in
+            guard let self = self, r == .OK, let url = p.url else { return }
+            do {
+                let n = try self.library.importScenes(Data(contentsOf: url))
+                self.saveLibrary()
+                self.showNotice("Imported \(n) scene\(n == 1 ? "" : "s"). Existing scenes were not changed.")
+            } catch { self.showNotice("That file isn't a DexCast scene export. Nothing was changed.") }
+        }
+    }
+}
+
 final class FlippedClipView: NSClipView { override var isFlipped: Bool { true } }
 
 /// v8.6: transparent layer over the mixer preview. Mouse positions go through MixViewMap (the picture is drawn
@@ -2254,6 +2716,50 @@ final class MixerEditOverlay: NSView {
         }
     }
 
+    /// Q16: per-tile tally (LIVE / PREVIEW / Frozen / Reconnecting / Hidden / Unavailable). Preview chrome only.
+    var tallies: [Int: Tally] = [:] { didSet { if tallies != oldValue { needsDisplay = true } } }
+    /// Q25: composition guides drawn over the preview, never into the output.
+    var safeGuides: Set<SafeGuide> = [] { didSet { if safeGuides != oldValue { needsDisplay = true } } }
+
+    private func drawTallies() {
+        let s = scene()
+        for ref in TileAssign.tiles(s) {
+            guard let t = tallies[ref.slot], t != .idle else { continue }
+            let color: NSColor
+            switch t {
+            case .live: color = .systemRed
+            case .preview: color = .systemGreen
+            case .frozen, .reconnecting: color = .systemOrange
+            case .hidden, .unavailable, .idle: color = .darkGray
+            }
+            let text = NSAttributedString(string: t.label, attributes: [.font: NSFont.systemFont(ofSize: 11, weight: .bold),
+                                                                         .foregroundColor: NSColor.white])
+            let sz = text.size(), r = viewRect(ref.rect)
+            guard r.width > sz.width + 24, r.height > sz.height + 40 else { continue }
+            let box = NSRect(x: r.minX + 8, y: r.maxY - sz.height - 14, width: sz.width + 12, height: sz.height + 6)
+            color.withAlphaComponent(0.85).setFill(); NSBezierPath(roundedRect: box, xRadius: 4, yRadius: 4).fill()
+            text.draw(at: NSPoint(x: box.minX + 6, y: box.minY + 3))
+            // Colour is never the only signal: the word is always drawn.
+        }
+    }
+
+    private func drawSafeGuides() {
+        guard !safeGuides.isEmpty else { return }
+        let full = viewRect(MixRect(x: 0, y: 0, w: 1, h: 1))
+        for g in SafeGuide.allCases where safeGuides.contains(g) {
+            let r = viewRect(g.keep)
+            if g.isMask {
+                NSColor.black.withAlphaComponent(0.35).setFill()
+                NSRect(x: full.minX, y: full.minY, width: r.minX - full.minX, height: full.height).fill(using: .sourceOver)
+                NSRect(x: r.maxX, y: full.minY, width: full.maxX - r.maxX, height: full.height).fill(using: .sourceOver)
+            }
+            let path = NSBezierPath(rect: r.insetBy(dx: 0.5, dy: 0.5))
+            path.lineWidth = 1
+            path.setLineDash([3, 3], count: 2, phase: 0)
+            NSColor.systemTeal.withAlphaComponent(0.9).setStroke(); path.stroke()
+        }
+    }
+
     /// VoiceOver: each grip is a button ("Move tile B"). Pressing it selects the tile so the arrow keys move it.
     override func accessibilityChildren() -> [Any]? {
         guard let window = window else { return super.accessibilityChildren() }
@@ -2435,7 +2941,9 @@ final class MixerEditOverlay: NSView {
         drawEmptyHints()
         drawHoldBadges()
         drawSelection()
+        drawSafeGuides()
         drawLocks()
+        drawTallies()
         drawGrips()
         drawGuides()
         drawTileButtons()
@@ -2643,6 +3151,7 @@ enum MixerSelfTest {
             for (name, ok, detail) in gripChecks(width: w, height: h) { check("grip \(Int(w))x\(Int(h)): \(name)", ok, detail) }
         }
         gripOutputChecks(check: check, frame: frame, green: green)
+        for (name, ok, detail) in studioChromeChecks(frame: frame) { check(name, ok, detail) }
         let (undoOK, undoDetail) = undoRouting()
         check("Edit ▸ Undo reaches the mixer's undo manager", undoOK, undoDetail)
 
@@ -2847,6 +3356,41 @@ enum MixerSelfTest {
 
     /// Drives the real overlay with the mouse only (no modifier keys): grip moves, picture pans, Escape cancels,
     /// a click selects, locked tiles and the BRB card refuse edits, and Studio Mode edits only the draft.
+    /// Q16 / Q25: tally badges and composition guides draw on the preview and never reach the output.
+    static func studioChromeChecks(frame: (MixScene) -> CVPixelBuffer?) -> [(String, Bool, String)] {
+        var out: [(String, Bool, String)] = []
+        var s = MixScene(); s.transition = .cut; s.layout = .pip; s.slots[0] = "a"; s.slots[1] = "b"
+        let o = MixerEditOverlay(frame: NSRect(x: 0, y: 0, width: 960, height: 540))
+        o.scene = { s }
+        func render() -> NSBitmapImageRep? {
+            guard let rep = o.bitmapImageRepForCachingDisplay(in: o.bounds) else { return nil }
+            o.cacheDisplay(in: o.bounds, to: rep); return rep
+        }
+        let plain = render(), outBefore = frame(s)
+        o.safeGuides = [.square]
+        o.tallies = [0: .live, 1: .preview]
+        let drawn = render()
+        // Square guide's left edge sits at x = (1920-1080)/2/1920 of the width.
+        let gx = Int((960.0 * (1 - 1080.0 / 1920) / 2).rounded()), gy = 100
+        let before = plain?.colorAt(x: gx, y: gy)?.alphaComponent ?? 0, after = drawn?.colorAt(x: gx, y: gy)?.alphaComponent ?? 0
+        out.append(("square guide draws on the preview", after > before, "alpha \(before) → \(after)"))
+        let mask = drawn?.colorAt(x: 20, y: 270)?.alphaComponent ?? 0
+        out.append(("square guide dims outside the crop", mask > 0.2, "alpha \(mask)"))
+        // The output for the same scene is unaffected by preview chrome: same green as without it.
+        if let a = outBefore, let b = frame(s) {
+            // Where the square guide's dashed edge, its mask and the badges would be, the output is unchanged.
+            let probes = [(420, 200), (30, 540), (60, 1040), (1500, 900), (960, 540)]
+            let diff = probes.filter { p in let x = pixel(a, p.0, p.1), y = pixel(b, p.0, p.1); return x.r != y.r || x.g != y.g || x.b != y.b }
+            out.append(("guides and tally never reach the output", diff.isEmpty, diff.map { "\($0.0),\($0.1)" }.joined(separator: " ")))
+        } else { out.append(("guides and tally never reach the output", false, "no frame")) }
+        // Restack through the model swaps layers and keeps both windows where they were.
+        var r = s; r.slots[2] = "c"
+        let before3 = MixEdit.pipRects(r)
+        let moved = PipEditor.restack(&r, slot: 1, .front)
+        out.append(("Bring to Front keeps window geometry", moved && MixEdit.pipRects(r)[1] == before3[0], ""))
+        return out
+    }
+
     static func gripChecks(width: Double, height: Double) -> [(String, Bool, String)] {
         var out: [(String, Bool, String)] = []
         func base() -> MixScene {
