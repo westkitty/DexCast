@@ -30,3 +30,15 @@ Resume by reading this file, `LEDGER.md`, `git log --oneline origin/main..HEAD` 
 
 | # | Scope | Local SHA | Remote verified | Tests |
 |---|---|---|---|---|
+| 0 | Ledger and state | bfabb60 | yes | baseline: Swift 155/155, Android 176, CI 48874113970 green |
+| 1 | PiP grip, snapping, locks, nudge, presets (P0, Q01–Q08 core) | 0bdc940 | yes | CI run cancelled by the next push (superseded) |
+| 2 | Output truth, privacy, readiness, lifecycle, snapshots, undo | ad2057d | yes | CI 49460576602 green; self-test 193/193 |
+| 3 | Studio models (swap, stacking, align, library, tally…), menu gate | 1607b58 | yes | Swift 211/211; CI 49461371938 green |
+| 4 | Scenes/arrange/look/tally/guides UI | d463014 | yes | CI 49461898891: build ok, 1 self-test failed (guide probe in a dash gap) |
+| 5 | Palette, compact, window reset, nicknames | 29c7c55 | yes (with 6) | compiled in CI 49462360672 |
+| 6 | Menu bar summary + Privacy; guide probe fix | 2c4138b | yes | CI 49462360672 green; self-test 197/197 |
+| 7 | Program monitor, inspect, reconnect, diagnostics | c6fb42a | yes (with 8) | Swift 218/218 |
+| 8 | Android deck Privacy | 394cc19 | yes | Android 177 tests, 0 failures, APK built locally |
+
+Performance note: the self-test's 2×2 render measured 10.2 ms/frame (ad2057d) and 8.7 ms/frame (2c4138b) on the
+GitHub macOS runner. That is a shared VM, not the MacBook Air M1; it shows no regression, nothing more.
