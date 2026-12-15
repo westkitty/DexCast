@@ -130,6 +130,47 @@ From Terminal instead of the app:
 
 ---
 
+## Webcam Mixer and viewer: everyday controls
+
+The Webcam Mixer is the only thing that sends to OBS Virtual Camera. In **Studio Mode** (⇧⌘S) you edit a draft; the call
+sees nothing until **Go Live** (⇧⌘↩). Editing marks (grips, guides, tally labels, the magnifier) never appear in the call.
+
+| Webcam Mixer | Shortcut |
+|---|---|
+| Privacy: hide every camera | ⇧⌘P |
+| Be Right Back card | ⌥⌘B |
+| Studio Mode / Go Live | ⇧⌘S / ⇧⌘↩ |
+| Recall previous scene | ⌥⌘Z |
+| Director workspace (draft and program side by side) | ⌃⌘D |
+| Program monitor (what the call sees) | ⌃⌘P |
+| Record program and cameras / add marker / named marker | ⌃⌘R / ⌃⌘M / ⌃⇧⌘M |
+| Magnify editor / reduce / fit (preview only) | ⌃⌘= / ⌃⌘- / ⌃⌘0 |
+| Make main / on air | ⌥⌘M |
+| Lock or unlock tile | ⌥⌘L |
+| Position and size… | ⌥⌘P |
+| Flip diagonal (was ⌥⌘D, which is DexCast's global hotkey) | ⌥⌘F |
+| Compact mode | ⌥⌘C |
+| Inspect selected camera (local only) | ⌥⌘I |
+| Command palette / keyboard shortcuts editor | ⇧⌘K / ⌥⌘K |
+| Check readiness | ⇧⌘R |
+
+Other mixer menus: **Window ▸ Devices…** (each camera's roles and pairing; Forget Pairing asks first and affects one
+device), tile menu **▸ Stream Quality** (Automatic sends less for small or hidden tiles), tile menu **▸ Auto Framing**
+(opt-in, detects a person on this Mac only), **Help ▸ Test Microphone…** (local check, nothing saved),
+**Help ▸ Reset Some Settings…** (choose which groups; scenes, pairings and recordings are never touched) and
+**Help ▸ Save Diagnostic Report…** (saved only where you choose; never uploaded).
+
+| DexCast Viewer | Shortcut |
+|---|---|
+| Switch between View Only and control | ⌃⌘I |
+| Fit to screen / actual size | ⌘0 / ⌘1 |
+| Transfers (cancel, retry, show in Finder) | ⌥⌘T |
+| Send Mac clipboard now (per-device clipboard directions start off) | ⌥⌘V |
+| Start or stop recording / add marker / named marker | ⌥⌘R / ⌥⌘M / ⌥⇧⌘M |
+| Mute the tablet's sound on this Mac (or hold **Hold to Mute**) | ⌥⌘U |
+
+Not verified on real hardware yet: see `docs/confidence-release/LEDGER.md` for what is tested and what is not.
+
 ## Fire Stick (legacy)
 
 ## Quick Start

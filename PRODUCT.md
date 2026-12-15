@@ -49,5 +49,18 @@ Use the same Android key for each release to support in-place updates.
 - Window menu: Command Palette (⇧⌘K), Compact Mode (⌥⌘C), Reset Window Position, Program Monitor (⌃⌘P), Inspect Selected Camera (⌥⌘I).
 - Help ▸ Save / Copy Diagnostic Report makes a local, redacted report. It is never uploaded.
 - Undo / Redo (⌘Z / ⇧⌘Z) cover layout, position, framing, looks and assignments. Studio Mode keeps a separate draft history.
+- Editor magnifier (⌃⌘= / ⌃⌘- / ⌃⌘0) zooms the preview only. The source tray lists each camera's state; drag a chip onto a tile.
+- Director workspace (⌃⌘D) shows draft and program side by side. Rehearsal uses labelled practice pictures and is never reported as live.
+- Studio ▸ Record… (⌃⌘R) saves the program and chosen cameras (video only) with markers (⌃⌘M). Recordings… lists them and never deletes.
+- Keyboard Shortcuts… (⌥⌘K) changes menu shortcuts and refuses clashes. Flip Diagonal moved to ⌥⌘F because ⌥⌘D is DexCast's global hotkey.
+- Tile menu: Auto Framing (opt-in, on this Mac only), Stream Quality (Automatic or a fixed choice per Android camera).
+- Window ▸ Devices… shows each device's roles and pairing. Help ▸ Test Microphone… and Help ▸ Reset Some Settings… are local.
+
+## Confidence release controls (DexCast app, viewer, Android)
+
+- DexCast opens on Home ("What do you want to do?"). The command bar at the top always shows the webcam state with Privacy and Stop buttons.
+- Routines (e.g. Prepare my call) run steps one at a time, check each against what is really happening, and offer Retry for a failed step.
+- Viewer: View Only (⌃⌘I), Fit / Actual Size (⌘0 / ⌘1), Back/Home/Recents buttons, per-device clipboard directions (off for new devices), Transfers (⌥⌘T), markers (⌥⌘M), Hold to Mute.
+- Android: the deck can recall pinned scenes and add markers; the camera screen can stay awake and dim only DexCast's own window; device health (battery, temperature, Wi-Fi) goes only to a Mac that asks.
 
 Requirement status and evidence: `docs/confidence-release/LEDGER.md`. Nothing in this release has been tested on real hardware yet.

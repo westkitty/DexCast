@@ -1770,9 +1770,39 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         return menu
     }
 
+    /// C14: putting the Mac screen straight into the live call (not a Studio draft) asks first.
+    private var screenAskSuppressed = false
+    private func needsExposureConfirm(_ id: String?) -> Bool {
+        id == "screen" && !studio.enabled && !screenAskSuppressed && !privacyOn && window != nil
+            && !studio.liveScene.usedSources.contains("screen")
+    }
+    private func confirmExposure(then go: @escaping () -> Void) {
+        guard let w = window else { return }
+        let a = NSAlert()
+        a.messageText = "Show your Mac screen in the call now?"
+        a.informativeText = "Everyone in the call will see it at once, including any notifications that pop up. To check it first, turn on Studio Mode (⇧⌘S) and use Go Live."
+        a.addButton(withTitle: "Show Screen"); a.addButton(withTitle: "Cancel")
+        a.showsSuppressionButton = true
+        a.suppressionButton?.title = "Don't ask again until the mixer restarts"
+        a.beginSheetModal(for: w) { [weak self] resp in
+            guard resp == .alertFirstButtonReturn else { return }
+            if a.suppressionButton?.state == .on { self?.screenAskSuppressed = true }
+            go()
+        }
+    }
+
     @objc private func assignSource(_ item: NSMenuItem) {
         guard let info = item.representedObject as? [String: Any], let slot = info["slot"] as? Int else { return }
         let id = info["id"] as? String
+        if needsExposureConfirm(id) {
+            confirmExposure { [weak self] in
+                guard let self, let id else { return }
+                TileAssign.assign(&self.scene, slot: slot, source: id)
+                self.devices.used(id); self.saveDevices()
+                self.applyScene()
+            }
+            return
+        }
         if let id = id, id.hasPrefix("android:") {
             let bonjour = String(id.dropFirst("android:".count))
             let src = androids[bonjour] ?? makeAndroid(bonjour)
@@ -2075,12 +2105,14 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         win.addItem(item("Fit Editor", #selector(editorZoomFit), "0", [.command, .control], target: self))
         win.addItem(.separator())
         win.addItem(item("Keyboard Shortcuts…", #selector(showShortcutEditor), "k", [.command, .option], target: self))
-        win.addItem(item("Devices…", #selector(showDeviceManager), "d", [.command, .option], target: self))
+        win.addItem(item("Devices…", #selector(showDeviceManager), "", [], target: self))
         win.addItem(.separator())
         win.addItem(item("Program Monitor (what the call sees)", #selector(toggleProgramMonitor), "p", [.command, .control], target: self))
         win.addItem(item("Inspect Selected Camera", #selector(inspectSelected), "i", [.command, .option], target: self))
         let help = NSMenu(title: "Help")
         help.addItem(item("Test Microphone…", #selector(testMicrophone), "", [], target: self))
+        help.addItem(.separator())
+        help.addItem(item("Reset Some Settings…", #selector(resetSomeSettings), "", [], target: self))
         help.addItem(.separator())
         help.addItem(item("Save Diagnostic Report…", #selector(saveDiagnostics), "", [], target: self))
         help.addItem(item("Copy Diagnostic Report", #selector(copyDiagnostics), "", [], target: self))
@@ -2974,6 +3006,15 @@ extension MixerAppDelegate: NSMenuDelegate {
             let item = NSMenuItem(); item.representedObject = ["slot": slot, "id": id]
             assignSource(item); return
         }
+        if needsExposureConfirm(id) {
+            confirmExposure { [weak self] in
+                guard let self else { return }
+                TileAssign.assign(&self.scene, slot: slot, source: id)
+                self.devices.used(id); self.saveDevices()
+                self.applyScene()
+            }
+            return
+        }
         TileAssign.assign(&scene, slot: slot, source: id)
         devices.used(id); saveDevices()
         applyScene()
@@ -3352,6 +3393,48 @@ extension MixerAppDelegate: NSMenuDelegate {
         NSPasteboard.general.setString(diagnosticText(), forType: .string)
         showNotice("Diagnostic report copied. It stays on this Mac unless you paste it somewhere.")
     }
+    /// C20: reset chosen groups of settings, never everything at once. Scenes, look presets and recordings are
+    /// your work and are not offered here; Privacy is never switched off by a reset.
+    @objc func resetSomeSettings() {
+        guard let w = window else { return }
+        let groups: [(String, String)] = [
+            ("window", "Window position and size"),
+            ("workspace", "Workspace (compact mode, director view, guides)"),
+            ("shortcuts", "Keyboard shortcuts"),
+            ("quality", "Stream quality choices per camera"),
+            ("names", "Camera names and favorites"),
+        ]
+        let boxes = groups.map { g -> NSButton in let b = NSButton(checkboxWithTitle: g.1, target: nil, action: nil); b.identifier = NSUserInterfaceItemIdentifier(g.0); return b }
+        let stack = NSStackView(views: boxes); stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 6
+        stack.frame = NSRect(x: 0, y: 0, width: 360, height: CGFloat(boxes.count) * 24)
+        let a = NSAlert()
+        a.messageText = "Reset which settings?"
+        a.informativeText = "Only the ticked groups go back to their defaults. Scenes, look presets, pairings and recordings are not touched."
+        a.accessoryView = stack
+        a.addButton(withTitle: "Reset Ticked Settings"); a.addButton(withTitle: "Cancel")
+        a.beginSheetModal(for: w) { [weak self] resp in
+            guard let self, resp == .alertFirstButtonReturn else { return }
+            let picked = Set(boxes.filter { $0.state == .on }.compactMap { $0.identifier?.rawValue })
+            guard !picked.isEmpty else { return }
+            let d = UserDefaults.standard
+            if picked.contains("window") { self.resetWindowPosition() }
+            if picked.contains("workspace") {
+                if d.bool(forKey: "mixerCompact") { d.set(false, forKey: "mixerCompact"); self.setCompact(false) }
+                if self.directorOn {
+                    let item = NSApp.mainMenu?.items.compactMap({ $0.submenu?.items.first { $0.action == #selector(self.toggleDirector(_:)) } }).first
+                    self.toggleDirector(item)
+                }
+                d.removeObject(forKey: "mixerDirector")
+                self.clearSafeGuides()
+            }
+            if picked.contains("shortcuts") { self.shortcuts = ShortcutMap(); d.removeObject(forKey: "mixerShortcuts"); self.applyShortcuts() }
+            if picked.contains("quality") { self.feedPlanner.pinned = [:]; d.removeObject(forKey: "feedPins"); self.planFeeds() }
+            if picked.contains("names") { self.devices = DeviceRegistry(); self.saveDevices(); self.rebuildChoices(); self.syncControls() }
+            Status.emit(["event": "mixer-settings-reset", "groups": Array(picked).sorted()])
+            self.showNotice("Reset: " + groups.filter { picked.contains($0.0) }.map { $0.1.lowercased() }.joined(separator: "; ") + ".")
+        }
+    }
+
     @objc func testMicrophone() { AudioTestWindow.shared.show() }
 
     @objc func saveDiagnostics() {
