@@ -122,12 +122,13 @@ class RemoteActivity : Activity() {
 
     private fun renderHome() {
         val t = current()
-        form.addView(ui.title("Remote"))
+        form.addView(ui.title("Control a device").apply { isAccessibilityHeading = true })
         form.addView(ui.label(when {
-            t != null -> "Found ${t.name}."
+            t != null -> "Ready to connect to ${t.name}."
             else -> "Looking for your tablet or Mac…\nOn the tablet: open Remote and turn on \"Let a phone control this tablet\".\nOn the Mac: start Cast to Tablet."
         }, 24f, if (t != null) BigUi.GOOD else BigUi.NOTE))
-        form.addView(ui.bigButton(if (t != null) "Use this $kind as a remote for ${t.name}" else "Use this $kind as a remote") { connect(null) }.apply {
+        form.addView(ui.studioAction(if (t != null) "Control ${t.name}" else "Control a device",
+            "Use this $kind as a touchpad and keyboard.", primary = true) { connect(null) }.apply {
             isEnabled = t != null; alpha = if (isEnabled) 1f else 0.5f
         }, ui.full())
         if (note.isNotEmpty()) form.addView(ui.label(note, 20f, BigUi.NOTE))
@@ -253,8 +254,8 @@ class RemoteActivity : Activity() {
             background = ui.rounded(BigUi.BUTTON); minHeight = ui.dp(60); setPadding(ui.dp(16), 0, ui.dp(16), 0)
             setOnClickListener { onClick() }
         }.also { bar.addView(it, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = ui.dp(8) }) }
-        tool("✕ Done") { disconnect(); show(Screen.HOME) }
-        tool("⌨ Keyboard") { toggleKeyboard() }
+        tool("Disconnect") { disconnect(); show(Screen.HOME) }
+        tool("Keyboard") { toggleKeyboard() }
         if (t.isMac) {
             tool("Esc") { send(RemoteControl.key("escape")) }
             tool("Switch app") { send(RemoteControl.key("recents")) }
