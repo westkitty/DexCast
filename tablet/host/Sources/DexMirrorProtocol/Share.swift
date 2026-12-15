@@ -35,8 +35,10 @@ public enum VideoFit {
         guard r.width > 0, r.height > 0 else { return nil }
         let nx = (x - r.x) / r.width, ny = (y - r.y) / r.height
         if clamp { return (min(max(nx, 0), 1), min(max(ny, 0), 1)) }
-        guard (0...1).contains(nx), (0...1).contains(ny) else { return nil }
-        return (nx, ny)
+        // A point exactly on the far edge can land a rounding error outside 0...1: still the device.
+        let e = 1e-9
+        guard (-e...1 + e).contains(nx), (-e...1 + e).contains(ny) else { return nil }
+        return (min(max(nx, 0), 1), min(max(ny, 0), 1))
     }
 }
 

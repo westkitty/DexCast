@@ -114,6 +114,12 @@ final class ViewerSession {
     var onCameraState: ((CameraSettings) -> Void)?
     var onCameraCapabilities: ((CameraCapabilities?) -> Void)?
     var onRemoteName: ((String) -> Void)?
+    /// Q40: transfer list updates (main thread).
+    var onTransferAdd: ((TransferQueue.Item) -> Void)?
+    var onTransferUpdate: ((String, (inout TransferQueue.Item) -> Void) -> Void)?
+    private let cancelLock = NSLock()
+    private var canceled: Set<String> = []
+    private var lastProgress: [String: Date] = [:]
     private(set) var connected = false
     private var lossMeter = LossMeter()
     let audio = ViewerAudio()
@@ -421,7 +427,8 @@ final class ViewerSession {
             beginIncoming(id: id, name: name, size: size, sha: sha)
         case .fileChunk(let id, let offset, let data):
             guard let e = incoming[id] else { return }
-            do { let b = try e.rx.chunk(offset: offset, data: data); e.fh.write(b) }
+            if isCanceled(id) { failIncoming(id, "Canceled on the Mac"); return }
+            do { let b = try e.rx.chunk(offset: offset, data: data); e.fh.write(b); progress(id, offset + Int64(data.count)) }
             catch { failIncoming(id, "\(error)") }
         case .fileEnd(let id):
             guard let e = incoming.removeValue(forKey: id) else { return }
@@ -431,14 +438,18 @@ final class ViewerSession {
                 try FileManager.default.moveItem(at: e.part, to: e.final)
                 send(.fileResult(id: id, ok: true, reason: nil))
                 notice("Saved \(e.final.lastPathComponent) to Downloads/DexCast")
+                transfer(id) { $0.state = .done; $0.done = $0.size }
                 Status.emit(["event": "file-received", "name": e.final.lastPathComponent])
             } catch {
                 try? e.fh.close(); try? FileManager.default.removeItem(at: e.part)
                 send(.fileResult(id: id, ok: false, reason: "\(error)"))
                 notice("Couldn't receive \(e.final.lastPathComponent): \(error)")
+                transfer(id) { $0.state = .failed("\(error)") }
             }
-        case .fileResult(_, let ok, let reason):
+        case .fileResult(let id, let ok, let reason):
+            if isCanceled(id) { transfer(id) { $0.state = .canceled }; return }
             notice(ok ? "The tablet saved the file in Downloads/DexCast" : "The tablet refused the file: \(reason ?? "error")")
+            transfer(id) { $0.state = ok ? .done : .failed(reason ?? "refused by the device") }
         default:
             break
         }
@@ -465,6 +476,8 @@ final class ViewerSession {
             incoming[id]?.fh.closeFile()
             incoming[id] = (rx, fh, part, final)
             notice("Receiving \(unique)…")
+            let item = TransferQueue.Item(id: id, name: unique, direction: .fromDevice, size: size, state: .sending, destination: final)
+            DispatchQueue.main.async { self.onTransferAdd?(item) }
         } catch {
             send(.fileResult(id: id, ok: false, reason: "\(error)"))
             notice("Refused a file from the tablet: \(error)")
@@ -476,23 +489,56 @@ final class ViewerSession {
         try? e.fh.close(); try? FileManager.default.removeItem(at: e.part)
         send(.fileResult(id: id, ok: false, reason: why))
         notice("Couldn't receive \(e.final.lastPathComponent): \(why)")
+        let canceledHere = isCanceled(id)
+        transfer(id) { $0.state = canceledHere ? .canceled : .failed(why) }
+    }
+
+    // MARK: Q40 transfer list
+
+    private func transfer(_ id: String, _ f: @escaping (inout TransferQueue.Item) -> Void) {
+        DispatchQueue.main.async { self.onTransferUpdate?(id, f) }
+    }
+    /// Progress at most 5 times a second per transfer, so the list never slows the picture.
+    private func progress(_ id: String, _ done: Int64) {
+        let now = Date()
+        cancelLock.lock()
+        if let t = lastProgress[id], now.timeIntervalSince(t) < 0.2 { cancelLock.unlock(); return }
+        lastProgress[id] = now
+        cancelLock.unlock()
+        transfer(id) { $0.done = done }
+    }
+    private func isCanceled(_ id: String) -> Bool { cancelLock.lock(); defer { cancelLock.unlock() }; return canceled.contains(id) }
+    /// Stops a transfer. An outgoing one ends early, so the device's checksum fails and it deletes the part;
+    /// an incoming one is refused at its next chunk and the partial file is removed here.
+    func cancelTransfer(_ id: String) {
+        cancelLock.lock(); canceled.insert(id); cancelLock.unlock()
+        queue.async { if self.incoming[id] != nil { self.failIncoming(id, "Canceled on the Mac") } }
+        transfer(id) { $0.state = .canceled }
     }
 
     /// Mac -> tablet: chunked over the control connection, SHA-256 checked by the tablet.
+    /// One file at a time (a serial queue), so transfers never crowd out the picture.
     func sendFiles(_ urls: [URL]) {
-        fileQueue.async {
-            for url in urls { self.sendFile(url) }
+        for url in urls {
+            let id = UUID().uuidString.lowercased()
+            let size = ((try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? NSNumber)?.int64Value ?? 0
+            let item = TransferQueue.Item(id: id, name: url.lastPathComponent, direction: .toDevice, size: size, source: url)
+            DispatchQueue.main.async { self.onTransferAdd?(item) }
+            fileQueue.async { self.sendFile(url, id: id) }
         }
     }
 
-    private func sendFile(_ url: URL) {
+    private func sendFile(_ url: URL, id: String) {
         let name = url.lastPathComponent
+        func fail(_ why: String) { notice(why); transfer(id) { $0.state = .failed(why) } }
+        if isCanceled(id) { return }
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
               (attrs[.type] as? FileAttributeType) == .typeRegular,
-              let size = (attrs[.size] as? NSNumber)?.int64Value else { notice("\(name) isn't a regular file"); return }
-        guard size <= FileTransfer.maxBytes else { notice("\(name) is over 2 GB"); return }
-        guard let c = queue.sync(execute: { connected ? control : nil }) else { notice("Not connected to the tablet"); return }
-        guard let reader = try? FileHandle(forReadingFrom: url) else { notice("Can't read \(name)"); return }
+              let size = (attrs[.size] as? NSNumber)?.int64Value else { fail("\(name) isn't a regular file"); return }
+        guard size <= FileTransfer.maxBytes else { fail("\(name) is over 2 GB"); return }
+        guard let c = queue.sync(execute: { connected ? control : nil }) else { fail("Not connected to the tablet"); return }
+        guard let reader = try? FileHandle(forReadingFrom: url) else { fail("Can't read \(name)"); return }
+        transfer(id) { $0.state = .sending }
         defer { try? reader.close() }
         var hasher = CryptoKit.SHA256()
         while true {
@@ -501,7 +547,6 @@ final class ViewerSession {
             hasher.update(data: d)
         }
         let sha = hasher.finalize().map { String(format: "%02x", $0) }.joined()
-        let id = UUID().uuidString.lowercased()
         let inflight = DispatchSemaphore(value: 8)
         func push(_ m: ControlMessage) -> Bool {
             guard let d = try? m.framed() else { return false }
@@ -516,11 +561,14 @@ final class ViewerSession {
         while true {
             let d = reader.readData(ofLength: FileTransfer.chunkBytes)
             if d.isEmpty { break }
-            if queue.sync(execute: { control }) !== c { notice("Lost the tablet while sending \(name)"); return }
+            if queue.sync(execute: { control }) !== c { fail("Lost the tablet while sending \(name)"); return }
+            if isCanceled(id) { break }   // fileEnd below makes the device discard the partial file
             _ = push(.fileChunk(id: id, offset: off, data: d))
             off += Int64(d.count)
+            progress(id, off)
         }
         _ = push(.fileEnd(id: id))
+        if !isCanceled(id) { transfer(id) { $0.done = size; $0.state = .verifying } }
     }
 
     private func notice(_ s: String) {
@@ -950,6 +998,10 @@ final class TabletScreenView: NSView {
     /// v4: a mapped key or shortcut (see KeyMap); the delegate handles ⌘V specially.
     var onKey: ((String) -> Void)?
     var onFiles: (([URL]) -> Void)?
+    /// Q37: false = view only. Pointer, scroll and keys stay on the Mac.
+    var controlling = true { didSet { updateRing() } }
+    /// Shortcuts that always stay on the Mac (the viewer's own menu commands), as "⌃⌥⇧⌘" + key.
+    var localShortcuts: Set<String> = []
     private var dragging = false
     private var lastMove = Date.distantPast
     private var scroll = ScrollAccumulator()
@@ -964,6 +1016,24 @@ final class TabletScreenView: NSView {
         layer?.addSublayer(displayLayer)
         scrollTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in self?.flushScroll() }
         registerForDraggedTypes([.fileURL])
+        layer?.borderWidth = 0
+        setAccessibilityLabel("Remote screen")
+    }
+
+    /// Focus indicator: an accent ring while keys and clicks go to the device; none in view-only.
+    func updateRing() {
+        let focused = window?.isKeyWindow == true && window?.firstResponder === self
+        layer?.borderWidth = controlling && focused ? 2 : 0
+        layer?.borderColor = NSColor.controlAccentColor.cgColor
+        setAccessibilityHelp(controlling ? "Clicks and keys go to the device" : "View only: nothing is sent to the device")
+    }
+    override func becomeFirstResponder() -> Bool { defer { DispatchQueue.main.async { self.updateRing() } }; return true }
+    override func resignFirstResponder() -> Bool { defer { DispatchQueue.main.async { self.updateRing() } }; return true }
+
+    static func shortcutKey(_ e: NSEvent) -> String {
+        let f = e.modifierFlags
+        return (f.contains(.control) ? "⌃" : "") + (f.contains(.option) ? "⌥" : "") + (f.contains(.shift) ? "⇧" : "") +
+            (f.contains(.command) ? "⌘" : "") + (e.charactersIgnoringModifiers?.lowercased() ?? "")
     }
 
     // v4 drag-and-drop: files dropped here go to the tablet's Downloads/DexCast.
@@ -1001,7 +1071,7 @@ final class TabletScreenView: NSView {
 
     override func mouseDown(with e: NSEvent) {
         window?.makeFirstResponder(self)
-        guard let p = point(e, clamp: false) else { return }
+        guard controlling, let p = point(e, clamp: false) else { return }
         dragging = true
         onInput?(.pointer(action: .down, x: p.x, y: p.y))
     }
@@ -1019,10 +1089,10 @@ final class TabletScreenView: NSView {
         onInput?(.pointer(action: .up, x: p.x, y: p.y))
     }
 
-    override func rightMouseDown(with e: NSEvent) { onInput?(.key("back")) }
+    override func rightMouseDown(with e: NSEvent) { if controlling { onInput?(.key("back")) } }
 
     override func scrollWheel(with e: NSEvent) {
-        guard let p = point(e, clamp: true) else { return }
+        guard controlling, let p = point(e, clamp: true) else { return }
         let r = VideoFit.contentRect(viewWidth: Double(bounds.width), viewHeight: Double(bounds.height),
                                      videoWidth: Double(videoSize.width), videoHeight: Double(videoSize.height))
         guard r.width > 0, r.height > 0 else { return }
@@ -1049,11 +1119,13 @@ final class TabletScreenView: NSView {
         }
         let ch = e.charactersIgnoringModifiers?.lowercased() ?? ""
         if !e.modifierFlags.contains(.shift), ["q", "w", "m", "h", "o", ","].contains(ch) { return super.performKeyEquivalent(with: e) }
+        if localShortcuts.contains(Self.shortcutKey(e)) || !controlling { return super.performKeyEquivalent(with: e) }
         if let k = mapped(e) { onKey?(k); return true }
         return super.performKeyEquivalent(with: e)
     }
 
     override func keyDown(with e: NSEvent) {
+        guard controlling else { super.keyDown(with: e); return }
         if let k = mapped(e) { onKey?(k); return }
         if e.modifierFlags.contains(.command) || e.modifierFlags.contains(.control) { super.keyDown(with: e); return }
         let text = (e.characters ?? "").filter { !$0.isASCII || ($0.asciiValue ?? 0) >= 0x20 && $0.asciiValue != 0x7F }
@@ -1074,9 +1146,25 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     private let slider = NSSlider(value: 0.5, minValue: 0, maxValue: 1, target: nil, action: nil)
     private var clipboardTimer: Timer?
     private var lastPasteboardCount = -1
-    private var syncClipboard = UserDefaults.standard.object(forKey: "syncClipboard") as? Bool ?? true
+    // Q39: per-device, per-direction clipboard sharing. Unknown until the device says who it is: Off.
+    private var clipPolicies = ViewerAppDelegate.loadClipPolicies()
+    private var deviceName: String?
+    private var clipPolicy: ClipboardPolicy { deviceName.map { clipPolicies.policy(for: $0) } ?? .off }
+    private var echo = ClipboardEcho()
+    private var clipItems: [NSMenuItem] = []
+    // Q37
+    private var gate = ViewerInputGate()
+    private let modeButton = NSButton(title: "Controlling", target: nil, action: nil)
+    private var controlItem: NSMenuItem?
+    // Q42
+    private var navButtons: [NSButton] = []
+    // Q40
+    private var transfers = TransferQueue()
+    private var transferWindow: TransferWindow?
+    // Q38
+    private var followRotation = UserDefaults.standard.object(forKey: "viewerFollowRotation") as? Bool ?? true
+    private var followItem: NSMenuItem?
     private var audioItem: NSMenuItem?
-    private var clipItem: NSMenuItem?
     private var qualityItems: [NSMenuItem] = []
     // v5
     private let autoBox = NSButton(checkboxWithTitle: "Auto", target: nil, action: nil)
@@ -1131,8 +1219,15 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                 NSApp.terminate(nil)
             }
         }
-        view.onInput = { [weak self] m in self?.session.sendInput(m) }
+        view.onInput = { [weak self] m in self?.sendInput(m) }
         view.onKey = { [weak self] k in self?.sendKey(k) }
+        view.localShortcuts = localShortcutKeys()
+        session.onRemoteName = { [weak self] name in self?.deviceConnected(name) }
+        session.onTransferAdd = { [weak self] i in self?.transfers.add(i); self?.transferWindow?.reload() }
+        session.onTransferUpdate = { [weak self] id, f in self?.transfers.update(id, f); self?.transferWindow?.reload() }
+        NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.keepOnScreen()
+        }
         view.onFiles = { [weak self] urls in self?.session.sendFiles(urls) }
         session.onStats = { [weak self] l, text in self?.showStats(l, text) }
         session.onNotice = { [weak self] text in self?.statsLabel.stringValue = text }
@@ -1152,6 +1247,12 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         guard s.width > 0, s.height > 0 else { return }
         let rotated = (s.width >= s.height) != (view.videoSize.width >= view.videoSize.height)
         view.videoSize = s
+        guard followRotation else {
+            // Keep the window as the user left it; the picture letterboxes inside it and clicks still map.
+            window.contentResizeIncrements = NSSize(width: 1, height: 1)
+            view.needsLayout = true
+            return
+        }
         window.contentAspectRatio = s
         if rotated {
             // The tablet turned: reshape the window to the new orientation, keeping it on screen.
@@ -1199,11 +1300,21 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         recButton.target = self
         recButton.action = #selector(toggleRecording)
         recButton.toolTip = "Record the tablet's screen and sound to Movies/DexCast"
-        let stack = NSStackView(views: [light, statsLabel, autoBox, small("Sharper"), slider, small("Faster"), recButton])
+        modeButton.bezelStyle = .rounded; modeButton.controlSize = .small
+        modeButton.target = self; modeButton.action = #selector(toggleControl)
+        modeButton.toolTip = "Switch between controlling the device and only watching it (⌃⌘I works in both)"
+        for (sym, label, sel) in [("chevron.backward", "Back", #selector(back)), ("circle", "Home", #selector(home)), ("square.on.square", "Recent apps", #selector(recents))] {
+            let b = NSButton(image: NSImage(systemSymbolName: sym, accessibilityDescription: label) ?? NSImage(), target: self, action: sel)
+            b.bezelStyle = .texturedRounded; b.controlSize = .small; b.toolTip = label
+            b.setAccessibilityLabel(label)
+            navButtons.append(b)
+        }
+        updateModeUI()
+        let stack = NSStackView(views: [light, statsLabel] + navButtons + [modeButton, autoBox, small("Sharper"), slider, small("Faster"), recButton])
         stack.orientation = .horizontal
         stack.spacing = 6
         stack.edgeInsets = NSEdgeInsets(top: 0, left: 8, bottom: 0, right: 10)
-        stack.frame = NSRect(x: 0, y: 0, width: 620, height: 28)
+        stack.frame = NSRect(x: 0, y: 0, width: 800, height: 28)
         let acc = NSTitlebarAccessoryViewController()
         acc.view = stack
         acc.layoutAttribute = .trailing
@@ -1222,6 +1333,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         light.layer?.backgroundColor = c.cgColor
         light.toolTip = "Connection: \(l.rawValue)"
         statsLabel.stringValue = text
+        updateModeUI()
     }
 
     @objc private func sliderMoved(_ s: NSSlider) {
@@ -1244,11 +1356,137 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     @objc private func toggleAudio() { session.setAudio(!session.audioOn); DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { self.syncMenuState() } }
 
-    @objc private func toggleClipboard() {
-        syncClipboard.toggle()
-        UserDefaults.standard.set(syncClipboard, forKey: "syncClipboard")
-        lastPasteboardCount = -1
+    @objc private func pickClipboard(_ item: NSMenuItem) {
+        guard let name = deviceName, let p = ClipboardPolicy(rawValue: item.representedObject as? String ?? "") else { return }
+        clipPolicies.set(p, for: name)
+        Self.saveClipPolicies(clipPolicies)
+        // Start from the current clipboard: turning sharing on never sends what was copied before.
+        lastPasteboardCount = NSPasteboard.general.changeCount
         syncMenuState()
+    }
+    /// One-shot: send what is on the Mac clipboard now, whatever the sharing setting.
+    @objc private func sendClipboardNow() {
+        guard gate.controlling, session.connected, let t = NSPasteboard.general.string(forType: .string), !t.isEmpty else { NSSound.beep(); return }
+        guard t.count <= 16_000 else { statsLabel.stringValue = "The clipboard is too long to send"; return }
+        _ = echo.shouldSend(t)
+        session.sendInput(.clipboard(t))
+        statsLabel.stringValue = "Sent the Mac clipboard to \(deviceName ?? "the device")"
+    }
+
+    static func loadClipPolicies() -> ClipboardPolicies {
+        let d = UserDefaults.standard
+        var p = d.data(forKey: "clipboardPolicies").flatMap { try? JSONDecoder().decode(ClipboardPolicies.self, from: $0) } ?? ClipboardPolicies()
+        // An older version kept one switch for every device. Only a value the user actually set is honoured,
+        // and only for the next device this Mac views (the one they were using).
+        if !d.bool(forKey: "clipboardPolicyMigrated"), let legacy = d.object(forKey: "syncClipboard") as? Bool {
+            p.legacyDefault = legacy ? .both : .off
+        }
+        return p
+    }
+    static func saveClipPolicies(_ p: ClipboardPolicies) {
+        if let data = try? JSONEncoder().encode(p) { UserDefaults.standard.set(data, forKey: "clipboardPolicies") }
+    }
+    private func deviceConnected(_ name: String) {
+        guard UIGuard.check("deviceConnected") else { return }
+        deviceName = name
+        let d = UserDefaults.standard
+        if !d.bool(forKey: "clipboardPolicyMigrated") {
+            if let legacy = clipPolicies.legacyDefault, clipPolicies.byDevice[name] == nil { clipPolicies.set(legacy, for: name) }
+            clipPolicies.legacyDefault = nil
+            Self.saveClipPolicies(clipPolicies)
+            d.set(true, forKey: "clipboardPolicyMigrated")
+        }
+        lastPasteboardCount = NSPasteboard.general.changeCount
+        syncMenuState(); updateModeUI()
+    }
+
+    // MARK: Q37 control / view only
+
+    private func sendInput(_ m: ControlMessage) { if let m = gate.filter(m) { session.sendInput(m) } }
+    @objc func toggleControl() {
+        let on = !gate.controlling
+        for m in gate.setControlling(on) { session.sendInput(m) }   // release anything held first
+        view.controlling = on
+        updateModeUI(); syncMenuState()
+        statsLabel.stringValue = on ? "Controlling \(deviceName ?? "the device")" : "View only — nothing you do here reaches the device"
+        Status.emit(["event": "viewer-input", "controlling": on])
+    }
+    private func updateModeUI() {
+        let on = gate.controlling
+        modeButton.title = on ? "Controlling" : "View Only"
+        modeButton.contentTintColor = on ? .controlAccentColor : .secondaryLabelColor
+        modeButton.setAccessibilityValue(on ? "Controlling the device" : "View only")
+        let live = session?.connected == true && on
+        for b in navButtons {
+            b.isEnabled = live
+            b.toolTip = (b.accessibilityLabel() ?? "") + (live ? " on \(deviceName ?? "the device")" : on ? " (not connected)" : " (view only)")
+        }
+        controlItem?.title = on ? "Switch to View Only" : "Control This Device"
+    }
+    private func localShortcutKeys() -> Set<String> {
+        var out: Set<String> = []
+        func walk(_ m: NSMenu) {
+            for i in m.items {
+                if let sub = i.submenu { walk(sub); continue }
+                guard !i.keyEquivalent.isEmpty, (i.target as AnyObject?) === self else { continue }
+                // Navigation shortcuts (Back, Home, Recents) are meant for the device anyway.
+                if let a = i.action, [#selector(back), #selector(home), #selector(recents)].contains(a) { continue }
+                let f = i.keyEquivalentModifierMask
+                let upper = i.keyEquivalent != i.keyEquivalent.lowercased()
+                out.insert((f.contains(.control) ? "⌃" : "") + (f.contains(.option) ? "⌥" : "") + (f.contains(.shift) || upper ? "⇧" : "") +
+                           (f.contains(.command) ? "⌘" : "") + i.keyEquivalent.lowercased())
+            }
+        }
+        if let m = NSApp.mainMenu { walk(m) }
+        return out
+    }
+    func windowDidResignKey(_ n: Notification) {
+        // Nothing stays held on the device when the Mac's attention moves elsewhere.
+        if gate.controlling { for m in gate.setControlling(false) { session.sendInput(m) }; _ = gate.setControlling(true) }
+        view.updateRing()
+    }
+    func windowDidBecomeKey(_ n: Notification) { view.updateRing() }
+
+    // MARK: Q38 size and orientation
+
+    @objc private func fitWindow() {
+        let vis = window.screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? .zero
+        let f = ViewerSizing.fitSize(video: (Double(view.videoSize.width), Double(view.videoSize.height)), visible: (Double(vis.width), Double(vis.height)))
+        window.setContentSize(NSSize(width: f.w, height: f.h)); window.center()
+    }
+    @objc private func actualSize() {
+        let scr = window.screen ?? NSScreen.main
+        let vis = scr?.visibleFrame ?? .zero
+        let n = ViewerSizing.nativeSize(video: (Double(view.videoSize.width), Double(view.videoSize.height)), scale: Double(scr?.backingScaleFactor ?? 2),
+                                        visible: (Double(vis.width), Double(vis.height - 28)))
+        window.setContentSize(NSSize(width: n.w, height: n.h))
+        if !vis.contains(window.frame) { window.center() }
+        statsLabel.stringValue = n.exact ? "Actual size: one device pixel per screen pixel" : "Actual size doesn't fit this screen — shown as large as it fits"
+    }
+    @objc private func toggleFollowRotation() {
+        followRotation.toggle()
+        UserDefaults.standard.set(followRotation, forKey: "viewerFollowRotation")
+        if followRotation { window.contentAspectRatio = view.videoSize; fitWindow() }
+        syncMenuState()
+    }
+    /// After a display is removed, bring the window back onto one that exists.
+    private func keepOnScreen() {
+        guard let w = window else { return }
+        if !NSScreen.screens.contains(where: { $0.visibleFrame.intersects(w.frame) }) || w.screen == nil {
+            fitWindow()
+        }
+    }
+
+    // MARK: Q40 transfers
+
+    @objc private func showTransfers() {
+        if transferWindow == nil {
+            transferWindow = TransferWindow(items: { [weak self] in self?.transfers.items ?? [] },
+                cancel: { [weak self] id in if self?.transfers.item(id)?.state.isFinished == false { self?.session.cancelTransfer(id) } },
+                retry: { [weak self] id in if let u = self?.transfers.retrySource(id) { self?.session.sendFiles([u]) } },
+                clear: { [weak self] in self?.transfers.clearFinished(); self?.transferWindow?.reload() })
+        }
+        transferWindow?.show()
     }
 
     @objc private func chooseFiles() {
@@ -1274,30 +1512,37 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     private func syncMenuState() {
         audioItem?.state = session.audioOn ? .on : .off
-        clipItem?.state = syncClipboard ? .on : .off
+        for i in clipItems {
+            if let r = i.representedObject as? String { i.state = clipPolicy.rawValue == r ? .on : .off; i.isEnabled = deviceName != nil }
+        }
+        followItem?.state = followRotation ? .on : .off
+        controlItem?.state = .off
         for i in qualityItems { i.state = !session.autoQuality && (i.representedObject as? String) == session.preset.rawValue ? .on : .off }
         autoItem?.state = session.autoQuality ? .on : .off
     }
 
     /// ⌘V: send the Mac clipboard first so the tablet pastes what you expect.
     private func sendKey(_ k: String) {
+        guard gate.controlling else { return }
+        // ⌘V is a deliberate paste: it sends the Mac clipboard once, whatever the sharing setting.
         if k == "paste", let t = NSPasteboard.general.string(forType: .string), !t.isEmpty {
+            _ = echo.shouldSend(t)
             session.sendInput(.clipboard(String(t.prefix(16_000))))
         }
-        session.sendInput(.key(k))
+        sendInput(.key(k))
     }
 
     private func pollClipboard() {
-        guard syncClipboard, session.connected else { return }
+        guard clipPolicy.sends, session.connected else { return }
         let pb = NSPasteboard.general
         guard pb.changeCount != lastPasteboardCount else { return }
         lastPasteboardCount = pb.changeCount
-        if let t = pb.string(forType: .string), !t.isEmpty, t.count <= 16_000 { session.sendInput(.clipboard(t)) }
+        if let t = pb.string(forType: .string), !t.isEmpty, t.count <= 16_000, echo.shouldSend(t) { session.sendInput(.clipboard(t)) }
     }
 
     private func receiveClipboard(_ text: String) {
         guard UIGuard.check("receiveClipboard") else { return }
-        guard syncClipboard else { return }
+        guard clipPolicy.receives, echo.shouldApply(text) else { return }
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setString(text, forType: .string)
@@ -1308,9 +1553,10 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     func applicationShouldTerminateAfterLastWindowClosed(_ app: NSApplication) -> Bool { true }
     func applicationWillTerminate(_ n: Notification) { session?.stop() }
 
-    @objc func back() { session.sendInput(.key("back")) }
-    @objc func home() { session.sendInput(.key("home")) }
-    @objc func recents() { session.sendInput(.key("recents")) }
+    // Q42: these go through the same gate, so View Only also disables them.
+    @objc func back() { sendInput(.key("back")) }
+    @objc func home() { sendInput(.key("home")) }
+    @objc func recents() { sendInput(.key("recents")) }
 
     private func buildMenu() {
         let main = NSMenu()
@@ -1348,10 +1594,122 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         t.addItem(.separator())
         let a = NSMenuItem(title: "Play Tablet Audio", action: #selector(toggleAudio), keyEquivalent: "")
         a.target = self; audioItem = a; t.addItem(a)
-        let c = NSMenuItem(title: "Sync Clipboard", action: #selector(toggleClipboard), keyEquivalent: "")
-        c.target = self; clipItem = c; t.addItem(c)
+        let clipRoot = NSMenuItem(title: "Share Clipboard", action: nil, keyEquivalent: "")
+        let cm = NSMenu(title: "Share Clipboard")
+        for p in ClipboardPolicy.allCases {
+            let i = NSMenuItem(title: p.label, action: #selector(pickClipboard(_:)), keyEquivalent: "")
+            i.target = self; i.representedObject = p.rawValue; clipItems.append(i); cm.addItem(i)
+        }
+        cm.addItem(.separator())
+        let now = NSMenuItem(title: "Send Mac Clipboard Now", action: #selector(sendClipboardNow), keyEquivalent: "v")
+        now.keyEquivalentModifierMask = [.command, .option]; now.target = self; cm.addItem(now)
+        let pull = NSMenuItem(title: "Get Device Clipboard Now (not supported by this device)", action: nil, keyEquivalent: "")
+        pull.isEnabled = false; cm.addItem(pull)
+        let note = NSMenuItem(title: "Each device starts with sharing Off.", action: nil, keyEquivalent: ""); note.isEnabled = false; cm.addItem(note)
+        clipRoot.submenu = cm; t.addItem(clipRoot)
+        t.addItem(.separator())
+        let tr = NSMenuItem(title: "Transfers…", action: #selector(showTransfers), keyEquivalent: "t")
+        tr.keyEquivalentModifierMask = [.command, .option]; tr.target = self; t.addItem(tr)
         tabletItem.submenu = t
+
+        let viewItem = NSMenuItem(); main.addItem(viewItem)
+        let v = NSMenu(title: "View")
+        let ctl = NSMenuItem(title: "Switch to View Only", action: #selector(toggleControl), keyEquivalent: "i")
+        ctl.keyEquivalentModifierMask = [.command, .control]; ctl.target = self; controlItem = ctl; v.addItem(ctl)
+        v.addItem(.separator())
+        let fit = NSMenuItem(title: "Fit to Screen", action: #selector(fitWindow), keyEquivalent: "0")
+        fit.target = self; v.addItem(fit)
+        let one = NSMenuItem(title: "Actual Size", action: #selector(actualSize), keyEquivalent: "1")
+        one.target = self; v.addItem(one)
+        let fr = NSMenuItem(title: "Follow Device Rotation", action: #selector(toggleFollowRotation), keyEquivalent: "")
+        fr.target = self; followItem = fr; v.addItem(fr)
+        viewItem.submenu = v
         NSApp.mainMenu = main
+    }
+}
+
+/// Q40: list of file transfers with progress, Cancel, Retry, Reveal and Open.
+final class TransferWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate {
+    private let window: NSWindow
+    private let table = NSTableView()
+    private let itemsFn: () -> [TransferQueue.Item]
+    private let cancel: (String) -> Void, retry: (String) -> Void, clear: () -> Void
+    private var rows: [TransferQueue.Item] = []
+    private let cancelB = NSButton(title: "Cancel", target: nil, action: nil)
+    private let retryB = NSButton(title: "Retry", target: nil, action: nil)
+    private let revealB = NSButton(title: "Show in Finder", target: nil, action: nil)
+    private let openB = NSButton(title: "Open", target: nil, action: nil)
+
+    init(items: @escaping () -> [TransferQueue.Item], cancel: @escaping (String) -> Void, retry: @escaping (String) -> Void, clear: @escaping () -> Void) {
+        itemsFn = items; self.cancel = cancel; self.retry = retry; self.clear = clear
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 620, height: 320), styleMask: [.titled, .closable, .resizable, .utilityWindow], backing: .buffered, defer: true)
+        super.init()
+        window.title = "Transfers"; window.isReleasedWhenClosed = false
+        for (id, title, w) in [("name", "File", 230.0), ("dir", "To / From", 110.0), ("progress", "Progress", 110.0), ("state", "Status", 150.0)] {
+            let c = NSTableColumn(identifier: .init(id)); c.title = title; c.width = w; table.addTableColumn(c)
+        }
+        table.dataSource = self; table.delegate = self
+        let sc = NSScrollView(); sc.documentView = table; sc.hasVerticalScroller = true
+        for (b, sel) in [(cancelB, #selector(doCancel)), (retryB, #selector(doRetry)), (revealB, #selector(doReveal)), (openB, #selector(doOpen))] { b.target = self; b.action = sel }
+        let clearB = NSButton(title: "Clear Finished", target: self, action: #selector(doClear))
+        let bar = NSStackView(views: [cancelB, retryB, revealB, openB, clearB])
+        let col = NSStackView(views: [sc, bar]); col.orientation = .vertical; col.alignment = .leading
+        col.edgeInsets = NSEdgeInsets(top: 10, left: 10, bottom: 10, right: 10)
+        sc.widthAnchor.constraint(equalTo: col.widthAnchor, constant: -20).isActive = true
+        window.contentView = col
+        window.center()
+    }
+    func show() { window.makeKeyAndOrderFront(nil); reload() }
+    func reload() {
+        guard window.isVisible else { return }   // the list is cheap to rebuild when shown
+        let sel = selected?.id
+        rows = itemsFn().reversed()
+        table.reloadData()
+        if let sel = sel, let k = rows.firstIndex(where: { $0.id == sel }) { table.selectRowIndexes([k], byExtendingSelection: false) }
+        updateButtons()
+    }
+    private var selected: TransferQueue.Item? { rows.indices.contains(table.selectedRow) ? rows[table.selectedRow] : nil }
+    private func localFile(_ i: TransferQueue.Item) -> URL? {
+        let u = i.direction == .fromDevice ? i.destination : i.source
+        guard let f = u, FileManager.default.fileExists(atPath: f.path), i.direction == .toDevice || i.state == .done else { return nil }
+        return f
+    }
+    private func updateButtons() {
+        let i = selected
+        cancelB.isEnabled = i.map { !$0.state.isFinished } ?? false
+        retryB.isEnabled = i.map { $0.direction == .toDevice && ($0.state == .canceled || { if case .failed = $0.state { return true }; return false }($0)) } ?? false
+        revealB.isEnabled = i.flatMap(localFile) != nil
+        openB.isEnabled = i.flatMap(localFile) != nil
+    }
+    func tableViewSelectionDidChange(_ n: Notification) { updateButtons() }
+    @objc private func doCancel() { if let i = selected { cancel(i.id) } }
+    @objc private func doRetry() { if let i = selected { retry(i.id) } }
+    @objc private func doReveal() { if let i = selected, let f = localFile(i) { NSWorkspace.shared.activateFileViewerSelecting([f]) } }
+    @objc private func doOpen() { if let i = selected, let f = localFile(i) { NSWorkspace.shared.open(f) } }
+    @objc private func doClear() { clear() }
+
+    func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
+    func tableView(_ tableView: NSTableView, viewFor col: NSTableColumn?, row: Int) -> NSView? {
+        let i = rows[row]
+        switch col?.identifier.rawValue {
+        case "progress":
+            let p = NSProgressIndicator(); p.isIndeterminate = false; p.minValue = 0; p.maxValue = 1; p.doubleValue = i.progress
+            p.style = .bar; p.controlSize = .small
+            p.setAccessibilityValue("\(Int(i.progress * 100)) percent")
+            return p
+        default:
+            let text: String
+            switch col?.identifier.rawValue {
+            case "name": text = i.name
+            case "dir": text = i.direction == .toDevice ? "To device" : "From device"
+            default:
+                let size = ByteCountFormatter.string(fromByteCount: i.size, countStyle: .file)
+                text = i.state.label + (i.state == .sending ? " · \(size)" : "")
+            }
+            let t = NSTextField(labelWithString: text); t.lineBreakMode = .byTruncatingMiddle; t.font = .systemFont(ofSize: 12)
+            if case .failed = i.state { t.textColor = .systemRed }
+            return t
+        }
     }
 }
 
