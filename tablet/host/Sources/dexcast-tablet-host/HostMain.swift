@@ -104,7 +104,10 @@ func fail(_ msg: String) -> Never {
 /// Machine-readable status for the DexCast app (one JSON object per line).
 enum Status {
     private static let lock = NSLock()
+    /// C17: the last 500 status events, redacted, for the local diagnostic report.
+    static let recorder = FlightRecorder(capacity: 500)
     static func emit(_ obj: [String: Any]) {
+        recorder.record(obj)
         guard let d = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]),
               let s = String(data: d, encoding: .utf8) else { return }
         lock.lock()

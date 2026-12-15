@@ -99,6 +99,15 @@ final class MixerController {
     private var lastTruth: OutputTruth?
     var onTruth: ((OutputTruth, [String: Double]) -> Void)?
 
+    /// Q14: the program (exactly what is sent, privacy card included) for the pop-out monitor. Same buffers, no extra render.
+    var onProgram: ((CVPixelBuffer) -> Void)?
+    private var programWanted = false
+    /// Q26: one source's latest decoded frame for the local inspect window.
+    var onInspect: ((CVPixelBuffer) -> Void)?
+    private var inspectID: String?
+    func setProgramMonitor(_ on: Bool) { q.async { self.programWanted = on } }
+    func setInspect(_ id: String?) { q.async { self.inspectID = id } }
+
     func setPrivacy(_ on: Bool) {
         q.async {
             self.privacy = on
@@ -123,6 +132,14 @@ final class MixerController {
 
     func ensure(_ s: MixerSource) {
         guard sources[s.id] == nil else { return }
+        sources[s.id] = s
+        s.start()
+        sync()
+    }
+
+    /// Q18: replace one input in place. Its last good frame is kept (held, marked stale) until the new one delivers.
+    func restart(_ s: MixerSource) {
+        sources[s.id]?.stop()
         sources[s.id] = s
         s.start()
         sync()
@@ -251,6 +268,13 @@ final class MixerController {
         }
         if now - lastTruthTime >= 0.5 { reportTruth(now: now) }
         frameNo += 1
+        if frameNo % 2 == 1 {
+            if programWanted {
+                let program = privacy ? (privacyCard ?? pb) : pb
+                if !privacy || privacyCard != nil { DispatchQueue.main.async { self.onProgram?(program) } }
+            }
+            if let id = inspectID, let g = lastGood[id] { let b = g.buffer; DispatchQueue.main.async { self.onInspect?(b) } }
+        }
         if frameNo % 2 == 0 {
             let preview: CVPixelBuffer
             if let draftEngine {
@@ -354,6 +378,8 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     private var scrollConstraints: [NSLayoutConstraint] = []
     private lazy var compactConstraint: NSLayoutConstraint? = controlsScroll?.heightAnchor.constraint(equalToConstant: 0)
     private var palette: CommandPalette?
+    private var programMonitor: FrameWindow?
+    private var inspector: FrameWindow?
     /// Q10: copied look (this session only).
     private var lookClip: LookClipboard?
     /// Q33: the live scene before the last scene switch.
@@ -422,6 +448,8 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             self.preview.layer?.contents = surface
             self.overlay.holdingSources = holding
         }
+        mixer.onProgram = { [weak self] pb in self?.programMonitor?.show(pb) }
+        mixer.onInspect = { [weak self] pb in self?.inspector?.show(pb) }
         mixer.onOutput = { [weak self] name, err in self?.showOutput(name, err) }
         mixer.onTruth = { [weak self] truth, ages in self?.showTruth(truth, ages: ages) }
         mixer.setPrivacy(privacyOn)
@@ -1380,6 +1408,9 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         addMenuItem(menu, "Add Android camera…", #selector(addAndroidForTile(_:)), info: ["slot": slot])
         addMenuItem(menu, "Empty / remove", #selector(assignSource(_:)), info: ["slot": slot], checked: current == nil, enabled: current != nil)
         if let id = current {
+            addMenuItem(menu, "Inspect This Camera (local only)", #selector(inspectCameraItem(_:)), info: ["slot": slot, "id": id])
+            addMenuItem(menu, "Reconnect This Camera", #selector(reconnectCameraItem(_:)), info: ["id": id],
+                        enabled: choices.contains { $0.id == id })
             addMenuItem(menu, "Rename This Camera…", #selector(renameCameraItem(_:)), info: ["id": id])
             addMenuItem(menu, "Favorite Camera (listed first)", #selector(favoriteCameraItem(_:)), info: ["id": id], checked: devices.record(id)?.favorite == true)
         }
@@ -1771,6 +1802,14 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         compact.state = UserDefaults.standard.bool(forKey: "mixerCompact") ? .on : .off
         win.addItem(compact)
         win.addItem(item("Reset Window Position", #selector(resetWindowPosition), "", [], target: self))
+        win.addItem(.separator())
+        win.addItem(item("Program Monitor (what the call sees)", #selector(toggleProgramMonitor), "p", [.command, .control], target: self))
+        win.addItem(item("Inspect Selected Camera", #selector(inspectSelected), "i", [.command, .option], target: self))
+        let help = NSMenu(title: "Help")
+        help.addItem(item("Save Diagnostic Report…", #selector(saveDiagnostics), "", [], target: self))
+        help.addItem(item("Copy Diagnostic Report", #selector(copyDiagnostics), "", [], target: self))
+        let hi = NSMenuItem(title: "Help", action: nil, keyEquivalent: ""); hi.submenu = help; bar.addItem(hi)
+        NSApp.helpMenu = help
         let wi = NSMenuItem(title: "Window", action: nil, keyEquivalent: ""); wi.submenu = win; bar.addItem(wi)
         NSApp.windowsMenu = win
         return bar
@@ -2404,6 +2443,83 @@ extension MixerAppDelegate: NSMenuDelegate {
         palette?.show(over: window, menu: NSApp.mainMenu)
     }
 
+    // MARK: Q18 per-camera recovery
+
+    /// Restarts only this camera's input. Other cameras, the output and the call keep running; while it comes back
+    /// its tile holds the last good frame (shown as "No fresh frames"), never another person's camera.
+    @objc func reconnectCameraItem(_ item: NSMenuItem) {
+        guard let id = info(item)["id"] as? String, let ch = choices.first(where: { $0.id == id }) else { NSSound.beep(); return }
+        Status.emit(["event": "mixer-source-reconnect", "source": id])
+        mixer.restart(ch.make())
+        showNotice("Reconnecting \(sourceTitle(id, ch.label)). The other cameras and the call are not interrupted.")
+    }
+
+    // MARK: Q14 program monitor, Q26 inspect, C17 diagnostics
+
+    @objc func toggleProgramMonitor() {
+        if let m = programMonitor, m.window.isVisible { m.window.performClose(nil); return }
+        let m = programMonitor ?? FrameWindow(title: "Program — what the call sees", note: "Clean output. No editing marks. Closing it doesn't change the call.",
+                                              autosave: "mixerProgramMonitor", allowsOnTop: true)
+        m.onClose = { [weak self] in self?.mixer.setProgramMonitor(false) }
+        programMonitor = m
+        mixer.setProgramMonitor(true)
+        m.window.makeKeyAndOrderFront(nil)
+    }
+    @objc func inspectSelected() {
+        guard let slot = activeSlot, let id = scene.slots[safe: slot] ?? nil else { NSSound.beep(); return }
+        inspect(id)
+    }
+    @objc func inspectCameraItem(_ item: NSMenuItem) { if let id = info(item)["id"] as? String { inspect(id) } }
+    private func inspect(_ id: String) {
+        let name = sourceTitle(id, choices.first { $0.id == id }?.label ?? id)
+        let w = inspector ?? FrameWindow(title: "", note: "Local only. The call and the other tiles are not changed.", autosave: "mixerInspector", allowsOnTop: false)
+        w.window.title = "Inspect: \(name)"
+        w.onClose = { [weak self] in self?.mixer.setInspect(nil) }
+        inspector = w
+        mixer.setInspect(id)
+        w.window.makeKeyAndOrderFront(nil)
+    }
+
+    private func diagnosticText() -> String {
+        let live = studio.liveScene
+        var mixerKV: [String: String] = ["layout": live.layout.rawValue, "studioMode": "\(studio.enabled)", "draftPending": "\(studio.hasPendingChanges)",
+                                         "privacy": "\(privacyOn)", "breakCard": "\(live.overlays?.brbCard?.enabled == true)",
+                                         "output": lastTruth?.text ?? "unknown", "outputState": lastTruth?.state.rawValue ?? "unknown",
+                                         "liveSources": live.visible().compactMap { $0 }.joined(separator: ", "),
+                                         "locks": (live.locks ?? []).map(String.init).joined(separator: ",")]
+        for (id, age) in lastAges { mixerKV["frameAge " + id] = String(format: "%.1f s", age) }
+        let perm: String
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        case .authorized: perm = "granted"; case .denied: perm = "denied"; case .restricted: perm = "restricted"
+        case .notDetermined: perm = "not asked yet"; @unknown default: perm = "unknown"
+        }
+        let info = Bundle.main.infoDictionary ?? [:]
+        let build = "\(info["CFBundleShortVersionString"] as? String ?? "?") (\(info["CFBundleVersion"] as? String ?? "?")) mixer 0.8.11"
+        return DiagnosticReport.make(build: build, os: ProcessInfo.processInfo.operatingSystemVersionString,
+                                     sections: [("Mixer", mixerKV),
+                                                ("Permissions", ["camera": perm]),
+                                                ("Sources", Dictionary(uniqueKeysWithValues: availableSources.sorted().map { ($0, mixer.sources[$0] == nil ? "not running" : "running") })),
+                                                ("Suggested next step", ["next": lastTruth.map { $0.state == .sendingFresh ? "Nothing to fix." : $0.text } ?? "Open Check Readiness (⇧⌘R)."])],
+                                     recorder: Status.recorder)
+    }
+    @objc func copyDiagnostics() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(diagnosticText(), forType: .string)
+        showNotice("Diagnostic report copied. It stays on this Mac unless you paste it somewhere.")
+    }
+    @objc func saveDiagnostics() {
+        guard let window = window else { return }
+        let p = NSSavePanel()
+        let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd HHmm"
+        p.nameFieldStringValue = "DexCast Diagnostic \(f.string(from: Date())).txt"; p.allowedContentTypes = [.plainText]
+        let text = diagnosticText()
+        p.beginSheetModal(for: window) { [weak self] r in
+            guard r == .OK, let url = p.url else { return }
+            do { try text.write(to: url, atomically: true, encoding: .utf8); self?.showNotice("Saved the diagnostic report.") }
+            catch { self?.showNotice("Couldn't save: \(error.localizedDescription)") }
+        }
+    }
+
     @objc func recallPrevious() {
         guard let p = recall.previous else { showNotice("No previous scene yet. It appears after you switch scenes or go live."); return }
         switchScene(to: p, name: "Previous scene")
@@ -2488,6 +2604,66 @@ extension MixerAppDelegate: NSMenuDelegate {
             } catch { self.showNotice("That file isn't a DexCast scene export. Nothing was changed.") }
         }
     }
+}
+
+/// Q14 / Q26: a plain window that shows CVPixelBuffers it is handed (aspect-fit, no overlays, no capture of its own).
+final class FrameWindow: NSObject, NSWindowDelegate {
+    let window: NSWindow
+    private let view = NSView()
+    var onClose: (() -> Void)?
+
+    init(title: String, note: String, autosave: String, allowsOnTop: Bool) {
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 400), styleMask: [.titled, .closable, .resizable, .miniaturizable],
+                          backing: .buffered, defer: false)
+        super.init()
+        window.title = title
+        window.isReleasedWhenClosed = false
+        window.delegate = self
+        window.contentAspectRatio = NSSize(width: 16, height: 9)
+        window.minSize = NSSize(width: 240, height: 160)
+        view.wantsLayer = true
+        view.layer?.backgroundColor = NSColor.black.cgColor
+        view.layer?.contentsGravity = .resizeAspect
+        view.setAccessibilityLabel(title)
+        view.setAccessibilityHelp(note)
+        view.toolTip = note
+        let content = NSView()
+        view.translatesAutoresizingMaskIntoConstraints = false
+        content.addSubview(view)
+        var cs = [view.leadingAnchor.constraint(equalTo: content.leadingAnchor), view.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+                  view.topAnchor.constraint(equalTo: content.topAnchor)]
+        if allowsOnTop {
+            let onTop = NSButton(checkboxWithTitle: "Keep on top", target: self, action: #selector(toggleOnTop(_:)))
+            onTop.font = .systemFont(ofSize: 12)
+            onTop.state = UserDefaults.standard.bool(forKey: autosave + "OnTop") ? .on : .off
+            window.level = onTop.state == .on ? .floating : .normal
+            onTop.translatesAutoresizingMaskIntoConstraints = false
+            content.addSubview(onTop)
+            cs += [onTop.topAnchor.constraint(equalTo: view.bottomAnchor, constant: 4), onTop.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 8),
+                   onTop.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -4)]
+            self.autosaveKey = autosave
+        } else {
+            cs.append(view.bottomAnchor.constraint(equalTo: content.bottomAnchor))
+        }
+        NSLayoutConstraint.activate(cs)
+        window.contentView = content
+        if !window.setFrameUsingName(autosave) { window.center() }
+        window.setFrameAutosaveName(autosave)
+    }
+
+    private var autosaveKey = ""
+
+    @objc private func toggleOnTop(_ b: NSButton) {
+        window.level = b.state == .on ? .floating : .normal
+        UserDefaults.standard.set(b.state == .on, forKey: autosaveKey + "OnTop")
+    }
+
+    func show(_ pb: CVPixelBuffer) {
+        guard window.isVisible, let surface = CVPixelBufferGetIOSurface(pb)?.takeUnretainedValue() else { return }
+        view.layer?.contents = surface
+    }
+
+    func windowWillClose(_ notification: Notification) { view.layer?.contents = nil; onClose?() }
 }
 
 /// C19: searchable list of every menu command, with its shortcut. Runs the same action the menu item runs, so
