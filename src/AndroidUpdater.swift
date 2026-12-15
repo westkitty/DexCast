@@ -43,7 +43,11 @@ final class AndroidUpdater {
             return
         }
         let current = installed ?? "DexCast is not installed"
-        let alert = dialog("Update \(device.label)?", "Current version: \(current)\nNew version: \(version)\nApp data stays on the device.")
+        // C18: never update in the middle of a session without a deliberate yes.
+        let live = WebcamMixerController.shared.outputState == OutputState.sendingFresh.rawValue || TabletMirrorController.shared.running
+            || TabletViewers.shared.keys.contains { TabletViewers.shared.controller($0).running }
+        let warning = live ? "\n\nDexCast is live right now (webcam, casting or viewing). Updating restarts the Android app and interrupts it." : ""
+        let alert = dialog("Update \(device.label)?", "Current version: \(current)\nNew version: \(version)\nApp data stays on the device." + warning)
         alert.addButton(withTitle: "Update")
         alert.addButton(withTitle: "Cancel")
         guard alert.runModal() == .alertFirstButtonReturn else { return }

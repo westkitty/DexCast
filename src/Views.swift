@@ -189,6 +189,18 @@ struct SidebarView: View {
             }
             .padding(.bottom, 8)
 
+            Button(action: { selectedTab = 0 }) {
+                HStack {
+                    Image(systemName: "house")
+                    Text("Home")
+                    Spacer()
+                }
+                .padding(10)
+                .background(RoundedRectangle(cornerRadius: 8).fill(selectedTab == 0 ? Color.white.opacity(0.08) : Color.clear))
+                .foregroundColor(selectedTab == 0 ? .white : .secondary)
+            }
+            .buttonStyle(.plain)
+
             Button(action: { selectedTab = 4 }) {
                 HStack {
                     Image(systemName: "ipad.landscape")
@@ -332,6 +344,7 @@ struct HeaderView: View {
     
     private var title: String {
         switch selectedTab {
+        case 0: return "Home"
         case 1: return "Fire Stick"
         case 2: return "Fire Stick setup"
         case 3: return "Logs"
@@ -737,7 +750,7 @@ struct LogView: View {
 
 struct ContentView: View {
     @StateObject private var state = AppState.shared
-    @State private var selectedTab = 4 // default to Tablet (primary flow); Fire Stick dashboard is tab 1
+    @State private var selectedTab = 0 // C01: Home ("What do you want to do?"); Tablet is 4, Fire Stick dashboard 1
     @State private var wizardStep = 0
     
     let wizardSteps = [
@@ -788,10 +801,13 @@ struct ContentView: View {
             SidebarView(state: state, selectedTab: $selectedTab)
             
             VStack(alignment: .leading, spacing: 0) {
+                CommandBar()
                 HeaderView(selectedTab: selectedTab, profileName: state.profileName)
                 
                 ScrollView {
-                    if selectedTab == 1 {
+                    if selectedTab == 0 {
+                        HomeView(selectedTab: $selectedTab)
+                    } else if selectedTab == 1 {
                         DashboardView(state: state)
                     } else if selectedTab == 2 {
                         SetupWizardView(state: state, wizardStep: $wizardStep, wizardSteps: wizardSteps)

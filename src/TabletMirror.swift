@@ -320,6 +320,14 @@ struct TabletView: View {
         }
     }
 
+    private var destinationSummary: String {
+        let what = tablet.castWindowID != nil ? "the window “\(tablet.castWindowName)”" : (tablet.extend ? "a new extended display" : "this Mac's screen")
+        let to = tablet.trustedTabletName.isEmpty ? "the first tablet that enters this Mac's pairing code" : tablet.trustedTabletName
+        let sound = tablet.sendAudio ? "with Mac sound" : "no sound"
+        let input = tablet.accessibilityGranted ? "the tablet can click and type on the Mac" : "the tablet can't control the Mac"
+        return "Sends \(what) to \(to) · \(sound) · \(input)."
+    }
+
     private var mirrorPanel: some View {
         VStack(alignment: .leading, spacing: 18) {
             HStack(spacing: 16) {
@@ -344,6 +352,11 @@ struct TabletView: View {
                            status: tablet.clientName.isEmpty ? "idle" : "ok")
             }
 
+            // C22: name what goes where before starting.
+            Text(destinationSummary)
+                .font(.system(size: 12)).foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityLabel("Before you start: " + destinationSummary)
             Button(action: tablet.toggle) {
                 Label(tablet.running ? "Stop casting" : "Start casting",
                       systemImage: tablet.running ? "stop.fill" : "play.fill")
