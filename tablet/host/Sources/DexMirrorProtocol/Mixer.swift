@@ -292,6 +292,8 @@ public struct MixScene: Equatable, Codable {
     /// v8.8: per-slot zoom / pan / colour / transform (missing = normal). Optional so older scenes load unchanged.
     public var looks: [Int: TileLook]? = nil
     public var overlays: MixOverlays? = nil
+    /// Confidence release (Q04): slots whose geometry/framing is locked. Optional so older scenes load unchanged.
+    public var locks: [Int]? = nil
 
     public var currentParams: MixParams {
         get { params[layout.rawValue] ?? MixParams() }
@@ -315,6 +317,7 @@ public struct MixScene: Equatable, Codable {
         params = (try? c.decodeIfPresent([String: MixParams].self, forKey: .params)) ?? [:]
         looks = try? c.decodeIfPresent([Int: TileLook].self, forKey: .looks)
         overlays = try? c.decodeIfPresent(MixOverlays.self, forKey: .overlays)
+        locks = (try? c.decodeIfPresent([Int].self, forKey: .locks))?.filter { (0..<Self.slotCount).contains($0) }
     }
 
     /// Slot indexes shown, in tile order: the main first for main-based layouts, then the other filled

@@ -230,6 +230,20 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     private var statusTimer: Timer?
     /// v8.8: "Adjust this feed" panel (colour + transform), opened from a tile's ⋯ menu.
     let lookPanel = LookPanelController()
+    /// Q03: separate undo for the live scene and the Studio Mode draft. The Edit menu's Undo / Redo reach these
+    /// through windowWillReturnUndoManager, so undo in a draft never changes what is on air.
+    let liveUndo = UndoManager(), draftUndo = UndoManager()
+    private var committedScene = MixScene()
+    private var undoReady = false
+    private var restoringUndo = false
+    private var lastNudge: (slot: Int, at: Date)?
+    /// Q08: a compact toolbar beside the selected tile (an editor control, never part of the output picture).
+    private let tileToolbar = NSStackView()
+    private let sizeControl = NSSegmentedControl(labels: ["Small", "Medium", "Large"], trackingMode: .momentary, target: nil, action: nil)
+    private let lockButton = NSButton(title: "Lock", target: nil, action: nil)
+    private let hideButton = NSButton(title: "Hide", target: nil, action: nil)
+    private let positionButton = NSButton(title: "Position…", target: nil, action: nil)
+    private let moreButton = NSButton(title: "More…", target: nil, action: nil)
 
     private static let sceneKey = "mixerScene"
     private static let androidKey = "mixerAndroidCameras"
@@ -391,10 +405,10 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         resetButton.target = self; resetButton.action = #selector(resetLayout)
         // v8.9: three short lines instead of one 64-word paragraph (easier to scan; same facts).
         let hint = NSTextField(wrappingLabelWithString: """
-        • Drag a picture to move it. Scroll or pinch to zoom. Double-click to reset.
-        • Hold ⌥ Option and drag to move a picture-in-picture window. Drag its edges to resize.
-        • Click ⋯ or right-click a tile to pick its camera, color, framing, crop and more.
-        • Keyboard: ⌘1 … ⌘0 pick a layout, ⌘] picks the next tile, ⌘K opens its ⋯ menu.
+        • Drag the grip to move the tile. Drag the picture to frame it.
+        • Drag a tile's edges to resize it. Scroll or pinch to zoom. Double-click to reset.
+        • Click a tile for its toolbar. Arrow keys nudge it. Click ⋯ or right-click for its menu.
+        • Keyboard: ⌘1 … ⌘0 pick a layout, ⌘] picks the next tile, ⌘Z undoes.
         """)
         hint.font = .systemFont(ofSize: 12)
         hint.textColor = .secondaryLabelColor
@@ -492,13 +506,16 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         overlay.translatesAutoresizingMaskIntoConstraints = false
         overlay.setAccessibilityElement(true)
         overlay.setAccessibilityRole(.group)
-        overlay.setAccessibilityLabel("Mixer preview. Right-click a tile for its menu.")
+        overlay.setAccessibilityLabel("Mixer preview. Drag the grip to move a tile. Right-click a tile for its menu.")
         overlay.scene = { [weak self] in self?.scene ?? MixScene() }
         overlay.onChange = { [weak self] s, done in self?.dragged(s, done: done) }
         overlay.onMenu = { [weak self] slot, point in self?.showTileMenu(slot: slot, at: point) }
         overlay.onZoom = { [weak self] slot, f, x, y, done in self?.zoomTile(slot: slot, factor: f, x: x, y: y, done: done) }
         overlay.onResetZoom = { [weak self] slot in self?.resetZoom(slot: slot) }
         overlay.sourceSize = { [weak self] slot in self?.sourceSize(slot: slot) }
+        overlay.snapPoints = { UserDefaults.standard.object(forKey: MixSnap.tolerancePointsKey) as? Double ?? MixSnap.defaultPoints }
+        overlay.onSelect = { [weak self] _ in self?.positionToolbar() }
+        overlay.onNudge = { [weak self] slot, dx, dy in self?.nudge(slot: slot, dx: dx, dy: dy) ?? false }
         lookPanel.matchColor = { [weak self] slot in self?.matchColor(slot: slot) }
         lookPanel.canMatchColor = { [weak self] slot in self?.colorReference(for: slot) != nil }
         lookPanel.look = { [weak self] slot in self?.scene.look(slot) ?? TileLook() }
@@ -515,6 +532,8 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             return "Tile \(Self.slotNames[safe: slot] ?? "?"): " + (id.map { sid in self.sourceTitle(sid, self.choices.first { $0.id == sid }?.label ?? sid) } ?? "empty")
         }
         preview.addSubview(overlay)
+        buildTileToolbar()
+        preview.addSubview(tileToolbar)
         NSLayoutConstraint.activate([
             overlay.leadingAnchor.constraint(equalTo: preview.leadingAnchor), overlay.trailingAnchor.constraint(equalTo: preview.trailingAnchor),
             overlay.topAnchor.constraint(equalTo: preview.topAnchor), overlay.bottomAnchor.constraint(equalTo: preview.bottomAnchor),
@@ -571,6 +590,189 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         window.makeKeyAndOrderFront(nil)
     }
 
+    // MARK: Confidence release — undo, nudge, tile toolbar, exact position (Q03–Q08)
+
+    func windowWillReturnUndoManager(_ window: NSWindow) -> UndoManager? { studio.enabled ? draftUndo : liveUndo }
+
+    /// Focus loss mid-drag cancels the drag (the scene goes back to how it was before the pointer went down).
+    func windowDidResignKey(_ notification: Notification) { overlay.cancelGesture() }
+
+    private func recordUndo(before: MixScene) {
+        guard !restoringUndo, before != scene else { return }
+        let um = studio.enabled ? draftUndo : liveUndo, draft = studio.enabled
+        um.registerUndo(withTarget: self) { $0.restoreForUndo(before, um: um, draft: draft) }
+        um.setActionName("Mixer Edit")
+    }
+
+    private func restoreForUndo(_ s: MixScene, um: UndoManager, draft: Bool) {
+        guard studio.enabled == draft else { return }       // Studio Mode changed since: never touch the other scene
+        let current = scene
+        um.registerUndo(withTarget: self) { $0.restoreForUndo(current, um: um, draft: draft) }
+        um.setActionName("Mixer Edit")
+        restoringUndo = true
+        scene = s
+        applyScene()
+        restoringUndo = false
+    }
+
+    /// Arrow keys: 1 px (⇧ 10 px). A burst of presses on one tile is one undo step.
+    private func nudge(slot: Int, dx: Double, dy: Double) -> Bool {
+        guard !overlay.showsBRB, let i = PipEditor.inset(ofSlot: slot, in: scene) else { return false }
+        var s = scene
+        guard PipEditor.nudge(&s, inset: i, dxPx: dx, dyPx: dy) else { return false }
+        let burst = lastNudge.map { $0.slot == slot && Date().timeIntervalSince($0.at) < 1.0 } ?? false
+        lastNudge = (slot, Date())
+        scene = s
+        applyScene(recordUndo: !burst)
+        return true
+    }
+
+    private func buildTileToolbar() {
+        for (b, action, tip) in [(lockButton, #selector(toolbarLock), "Lock this tile so it can't be moved or reframed"),
+                                 (hideButton, #selector(toolbarHide), "Hide or show this feed"),
+                                 (positionButton, #selector(toolbarPosition), "Type an exact position and size"),
+                                 (moreButton, #selector(toolbarMore), "Camera, color, framing and more for this tile")] {
+            b.target = self; b.action = action; b.toolTip = tip; b.font = .systemFont(ofSize: 12)
+            b.setAccessibilityHelp(tip)
+        }
+        sizeControl.target = self
+        sizeControl.action = #selector(toolbarSize(_:))
+        sizeControl.font = .systemFont(ofSize: 12)
+        sizeControl.toolTip = "Picture-in-picture size"
+        sizeControl.setAccessibilityLabel("Picture-in-picture size")
+        tileToolbar.setViews([sizeControl, lockButton, hideButton, positionButton, moreButton], in: .leading)
+        tileToolbar.orientation = .horizontal
+        tileToolbar.spacing = 6
+        tileToolbar.edgeInsets = NSEdgeInsets(top: 4, left: 6, bottom: 4, right: 6)
+        tileToolbar.wantsLayer = true
+        tileToolbar.layer?.backgroundColor = NSColor.windowBackgroundColor.withAlphaComponent(0.94).cgColor
+        tileToolbar.layer?.cornerRadius = 8
+        tileToolbar.translatesAutoresizingMaskIntoConstraints = true
+        tileToolbar.isHidden = true
+        tileToolbar.setAccessibilityLabel("Tile toolbar")
+    }
+
+    /// Shows the toolbar under the selected tile (above it, or inside its bottom edge, when there is no room).
+    private func positionToolbar() {
+        guard let slot = overlay.selectedSlot, !overlay.showsBRB,
+              let ref = TileAssign.tiles(scene).first(where: { $0.slot == slot }) else { tileToolbar.isHidden = true; return }
+        let isInset = PipEditor.inset(ofSlot: slot, in: scene) != nil, locked = scene.isLocked(slot)
+        sizeControl.isHidden = !isInset
+        positionButton.isHidden = !isInset
+        sizeControl.isEnabled = !locked
+        positionButton.isEnabled = !locked
+        lockButton.title = locked ? "Unlock" : "Lock"
+        lockButton.setAccessibilityLabel(locked ? "Unlock tile" : "Lock tile")
+        hideButton.title = scene.look(slot).hidden ? "Show" : "Hide"
+        hideButton.isEnabled = scene.slots[safe: slot] ?? nil != nil
+        tileToolbar.isHidden = false
+        tileToolbar.layoutSubtreeIfNeeded()
+        let size = tileToolbar.fittingSize
+        let r = overlay.viewRect(ref.rect), b = overlay.bounds
+        var y = r.maxY + 6
+        if y + size.height > b.height - 2 { y = r.minY - 6 - size.height }
+        if y < 2 { y = max(2, r.maxY - size.height - 6) }
+        let x = min(max(r.midX - size.width / 2, 2), max(2, b.width - size.width - 2))
+        tileToolbar.frame = preview.convert(NSRect(x: x, y: y, width: size.width, height: size.height), from: overlay)
+    }
+
+    @objc private func toolbarSize(_ sender: NSSegmentedControl) {
+        guard let slot = overlay.selectedSlot, let i = PipEditor.inset(ofSlot: slot, in: scene),
+              let preset = PipEditor.SizePreset.allCases[safe: sender.selectedSegment] else { return }
+        setPreset(preset, inset: i)
+    }
+
+    private func setPreset(_ preset: PipEditor.SizePreset, inset i: Int) {
+        var s = scene
+        guard PipEditor.applyPreset(&s, inset: i, preset) else { NSSound.beep(); return }
+        scene = s
+        applyScene()
+    }
+
+    private func toggleLock(_ slot: Int) {
+        scene.setLocked(slot, !scene.isLocked(slot))
+        applyScene()
+    }
+
+    @objc private func toolbarLock() { if let slot = overlay.selectedSlot { toggleLock(slot) } }
+    @objc private func toolbarHide() {
+        guard let slot = overlay.selectedSlot, scene.slots[safe: slot] ?? nil != nil else { return }
+        editLook(slot) { $0.hidden.toggle() }
+    }
+    @objc private func toolbarPosition() { if let slot = overlay.selectedSlot { showPositionSheet(slot: slot) } }
+    @objc private func toolbarMore() { openTileMenuFromKeyboard() }
+    @objc private func lockSelectedTile() { if let slot = activeSlot { toggleLock(slot) } else { NSSound.beep() } }
+    @objc private func positionSelectedTile() { if let slot = activeSlot { showPositionSheet(slot: slot) } else { NSSound.beep() } }
+
+    /// Q06: exact X / Y / width / height in output pixels, validated, with a 16:9 lock and a reset.
+    private func showPositionSheet(slot: Int, error: String? = nil, typed: [String]? = nil, keepTyped: Bool? = nil) {
+        guard let window = window, let i = PipEditor.inset(ofSlot: slot, in: scene), let px = PipEditor.framePx(scene, inset: i) else {
+            NSSound.beep(); return
+        }
+        let alert = NSAlert()
+        alert.messageText = "Position tile \(Self.slotNames[safe: slot] ?? "?")"
+        alert.informativeText = error ?? "Pixels in the 1920 × 1080 picture.\nSize: 192 × 108 up to 1536 × 864."
+        if error != nil { alert.alertStyle = .warning }
+        let values = typed ?? [String(px.x), String(px.y), String(px.w), String(px.h)]
+        let names = ["X", "Y", "Width", "Height"]
+        let fields = (0..<4).map { k -> NSTextField in
+            let f = NSTextField(string: values[safe: k] ?? "")
+            f.font = .monospacedDigitSystemFont(ofSize: 13, weight: .regular)
+            f.setAccessibilityLabel(names[k])
+            f.widthAnchor.constraint(equalToConstant: 80).isActive = true
+            return f
+        }
+        let keep = NSButton(checkboxWithTitle: "Keep 16:9 shape", target: nil, action: nil)
+        keep.state = (keepTyped ?? (abs(Double(px.h) - Double(px.w) * 9 / 16) <= 1)) ? .on : .off
+        keep.font = .systemFont(ofSize: 12)
+        func caption(_ t: String) -> NSTextField { let l = NSTextField(labelWithString: t); l.font = .systemFont(ofSize: 12); return l }
+        let grid = NSGridView(views: [[caption("X"), fields[0], caption("Y"), fields[1]],
+                                      [caption("Width"), fields[2], caption("Height"), fields[3]]])
+        grid.rowSpacing = 8; grid.columnSpacing = 8
+        let stack = NSStackView(views: [grid, keep])
+        stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 10
+        stack.frame = NSRect(x: 0, y: 0, width: 300, height: 90)
+        alert.accessoryView = stack
+        alert.addButton(withTitle: "Apply")
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Reset to corner")
+        alert.window.initialFirstResponder = fields[0]
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard let self = self else { return }
+            let texts = fields.map { $0.stringValue.trimmingCharacters(in: .whitespaces) }
+            let keepOn = keep.state == .on
+            switch response {
+            case .alertFirstButtonReturn:
+                let nums = texts.map { Double($0) }
+                guard nums.allSatisfy({ $0 != nil }) else {
+                    DispatchQueue.main.async { self.showPositionSheet(slot: slot, error: "Type numbers only, like 1280.", typed: texts, keepTyped: keepOn) }
+                    return
+                }
+                var s = self.scene
+                switch PipEditor.setFrame(&s, inset: i, x: nums[0]!, y: nums[1]!, w: nums[2]!, h: nums[3]!, keepAspect: keepOn) {
+                case .success:
+                    self.scene = s
+                    self.applyScene()
+                case let .failure(e):
+                    let msg: String
+                    switch e {
+                    case .locked: msg = "This tile is locked. Unlock it first."
+                    case .tooSmall: msg = "Too small. Width and height must be at least 192 and 108."
+                    case .tooLarge: msg = "Too big. Width and height can be at most 1536 and 864."
+                    case .outside: msg = "The tile must stay inside the 1920 × 1080 picture."
+                    case .notInset: msg = "Only picture-in-picture windows can be placed exactly."
+                    }
+                    DispatchQueue.main.async { self.showPositionSheet(slot: slot, error: msg, typed: texts, keepTyped: keepOn) }
+                }
+            case .alertThirdButtonReturn:
+                var s = self.scene
+                if PipEditor.resetInset(&s, inset: i) { self.scene = s; self.applyScene() } else { NSSound.beep() }
+            default:
+                break
+            }
+        }
+    }
+
     // MARK: window frame (remembered, always on a screen)
 
     private static let frameKey = "mixerWindowFrame085"
@@ -596,7 +798,7 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
 
     @objc private func screensChanged() { if window?.isVisible == true { fitWindowToScreen() } }
 
-    func windowDidResize(_ notification: Notification) { saveFrame() }
+    func windowDidResize(_ notification: Notification) { saveFrame(); positionToolbar() }
     func windowDidMove(_ notification: Notification) { saveFrame() }
     private func saveFrame() {
         guard !restoringFrame, let w = window, w.isVisible else { return }
@@ -667,17 +869,23 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     }
 
     @objc private func toggleStudio() {
+        overlay.cancelGesture()
+        draftUndo.removeAllActions()
         studio.setEnabled(!studio.enabled)
         applyScene(save: false)
     }
 
     @objc private func goLive() {
+        overlay.cancelGesture()
         guard studio.goLive() else { return }
+        draftUndo.removeAllActions()
         applyScene(take: true)
     }
 
     @objc private func discardDraft() {
+        overlay.cancelGesture()
         studio.discardDraft()
+        draftUndo.removeAllActions()
         applyScene(save: false)
     }
 
@@ -703,6 +911,8 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         receivingLabel.attributedStringValue = Symbols.line("video.fill", .controlAccentColor, "Zoom receives: " + receiving(),
                                                             font: .systemFont(ofSize: 13, weight: .semibold))
         overlay.emptySlots = Set(TileAssign.tiles(scene).filter { scene.slots[$0.slot] == nil }.map { $0.slot })
+        if let sel = overlay.selectedSlot, !TileAssign.tiles(scene).contains(where: { $0.slot == sel }) { overlay.selectedSlot = nil }
+        positionToolbar()
         overlay.needsDisplay = true
         for (i, p) in slotPopups.enumerated() {
             let want = i < scene.slots.count ? scene.slots[i] : nil
@@ -712,8 +922,12 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     }
 
     /// Starts the inputs the visible slots need, stops the rest (camera lights go off when unused).
-    private func applyScene(save: Bool = true, take: Bool = false) {
+    private func applyScene(save: Bool = true, take: Bool = false, recordUndo record: Bool = true) {
         guard UIGuard.check("applyScene") else { return }
+        // One undo step per committed change (a drag commits once, on release). The first apply only sets the baseline.
+        if undoReady, save, record { recordUndo(before: committedScene) }
+        committedScene = scene
+        undoReady = true
         let needed = Set((studio.liveScene.visible() + scene.visible()).compactMap { $0 })
         for id in needed where mixer.sources[id] == nil {
             if let ch = choices.first(where: { $0.id == id }) { mixer.ensure(ch.make()) }
@@ -743,7 +957,10 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     /// Live while dragging (no save, no fade); saved when the mouse is released.
     private func dragged(_ s: MixScene, done: Bool) {
         scene = s
-        if done { applyScene() } else { mixer.setStudio(studio); updateStudioControls(); overlay.needsDisplay = true }
+        if done { applyScene() } else {
+            tileToolbar.isHidden = true
+            mixer.setStudio(studio); updateStudioControls(); overlay.needsDisplay = true
+        }
     }
 
     // MARK: v8.7 assign a camera to a tile
@@ -854,6 +1071,21 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         if let id = current, id.hasPrefix("android:") {
             addCameraControls(to: menu, slot: slot, id: id)
         }
+        menu.addItem(.separator())
+        let locked = scene.isLocked(slot)
+        addMenuItem(menu, locked ? "Unlock tile" : "Lock tile (no moving or reframing)", #selector(lockTileItem(_:)), info: ["slot": slot], checked: locked)
+        if let inset = PipEditor.inset(ofSlot: slot, in: scene) {
+            let sizeMenu = NSMenu()
+            sizeMenu.autoenablesItems = false
+            for p in PipEditor.SizePreset.allCases {
+                addMenuItem(sizeMenu, p.label, #selector(sizePresetItem(_:)), info: ["slot": slot, "inset": inset, "preset": p.rawValue], enabled: !locked)
+            }
+            let sizeItem = NSMenuItem(title: "Size", action: nil, keyEquivalent: "")
+            sizeItem.submenu = sizeMenu
+            sizeItem.isEnabled = !locked
+            menu.addItem(sizeItem)
+            addMenuItem(menu, "Position and size…", #selector(positionItem(_:)), info: ["slot": slot], enabled: !locked)
+        }
         if scene.layout.hasMain, scene.layout != .single {
             menu.addItem(.separator())
             addMenuItem(menu, "Make main / on air", #selector(makeMainTile(_:)), info: ["slot": slot], checked: scene.program == slot, enabled: current != nil)
@@ -864,7 +1096,7 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         let framingMenu = NSMenu()
         framingMenu.autoenablesItems = false
         for c in TileFramingChoice.allCases {
-            addMenuItem(framingMenu, c.title, #selector(frameTile(_:)), info: ["slot": slot, "choice": c.rawValue], checked: nowFraming == c, enabled: current != nil)
+            addMenuItem(framingMenu, c.title, #selector(frameTile(_:)), info: ["slot": slot, "choice": c.rawValue], checked: nowFraming == c, enabled: current != nil && !locked)
         }
         let framingItem = NSMenuItem(title: "Framing (\(nowFraming.title.components(separatedBy: " (").first ?? ""))", action: nil, keyEquivalent: "")
         framingItem.submenu = framingMenu
@@ -876,11 +1108,11 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         let zoomMenu = NSMenu()
         zoomMenu.autoenablesItems = false
         for (name, f) in [("Zoom in (+25 %)", 1.25), ("Zoom out / pull out (−20 %)", 0.8)] {
-            addMenuItem(zoomMenu, name, #selector(zoomStep(_:)), info: ["slot": slot, "factor": f], enabled: current != nil)
+            addMenuItem(zoomMenu, name, #selector(zoomStep(_:)), info: ["slot": slot, "factor": f], enabled: current != nil && !locked)
         }
         for pct in [50, 100, 150, 200, 300] {
             addMenuItem(zoomMenu, "Set zoom \(pct) %", #selector(setZoom(_:)), info: ["slot": slot, "zoom": Double(pct) / 100],
-                        checked: abs(look.zoom - Double(pct) / 100) < 0.005, enabled: current != nil)
+                        checked: abs(look.zoom - Double(pct) / 100) < 0.005, enabled: current != nil && !locked)
         }
         zoomMenu.addItem(.separator())
         addMenuItem(zoomMenu, "Reset zoom and position", #selector(resetZoomItem(_:)), info: ["slot": slot], enabled: look.zoom != 1 || look.panX != 0 || look.panY != 0)
@@ -906,16 +1138,16 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
 
         let tMenu = NSMenu()
         tMenu.autoenablesItems = false
-        addMenuItem(tMenu, "Rotate 90° right", #selector(rotateTile(_:)), info: ["slot": slot, "by": 90], enabled: current != nil)
-        addMenuItem(tMenu, "Rotate 90° left", #selector(rotateTile(_:)), info: ["slot": slot, "by": 270], enabled: current != nil)
-        addMenuItem(tMenu, "Flip horizontal (mirror)", #selector(flipTile(_:)), info: ["slot": slot, "h": true], checked: look.flipH, enabled: current != nil)
-        addMenuItem(tMenu, "Flip vertical", #selector(flipTile(_:)), info: ["slot": slot, "h": false], checked: look.flipV, enabled: current != nil)
+        addMenuItem(tMenu, "Rotate 90° right", #selector(rotateTile(_:)), info: ["slot": slot, "by": 90], enabled: current != nil && !locked)
+        addMenuItem(tMenu, "Rotate 90° left", #selector(rotateTile(_:)), info: ["slot": slot, "by": 270], enabled: current != nil && !locked)
+        addMenuItem(tMenu, "Flip horizontal (mirror)", #selector(flipTile(_:)), info: ["slot": slot, "h": true], checked: look.flipH, enabled: current != nil && !locked)
+        addMenuItem(tMenu, "Flip vertical", #selector(flipTile(_:)), info: ["slot": slot, "h": false], checked: look.flipV, enabled: current != nil && !locked)
         tMenu.addItem(.separator())
         let cropMenu = NSMenu()
         cropMenu.autoenablesItems = false
         for (name, side, d) in [("Crop left +5 %", "l", 0.05), ("Crop right +5 %", "r", 0.05), ("Crop top +5 %", "t", 0.05), ("Crop bottom +5 %", "b", 0.05),
                                 ("Uncrop left −5 %", "l", -0.05), ("Uncrop right −5 %", "r", -0.05), ("Uncrop top −5 %", "t", -0.05), ("Uncrop bottom −5 %", "b", -0.05)] {
-            addMenuItem(cropMenu, name, #selector(cropTile(_:)), info: ["slot": slot, "side": side, "delta": d], enabled: current != nil)
+            addMenuItem(cropMenu, name, #selector(cropTile(_:)), info: ["slot": slot, "side": side, "delta": d], enabled: current != nil && !locked)
         }
         cropMenu.addItem(.separator())
         addMenuItem(cropMenu, "Remove crop", #selector(cropTile(_:)), info: ["slot": slot, "side": "none", "delta": 0.0], enabled: look.hasCrop)
@@ -1050,6 +1282,7 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
 
     /// Scroll / pinch / menu zoom around (x, y) in output pixels.
     func zoomTile(slot: Int, factor: Double, x: Double, y: Double, done: Bool) {
+        guard !scene.isLocked(slot) else { if done { NSSound.beep() }; return }
         guard let r = tileRect(slot: slot) else { return }
         let src = sourceSize(slot: slot) ?? (16, 9)
         editLook(slot, save: done) { l in
@@ -1059,7 +1292,10 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         overlay.showZoomBadge(slot: slot, zoom: scene.look(slot).zoom)
     }
 
-    func resetZoom(slot: Int) { editLook(slot) { $0.resetZoomPan() } }
+    func resetZoom(slot: Int) {
+        guard !scene.isLocked(slot) else { NSSound.beep(); return }
+        editLook(slot) { $0.resetZoomPan() }
+    }
 
     private func slotOf(_ item: NSMenuItem) -> Int? { (item.representedObject as? [String: Any])?["slot"] as? Int }
 
@@ -1116,6 +1352,13 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     @objc private func hideTile(_ item: NSMenuItem) { if let s = slotOf(item) { editLook(s) { $0.hidden.toggle() } } }
     @objc private func resetLookItem(_ item: NSMenuItem) { if let s = slotOf(item) { editLook(s) { $0 = TileLook() } } }
 
+    @objc private func lockTileItem(_ item: NSMenuItem) { if let s = slotOf(item) { toggleLock(s) } }
+    @objc private func positionItem(_ item: NSMenuItem) { if let s = slotOf(item) { showPositionSheet(slot: s) } }
+    @objc private func sizePresetItem(_ item: NSMenuItem) {
+        guard let info = item.representedObject as? [String: Any], let i = info["inset"] as? Int,
+              let p = (info["preset"] as? String).flatMap(PipEditor.SizePreset.init(rawValue:)) else { return }
+        setPreset(p, inset: i)
+    }
     @objc private func addEmptyTileAction(_ item: NSMenuItem) { TileAssign.addEmptyTile(&scene); applyScene() }
 
     // MARK: v8.10 keyboard: menu bar with layout shortcuts and tile commands
@@ -1171,6 +1414,8 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             item("Open Tile Menu (⋯)", #selector(openTileMenuFromKeyboard), "k", target: self),
             item("Adjust This Feed… (sliders)", #selector(adjustSelectedFeed), "e", target: self),
             item("Make Main / On Air", #selector(makeSelectedMain), "m", [.command, .option], target: self),
+            item("Lock or Unlock Tile", #selector(lockSelectedTile), "l", [.command, .option], target: self),
+            item("Position and Size…", #selector(positionSelectedTile), "p", [.command, .option], target: self),
             .separator(),
             item("Zoom In", #selector(zoomSelectedIn), "=", target: self),
             item("Zoom Out", #selector(zoomSelectedOut), "-", target: self),
@@ -1208,6 +1453,8 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     private func stepTile(_ by: Int) {
         guard let s = MixPanel.step(from: overlay.selectedSlot, through: TileAssign.tiles(scene).map { $0.slot }, by: by) else { NSSound.beep(); return }
         overlay.selectedSlot = s
+        window?.makeFirstResponder(overlay)                  // arrow keys nudge the picked tile
+        positionToolbar()
         announce(s)
     }
     @objc private func selectNextTile() { stepTile(1) }
@@ -1478,26 +1725,80 @@ final class MixerEditOverlay: NSView {
         return TileAssign.tile(at: n.x, y: n.y, in: scene())?.slot
     }
 
-    /// v8.8: `moveTile` (⌥ held) = drag the picture-in-picture window itself, as a plain drag did before 0.8.8.
+    // MARK: Confidence release: one gesture per pointer-down (menu > grip > resize/divider > ⌥-move > pan)
+
+    /// Where the pointer went down, the scene then (restored by Escape / focus loss), and whether the drag has
+    /// passed the movement threshold (so a click never nudges anything).
+    private var downPoint: NSPoint?
+    private var started = false
+    private var original = MixScene()
+    /// The tile under a click, selected on release when nothing was dragged.
+    private var pressSlot: Int?
+    static let dragThreshold = 3.0
+    /// Preview-only snap guides while a PiP moves or resizes (Q01/Q02). Never in the output.
+    private(set) var guides: [MixGuide] = []
+    /// Snap tolerance in view points (0 = off). ⌘ held while dragging bypasses snapping.
+    var snapPoints: () -> Double = { MixSnap.defaultPoints }
+    /// Selection changed by a click (the contextual toolbar follows it).
+    var onSelect: ((Int?) -> Void)?
+    /// Arrow-key nudge of the selected tile, in output pixels. Returns false when the tile can't move.
+    var onNudge: ((Int, Double, Double) -> Bool)?
+    /// The grip under the pointer (drawn highlighted).
+    private var hoverGrip: Int?
+    var scale: PointScale { PointScale(map) }
+
+    /// v8.8: `moveTile` (⌥ held) = drag the picture-in-picture window itself. 0.10: the six-dot grip at the top of
+    /// every PiP moves it with no modifier; a plain drag on the picture still frames (pans) it.
     func pointerDown(_ p: NSPoint, control: Bool = false, moveTile: Bool = false) {
         buttonDown = nil
         panSlot = nil
+        dragging = nil
+        started = false
+        guides = []
+        pressSlot = nil
+        downPoint = p
         if control { pointerMenu(p); return }
         if let b = buttonAt(p) { buttonDown = b.slot; return }      // the "⋯" button: a click, never a drag
+        guard !showsBRB else { return }                              // break card on air: no accidental edits
         working = scene()
-        let m = map, n = m.normalized(x: Double(p.x), y: Double(p.y)), sl = m.slop(points: Self.grabPoints)
+        original = working
+        let m = map, n = m.normalized(x: Double(p.x), y: Double(p.y))
         let inside = m.contains(x: Double(p.x), y: Double(p.y))
-        dragging = inside ? MixEdit.hit(working, x: n.x, y: n.y, slopX: sl.x, slopY: sl.y) : nil
-        if case .pipMove? = dragging, !moveTile { dragging = nil }   // plain drag on a PiP moves its picture
-        if dragging == nil, inside, let ref = TileAssign.tile(at: n.x, y: n.y, in: working), working.slots[safe: ref.slot] ?? nil != nil {
-            panSlot = ref.slot
+        if inside { pressSlot = TileAssign.tile(at: n.x, y: n.y, in: working)?.slot }
+        switch inside ? PipEditor.resolve(working, x: n.x, y: n.y, scale: scale, grabPoints: Self.grabPoints,
+                                          menuPoints: Self.buttonPoints, menuSlots: [], moveTile: moveTile) : nil {
+        case let .drag(d)?:
+            dragging = d
+        case let .pan(slot)?:
+            panSlot = slot
             panStart = (n.x * Double(MixGeometry.outputWidth), n.y * Double(MixGeometry.outputHeight))
-            panLook = working.look(ref.slot)
+            panLook = working.look(slot)
             panMoved = false
+        default:
+            break
         }
         hover = dragging
         cursor(for: dragging, down: true).set()
         needsDisplay = true
+    }
+
+    /// Escape or focus loss mid-gesture: put the scene back exactly as it was before the pointer went down.
+    /// Returns true when a gesture was active.
+    @discardableResult
+    func cancelGesture() -> Bool {
+        let changed = (dragging != nil && started) || (panSlot != nil && panMoved)
+        let active = dragging != nil || panSlot != nil || buttonDown != nil
+        dragging = nil; panSlot = nil; panMoved = false; started = false; buttonDown = nil; pressSlot = nil
+        guides = []
+        if changed { onChange?(original, false) }
+        if active { NSCursor.arrow.set(); onSelect?(selectedSlot) }
+        needsDisplay = true
+        return active
+    }
+
+    private func select(_ slot: Int?) {
+        selectedSlot = slot
+        onSelect?(slot)
     }
 
     func pointerMenu(_ p: NSPoint) {
@@ -1512,7 +1813,7 @@ final class MixerEditOverlay: NSView {
         return MixRect(x: ref.rect.x * W, y: ref.rect.y * H, w: ref.rect.w * W, h: ref.rect.h * H)
     }
 
-    func pointerDragged(_ p: NSPoint) {
+    func pointerDragged(_ p: NSPoint, bypassSnap: Bool = false) {
         if let slot = panSlot {
             let n = map.normalized(x: Double(p.x), y: Double(p.y))
             let dx = n.x * Double(MixGeometry.outputWidth) - panStart.x, dy = n.y * Double(MixGeometry.outputHeight) - panStart.y
@@ -1529,9 +1830,13 @@ final class MixerEditOverlay: NSView {
             needsDisplay = true
             return
         }
-        guard buttonDown == nil, let d = dragging else { return }
+        guard buttonDown == nil, let d = dragging, let start = downPoint else { return }
+        if !started {
+            guard hypot(Double(p.x - start.x), Double(p.y - start.y)) >= Self.dragThreshold else { return }
+            started = true
+        }
         let n = map.normalized(x: Double(p.x), y: Double(p.y))
-        MixEdit.drag(&working, d, x: n.x, y: n.y)
+        guides = MixSnap.drag(&working, d, x: n.x, y: n.y, scale: scale, points: snapPoints(), bypass: bypassSnap)
         onChange?(working, false)
         needsDisplay = true
     }
@@ -1542,29 +1847,53 @@ final class MixerEditOverlay: NSView {
             if buttonAt(p)?.slot == slot { onMenu?(slot, p) }      // released on the same button: open its menu
             return
         }
-        if panSlot != nil {
+        if let slot = panSlot {
             panSlot = nil
-            if panMoved { onChange?(working, true) }               // a plain click changes nothing
+            if panMoved { onChange?(working, true) }               // a plain click changes nothing…
+            else { select(slot) }                                   // …it selects the tile
             panMoved = false
             pointerMoved(p)
             return
         }
-        guard dragging != nil else { return }
+        guides = []
+        guard let d = dragging else {
+            if downPoint != nil, !showsBRB { select(pressSlot) }    // click on an empty tile / outside: (de)select
+            downPoint = nil
+            needsDisplay = true
+            return
+        }
         dragging = nil
-        onChange?(working, true)
+        downPoint = nil
+        if started {
+            onChange?(working, true)                                // one commit (and one undo step) per gesture
+            if case let .pipMove(i, _, _) = d, let slot = PipEditor.slot(ofInset: i, in: working) { select(slot) }
+            if case let .pipResize(i, _) = d, let slot = PipEditor.slot(ofInset: i, in: working) { select(slot) }
+        } else if let slot = pressSlot {
+            select(slot)
+        }
+        started = false
         pointerMoved(p)
     }
 
     func pointerMoved(_ p: NSPoint) {
-        let m = map, n = m.normalized(x: Double(p.x), y: Double(p.y)), sl = m.slop(points: Self.grabPoints)
-        let h = m.contains(x: Double(p.x), y: Double(p.y)) ? MixEdit.hit(scene(), x: n.x, y: n.y, slopX: sl.x, slopY: sl.y) : nil
-        let t = m.contains(x: Double(p.x), y: Double(p.y)) ? TileAssign.tile(at: n.x, y: n.y, in: scene()) : nil
+        let m = map, n = m.normalized(x: Double(p.x), y: Double(p.y))
+        let inside = m.contains(x: Double(p.x), y: Double(p.y))
+        let s = scene()
+        var h: MixDrag?
+        if inside, !showsBRB, case let .drag(d)? = PipEditor.resolve(s, x: n.x, y: n.y, scale: scale, grabPoints: Self.grabPoints,
+                                                                       menuPoints: Self.buttonPoints, menuSlots: [], moveTile: false) {
+            h = d
+        }
+        let g = inside ? PipEditor.grips(s, scale: scale).last(where: { PipGrip.contains($0.rect, x: n.x, y: n.y) })?.index : nil
+        let t = inside ? TileAssign.tile(at: n.x, y: n.y, in: s) : nil
         if t != hoverTile { hoverTile = t; needsDisplay = true }
         if h != hover { hover = h; needsDisplay = true }
-        cursor(for: h, down: false).set()
+        if g != hoverGrip { hoverGrip = g; needsDisplay = true }
+        if buttonAt(p) != nil { NSCursor.pointingHand.set() } else { cursor(for: h, down: false).set() }
     }
 
     func pointerLeft() {
+        if hoverGrip != nil { hoverGrip = nil; needsDisplay = true }
         if dragging == nil, hover != nil { hover = nil; needsDisplay = true }
         if hoverTile != nil { hoverTile = nil; needsDisplay = true }
     }
@@ -1576,13 +1905,103 @@ final class MixerEditOverlay: NSView {
         case .splitY?: return .resizeUpDown
         case .diagTop?, .diagBottom?: return .crosshair
         case .diagMove?: return .resizeLeftRight
-        case .pipMove?: return down ? .closedHand : .openHand
+        case .pipMove?: return down ? .closedHand : .openHand       // the grip or ⌥-drag moves the whole window
         case let .pipResize(_, h)?:
             switch h {
             case .left, .right: return .resizeLeftRight
             case .top, .bottom: return .resizeUpDown
-            default: return .crosshair
+            case .topLeft, .bottomRight: return Self.diagonalCursor(nwse: true)
+            case .topRight, .bottomLeft: return Self.diagonalCursor(nwse: false)
             }
+        }
+    }
+
+    /// Diagonal resize cursor for PiP corners (macOS 15 has native ones; older systems keep the crosshair).
+    static func diagonalCursor(nwse: Bool) -> NSCursor {
+        if #available(macOS 15.0, *) {
+            return NSCursor.frameResize(position: nwse ? .topLeft : .topRight, directions: .all)
+        }
+        return .crosshair
+    }
+
+    /// A normalized frame rectangle in view points.
+    func viewRect(_ r: MixRect) -> NSRect {
+        let m = map, a = m.point(x: r.x, y: r.y), b = m.point(x: r.x + r.w, y: r.y + r.h)
+        return NSRect(x: CGFloat(a.x), y: CGFloat(a.y), width: CGFloat(b.x - a.x), height: CGFloat(b.y - a.y))
+    }
+
+    /// The six-dot grip on every editable PiP, always visible (no hover, no modifier). Dark plate + white dots and
+    /// border read on bright and dark pictures. Drawn from PipEditor.grips: the same rectangles the mouse hits.
+    private func drawGrips() {
+        let s = dragging != nil ? working : scene()
+        for g in PipEditor.grips(s, scale: scale) {
+            let r = viewRect(g.rect)
+            let active: Bool = {
+                if case let .pipMove(i, _, _)? = dragging { return i == g.index }
+                return hoverGrip == g.index || selectedSlot == g.slot
+            }()
+            let plate = NSBezierPath(roundedRect: r, xRadius: 6, yRadius: 6)
+            (active ? NSColor.controlAccentColor : NSColor.black.withAlphaComponent(0.66)).setFill(); plate.fill()
+            NSColor.white.withAlphaComponent(0.92).setStroke(); plate.lineWidth = 1.5; plate.stroke()
+            NSColor.white.setFill()
+            let dot: CGFloat = g.size == .full ? 4.4 : 3.4
+            for c in PipGrip.dots(in: g.rect) {
+                let p = map.point(x: c.x, y: c.y)
+                NSBezierPath(ovalIn: NSRect(x: CGFloat(p.x) - dot / 2, y: CGFloat(p.y) - dot / 2, width: dot, height: dot)).fill()
+            }
+        }
+    }
+
+    /// Snap guides (Q02): thin dashed lines across the picture, only while a PiP is being dragged.
+    private func drawGuides() {
+        guard dragging != nil, !guides.isEmpty else { return }
+        let f = map.fitted
+        for g in guides {
+            let path = NSBezierPath()
+            switch g {
+            case let .vertical(x):
+                let px = CGFloat(f.x + x * f.w)
+                path.move(to: NSPoint(x: px, y: CGFloat(f.y))); path.line(to: NSPoint(x: px, y: CGFloat(f.y + f.h)))
+            case let .horizontal(y):
+                let py = CGFloat(f.y + y * f.h)
+                path.move(to: NSPoint(x: CGFloat(f.x), y: py)); path.line(to: NSPoint(x: CGFloat(f.x + f.w), y: py))
+            }
+            path.lineWidth = 1.5
+            path.setLineDash([6, 4], count: 2, phase: 0)
+            NSColor.systemYellow.setStroke(); path.stroke()
+        }
+    }
+
+    /// Locked tiles (Q04) say so in the preview only.
+    private func drawLocks() {
+        let s = scene()
+        guard let locks = s.locks, !locks.isEmpty else { return }
+        let text = NSAttributedString(string: "Locked", attributes: [.font: NSFont.systemFont(ofSize: 12, weight: .semibold),
+                                                                     .foregroundColor: NSColor.white])
+        let sz = text.size()
+        for ref in TileAssign.tiles(s) where s.isLocked(ref.slot) {
+            let r = viewRect(ref.rect)
+            guard r.width > sz.width + 20, r.height > sz.height + 16 else { continue }
+            let box = NSRect(x: r.minX + 8, y: r.minY + 8, width: sz.width + 14, height: sz.height + 6)
+            NSColor.black.withAlphaComponent(0.66).setFill(); NSBezierPath(roundedRect: box, xRadius: 5, yRadius: 5).fill()
+            text.draw(at: NSPoint(x: box.minX + 7, y: box.minY + 3))
+        }
+    }
+
+    /// VoiceOver: each grip is a button ("Move tile B"). Pressing it selects the tile so the arrow keys move it.
+    override func accessibilityChildren() -> [Any]? {
+        guard let window = window else { return super.accessibilityChildren() }
+        let s = scene()
+        return PipEditor.grips(s, scale: scale).map { g -> NSAccessibilityElement in
+            let e = GripAccessibilityElement()
+            e.setAccessibilityRole(.button)
+            e.setAccessibilityLabel("Move tile \(["A", "B", "C", "D", "E", "F", "G", "H", "I"][safe: g.slot] ?? "?")")
+            e.setAccessibilityHelp("Drag the grip to move the tile. Or press, then use the arrow keys.")
+            e.setAccessibilityParent(self)
+            e.setAccessibilityFrame(window.convertToScreen(convert(viewRect(g.rect), to: nil)))
+            let slot = g.slot
+            e.press = { [weak self] in self?.window?.makeFirstResponder(self); self?.select(slot); return true }
+            return e
         }
     }
 
@@ -1637,9 +2056,30 @@ final class MixerEditOverlay: NSView {
     }
 
     private func local(_ e: NSEvent) -> NSPoint { convert(e.locationInWindow, from: nil) }
-    override func mouseDown(with e: NSEvent) { selectedSlot = nil; pointerDown(local(e), control: e.modifierFlags.contains(.control), moveTile: e.modifierFlags.contains(.option)) }
+    override func mouseDown(with e: NSEvent) {
+        window?.makeFirstResponder(self)                     // arrow keys / Escape come here next
+        pointerDown(local(e), control: e.modifierFlags.contains(.control), moveTile: e.modifierFlags.contains(.option))
+    }
     override func rightMouseDown(with e: NSEvent) { pointerMenu(local(e)) }
-    override func mouseDragged(with e: NSEvent) { pointerDragged(local(e)) }
+    /// ⌘ held while dragging: no snapping (⌥ stays "move the PiP").
+    override func mouseDragged(with e: NSEvent) { pointerDragged(local(e), bypassSnap: e.modifierFlags.contains(.command)) }
+    override func resignFirstResponder() -> Bool { cancelGesture(); return super.resignFirstResponder() }
+
+    /// Escape cancels a drag (or clears the selection); arrows nudge the selected PiP by 1 px, ⇧ by 10 px.
+    override func keyDown(with e: NSEvent) {
+        switch e.keyCode {
+        case 53:                                              // Escape
+            if !cancelGesture(), selectedSlot != nil { select(nil) }
+        case 123, 124, 125, 126:
+            guard let slot = selectedSlot, dragging == nil, panSlot == nil else { super.keyDown(with: e); return }
+            let step = e.modifierFlags.contains(.shift) ? 10.0 : 1.0
+            let dx = e.keyCode == 123 ? -step : (e.keyCode == 124 ? step : 0)
+            let dy = e.keyCode == 126 ? -step : (e.keyCode == 125 ? step : 0)
+            if onNudge?(slot, dx, dy) != true { NSSound.beep() }
+        default:
+            super.keyDown(with: e)
+        }
+    }
     override func mouseMoved(with e: NSEvent) { pointerMoved(local(e)) }
     override func mouseExited(with e: NSEvent) { pointerLeft() }
     override func cursorUpdate(with e: NSEvent) { pointerMoved(local(e)) }
@@ -1729,6 +2169,9 @@ final class MixerEditOverlay: NSView {
         drawEmptyHints()
         drawHoldBadges()
         drawSelection()
+        drawLocks()
+        drawGrips()
+        drawGuides()
         drawTileButtons()
         drawZoomBadge()
         guard let h = dragging ?? hover else { return }
@@ -1770,6 +2213,19 @@ final class MixerEditOverlay: NSView {
 }
 
 private extension Array { subscript(safe i: Int) -> Element? { indices.contains(i) ? self[i] : nil } }
+
+/// Self-test: a window delegate that hands out its own undo manager.
+final class UndoRoutingProbe: NSObject, NSWindowDelegate {
+    let um = UndoManager()
+    var value = 1
+    func windowWillReturnUndoManager(_ window: NSWindow) -> UndoManager? { um }
+}
+
+/// A VoiceOver button for one PiP grip.
+final class GripAccessibilityElement: NSAccessibilityElement {
+    var press: (() -> Bool)?
+    override func accessibilityPerformPress() -> Bool { press?() ?? false }
+}
 
 // MARK: - headless self-test (CI)
 
@@ -1892,6 +2348,14 @@ enum MixerSelfTest {
             let (ok, detail) = tileMenuHit(width: w, height: h)
             check("tile menu hit-testing at \(Int(w))x\(Int(h))", ok, detail)
         }
+
+        // Confidence release (P0): the six-dot grip moves a PiP with no modifier, at several preview sizes.
+        for (w, h) in [(960.0, 540.0), (1600.0, 540.0), (640.0, 480.0), (1280.0, 700.0)] {
+            for (name, ok, detail) in gripChecks(width: w, height: h) { check("grip \(Int(w))x\(Int(h)): \(name)", ok, detail) }
+        }
+        gripOutputChecks(check: check, frame: frame, green: green)
+        let (undoOK, undoDetail) = undoRouting()
+        check("Edit ▸ Undo reaches the mixer's undo manager", undoOK, undoDetail)
 
         // v8.8: per-feed zoom / pan / colour / transform, rendered by the real compositor.
         lookChecks(check: check, frame: frame)
@@ -2067,6 +2531,7 @@ enum MixerSelfTest {
         let o = MixerEditOverlay(frame: NSRect(x: 0, y: 0, width: width, height: height))
         o.scene = { s }
         o.onChange = { new, _ in s = new }
+        o.snapPoints = { 0 }                                 // exact distances: no snapping here
         let m = o.map, f = m.fitted
         let before = s.tiles()[1].rect
         // Move: grab the middle of the PiP, drag 40 x 25 view points.
@@ -2089,6 +2554,135 @@ enum MixerSelfTest {
         var barOK = true
         if f.x > 5 { o.pointerDown(NSPoint(x: 2, y: 2)); barOK = o.hover == nil; o.pointerUp(NSPoint(x: 2, y: 2)) }
         return (moveOK && sizeOK && barOK, "move dx=\(Int(moved.x - before.x)) want \(Int(wantDX)); resize \(Int(moved.w))->\(Int(after.w)); grabbed=\(grabbedResize)")
+    }
+
+    /// Drives the real overlay with the mouse only (no modifier keys): grip moves, picture pans, Escape cancels,
+    /// a click selects, locked tiles and the BRB card refuse edits, and Studio Mode edits only the draft.
+    static func gripChecks(width: Double, height: Double) -> [(String, Bool, String)] {
+        var out: [(String, Bool, String)] = []
+        func base() -> MixScene {
+            var s = MixScene(); s.transition = .cut; s.layout = .pip; s.slots[0] = "a"; s.slots[1] = "b"
+            var look = TileLook(); look.zoom = 1.5; look.panX = 0.1; look.brightness = 0.2
+            s.setLook(1, look)
+            return s
+        }
+        var s = base()
+        var commits = 0
+        let o = MixerEditOverlay(frame: NSRect(x: 0, y: 0, width: width, height: height))
+        o.scene = { s }
+        o.onChange = { new, done in s = new; if done { commits += 1 } }
+        o.snapPoints = { 0 }
+        let m = o.map, f = m.fitted
+        guard let g = PipEditor.grips(s, scale: o.scale).first else { return [("grip shown", false, "no grip")] }
+        let gp = m.point(x: g.rect.x + g.rect.w / 2, y: g.rect.y + g.rect.h / 2)
+        let gc = NSPoint(x: gp.x, y: gp.y)
+        out.append(("grip is at least 20 pt tall", g.rect.h / o.scale.y >= 20, String(format: "%.0f pt", g.rect.h / o.scale.y)))
+
+        // 1. Mouse-only move by the grip.
+        let before = s.tiles()[1].rect, look = s.look(1)
+        o.pointerMoved(gc)
+        let hoverMove: Bool = { if case .pipMove? = o.hover { return true }; return false }()
+        o.pointerDown(gc)
+        o.pointerDragged(NSPoint(x: gc.x - 50, y: gc.y - 30))
+        o.pointerDragged(NSPoint(x: gc.x - 60, y: gc.y - 35))
+        o.pointerUp(NSPoint(x: gc.x - 60, y: gc.y - 35))
+        let after = s.tiles()[1].rect
+        let wantDX = -60 / f.w * 1920, wantDY = -35 / f.h * 1080
+        out.append(("hovering the grip offers a move", hoverMove, ""))
+        out.append(("grip drag moves the whole window", abs((after.x - before.x) - wantDX) < 3 && abs((after.y - before.y) - wantDY) < 3,
+                    "dx=\(Int(after.x - before.x)) want \(Int(wantDX)), dy=\(Int(after.y - before.y)) want \(Int(wantDY))"))
+        out.append(("grip drag keeps the size", abs(after.w - before.w) <= 1 && abs(after.h - before.h) <= 1, ""))
+        out.append(("grip drag leaves framing and look alone", s.look(1) == look, ""))
+        out.append(("one commit per drag", commits == 1, "commits=\(commits)"))
+        out.append(("moved tile is selected", o.selectedSlot == 1, "selected=\(o.selectedSlot ?? -1)"))
+
+        // 2. A plain drag on the picture still frames it (pan), not move.
+        let r2 = s.tiles()[1].rect
+        let pic = m.point(x: (r2.x + r2.w / 2) / 1920, y: (r2.y + r2.h * 0.8) / 1080)
+        let pp = NSPoint(x: pic.x, y: pic.y)
+        o.pointerDown(pp); o.pointerDragged(NSPoint(x: pp.x + 20, y: pp.y)); o.pointerUp(NSPoint(x: pp.x + 20, y: pp.y))
+        out.append(("picture drag pans, the window stays", s.tiles()[1].rect == r2 && s.look(1).panX != look.panX, "panX=\(s.look(1).panX)"))
+
+        // 3. Escape mid-drag restores the pre-drag scene; nothing is committed.
+        let beforeCancel = s, commitsBefore = commits
+        guard let g3 = PipEditor.grips(s, scale: o.scale).first else { return out + [("grip after move", false, "")] }
+        let c3 = m.point(x: g3.rect.x + g3.rect.w / 2, y: g3.rect.y + g3.rect.h / 2)
+        o.pointerDown(NSPoint(x: c3.x, y: c3.y)); o.pointerDragged(NSPoint(x: c3.x + 40, y: c3.y + 20))
+        let movedDuring = s != beforeCancel
+        _ = o.cancelGesture()
+        o.pointerUp(NSPoint(x: c3.x + 40, y: c3.y + 20))
+        out.append(("Escape cancels and restores", movedDuring && s == beforeCancel && commits == commitsBefore, ""))
+
+        // 4. A click (under the movement threshold) changes nothing and selects the tile.
+        o.selectedSlot = nil
+        o.pointerDown(NSPoint(x: c3.x, y: c3.y)); o.pointerDragged(NSPoint(x: c3.x + 1, y: c3.y + 1)); o.pointerUp(NSPoint(x: c3.x + 1, y: c3.y + 1))
+        out.append(("a click on the grip only selects", s == beforeCancel && o.selectedSlot == 1, ""))
+
+        // 5. Locked tile: no grip, no move, no pan.
+        s.setLocked(1, true)
+        let locked = s
+        o.pointerDown(NSPoint(x: c3.x, y: c3.y)); o.pointerDragged(NSPoint(x: c3.x + 40, y: c3.y + 20)); o.pointerUp(NSPoint(x: c3.x + 40, y: c3.y + 20))
+        o.pointerDown(pp); o.pointerDragged(NSPoint(x: pp.x + 30, y: pp.y)); o.pointerUp(NSPoint(x: pp.x + 30, y: pp.y))
+        out.append(("locked tile can't be moved or reframed", s == locked && PipEditor.grips(s, scale: o.scale).isEmpty, ""))
+        s.setLocked(1, false)
+
+        // 6. Be Right Back on air: no accidental edits.
+        o.showsBRB = true
+        let brb = s
+        o.pointerDown(NSPoint(x: c3.x, y: c3.y)); o.pointerDragged(NSPoint(x: c3.x + 40, y: c3.y + 20)); o.pointerUp(NSPoint(x: c3.x + 40, y: c3.y + 20))
+        out.append(("no edits while Be Right Back is on", s == brb, ""))
+        o.showsBRB = false
+
+        // 7. Studio Mode: the grip edits the draft; the live scene is untouched until Go Live.
+        var studio = StudioModeState(scene: base())
+        studio.setEnabled(true)
+        let live = studio.liveScene
+        o.scene = { studio.draftScene }
+        o.onChange = { new, _ in studio.edit(new) }
+        if let g7 = PipEditor.grips(studio.draftScene, scale: o.scale).first {
+            let c7 = m.point(x: g7.rect.x + g7.rect.w / 2, y: g7.rect.y + g7.rect.h / 2)
+            o.pointerDown(NSPoint(x: c7.x, y: c7.y)); o.pointerDragged(NSPoint(x: c7.x - 80, y: c7.y - 40)); o.pointerUp(NSPoint(x: c7.x - 80, y: c7.y - 40))
+        }
+        out.append(("Studio Mode: grip edits only the draft", studio.liveScene == live && studio.draftScene != live && studio.hasPendingChanges, ""))
+        return out
+    }
+
+    /// Editing chrome (grip, selection, guides, toolbar) lives in the overlay view; the output picture under the
+    /// grip is the camera, the same with the chrome shown or hidden.
+    static func gripOutputChecks(check: (String, Bool, String) -> Void, frame: (MixScene) -> CVPixelBuffer?, green: RGB) {
+        var s = MixScene(); s.transition = .cut; s.layout = .pip; s.slots[0] = "a"; s.slots[1] = "b"
+        let o = MixerEditOverlay(frame: NSRect(x: 0, y: 0, width: 960, height: 540))
+        o.scene = { s }
+        guard let g = PipEditor.grips(s, scale: o.scale).first, let hidden = frame(s) else { check("output under the grip", false, "no grip/frame"); return }
+        let gx = Int((g.rect.x + g.rect.w / 2) * 1920), gy = Int((g.rect.y + g.rect.h / 2) * 1080)
+        o.selectedSlot = 1
+        o.pointerMoved(NSPoint(x: o.map.point(x: g.rect.midX, y: g.rect.midY).x, y: o.map.point(x: g.rect.midX, y: g.rect.midY).y))
+        o.display()                                          // draw the chrome into the view
+        guard let shown = frame(s) else { check("output under the grip", false, "no frame"); return }
+        let probes = [(gx, gy), (gx - 20, gy), (gx + 20, gy + 8), (Int(MixEdit.pipRects(s)[0].x * 1920) + 4, gy)]
+        let same = probes.allSatisfy { p in
+            let a = pixel(hidden, p.0, p.1), b = pixel(shown, p.0, p.1)
+            return a.r == b.r && a.g == b.g && a.b == b.b
+        }
+        let cam = pixel(shown, gx, gy)
+        check("output pixels identical with editing chrome shown or hidden", same, "")
+        check("output under the grip is the camera, not the grip", near(cam, green), "got \(cam.r),\(cam.g),\(cam.b)")
+        o.selectedSlot = nil
+    }
+
+    /// The Edit menu sends undo: with no target. The window must route it to the undo manager its delegate gives.
+    static func undoRouting() -> (Bool, String) {
+        let probe = UndoRoutingProbe()
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 100, height: 100), styleMask: [.titled], backing: .buffered, defer: true)
+        w.delegate = probe
+        probe.um.groupsByEvent = false                       // no event loop here: group explicitly
+        probe.um.beginUndoGrouping()
+        probe.um.registerUndo(withTarget: probe) { $0.value = 0 }
+        probe.um.endUndoGrouping()
+        let routed = w.undoManager === probe.um
+        let sent = NSApp.sendAction(Selector(("undo:")), to: w, from: nil)
+        w.delegate = nil
+        return (routed && sent && probe.value == 0, "routed=\(routed) sent=\(sent) value=\(probe.value)")
     }
 
     /// Scenes as if the user dragged things in the preview (two cameras "a" and "b").
