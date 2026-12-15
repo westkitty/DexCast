@@ -128,6 +128,7 @@ struct HomeView: View {
                            icon: "rectangle.3.group", disabled: nil) { webcam.openWindow() }
             }
             if let run = runner.run { RoutineProgress(run: run, runner: runner) }
+            SetupReadinessView()
             DisclosureGroup("Routines") {
                 VStack(alignment: .leading, spacing: 8) {
                     ForEach(runner.library.all(phone: phone)) { r in
@@ -290,5 +291,69 @@ struct UpdateCenterView: View {
                 if busy { Text("A call or cast is live — updating asks first.").font(.system(size: 12)).foregroundColor(.orange) }
             }
         }
+    }
+}
+
+
+/// C10: only what is still unresolved, checked against what the mixer and macOS report right now.
+/// A step seen working before isn't nagged about while it can't be checked, but shows again if it fails.
+struct SetupReadinessView: View {
+    @ObservedObject var webcam = WebcamMixerController.shared
+    @ObservedObject var tablet = TabletMirrorController.shared
+    @AppStorage("setupSeenOK") private var seenRaw = ""
+
+    private var checks: [SetupCheck] {
+        let st = webcam.outputState
+        return [
+            SetupCheck(id: "virtual-camera", title: "Output camera for calls",
+                       ok: webcam.needsSetup ? false : (webcam.outputReady ? true : nil),
+                       nextStep: webcam.running ? "Install OBS Studio once and start its Virtual Camera one time (see the Webcam page)."
+                                                : "Start the webcam mix once so DexCast can check."),
+            SetupCheck(id: "mixer-camera-permission", title: "Camera permission for the Webcam Mixer",
+                       ok: st == "waitingForPermission" ? false : (st == "sendingFresh" ? true : nil),
+                       nextStep: "Allow DexCast Viewer in System Settings ▸ Privacy & Security ▸ Camera.",
+                       settingsURL: "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera"),
+            SetupCheck(id: "accessibility", title: "Let a tablet click and type on this Mac (optional)",
+                       ok: tablet.accessibilityGranted,
+                       nextStep: "Allow DexCast in System Settings ▸ Privacy & Security ▸ Accessibility.",
+                       settingsURL: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"),
+        ]
+    }
+    private var seen: Set<String> { Set(seenRaw.split(separator: ",").map(String.init)) }
+
+    var body: some View {
+        let open = SetupReadiness.unresolved(checks, seenOK: seen)
+        Group {
+            if !open.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Still to set up").font(.system(size: 15, weight: .semibold))
+                    ForEach(open, id: \.id) { c in
+                        HStack(alignment: .top) {
+                            Image(systemName: c.ok == false ? "exclamationmark.triangle.fill" : "questionmark.circle")
+                                .foregroundColor(c.ok == false ? .orange : .secondary)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(c.title + (c.ok == nil ? " — not checked yet" : "")).font(.system(size: 13, weight: .semibold))
+                                Text(c.nextStep).font(.system(size: 12)).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer()
+                            if let u = c.settingsURL, let url = URL(string: u) {
+                                Button("Open Settings") { NSWorkspace.shared.open(url) }
+                            }
+                        }
+                    }
+                }
+                .padding(12)
+                .background(RoundedRectangle(cornerRadius: 10).fill(Color.orange.opacity(0.06)))
+            }
+        }
+        .onAppear { tablet.refreshAccessibility(); remember() }
+        .onChange(of: webcam.outputState) { _ in remember() }
+        .onChange(of: webcam.needsSetup) { _ in remember() }
+    }
+
+    private func remember() {
+        let next = SetupReadiness.remember(checks, seenOK: seen)
+        let raw = next.sorted().joined(separator: ",")
+        if raw != seenRaw { seenRaw = raw }
     }
 }

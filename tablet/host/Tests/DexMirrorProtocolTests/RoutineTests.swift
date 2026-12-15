@@ -57,3 +57,17 @@ final class RoutineTests: XCTestCase {
         lib.remove("x"); XCTAssertTrue(lib.custom.isEmpty)
     }
 }
+
+final class SetupReadinessTests: XCTestCase {
+    func testOnlyUnresolvedAndRememberedSteps() {
+        let checks = [
+            SetupCheck(id: "camera", title: "Camera", ok: true, nextStep: ""),
+            SetupCheck(id: "screen", title: "Screen", ok: false, nextStep: "Allow"),
+            SetupCheck(id: "vcam", title: "Virtual camera", ok: nil, nextStep: "Install"),
+            SetupCheck(id: "access", title: "Accessibility", ok: nil, nextStep: "Allow"),
+        ]
+        let seen: Set<String> = ["access", "screen"]
+        XCTAssertEqual(SetupReadiness.unresolved(checks, seenOK: seen).map { $0.id }, ["screen", "vcam"])
+        XCTAssertEqual(SetupReadiness.remember(checks, seenOK: seen), ["camera", "access"])
+    }
+}

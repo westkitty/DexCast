@@ -144,3 +144,32 @@ public struct RoutineLibrary: Codable, Equatable {
     }
     public mutating func remove(_ id: String) { custom.removeAll { $0.id == id } }
 }
+
+// MARK: C10 setup readiness (main app)
+
+/// One prerequisite, checked against the real state each time. `ok == nil` means DexCast can't tell yet.
+public struct SetupCheck: Equatable {
+    public var id: String
+    public var title: String
+    public var ok: Bool?
+    public var nextStep: String
+    /// System Settings deep link, when macOS offers one.
+    public var settingsURL: String?
+    public init(id: String, title: String, ok: Bool?, nextStep: String, settingsURL: String? = nil) {
+        self.id = id; self.title = title; self.ok = ok; self.nextStep = nextStep; self.settingsURL = settingsURL
+    }
+}
+
+public enum SetupReadiness {
+    /// What to show: every check that is failing now, plus unknown ones that have never been seen working.
+    /// A step seen working before is not nagged about while unknown, but is shown again the moment it fails.
+    public static func unresolved(_ checks: [SetupCheck], seenOK: Set<String>) -> [SetupCheck] {
+        checks.filter { c in c.ok == false || (c.ok == nil && !seenOK.contains(c.id)) }
+    }
+    /// The remembered set after this round of checks (a failure forgets it; unknown keeps it).
+    public static func remember(_ checks: [SetupCheck], seenOK: Set<String>) -> Set<String> {
+        var s = seenOK
+        for c in checks { if c.ok == true { s.insert(c.id) } else if c.ok == false { s.remove(c.id) } }
+        return s
+    }
+}
