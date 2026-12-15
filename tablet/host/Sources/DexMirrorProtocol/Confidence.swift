@@ -387,3 +387,45 @@ public struct ContinuityGuard: Equatable {
         return covering
     }
 }
+
+// MARK: C21 recovery
+
+/// What a problem means for the call right now, and the one fix that targets only the failed part.
+public struct RecoveryAdvice: Equatable {
+    public enum Fix: Equatable {
+        case openCameraPrivacySettings
+        /// Reconnect only these cameras; the rest keep running.
+        case reconnect([String])
+        case pickCamera
+        case resumeOutput
+        case openVirtualCameraHelp
+    }
+    /// Plain words: what the people in the call see now.
+    public var callSees: String
+    public var fix: Fix?
+    public var fixTitle: String?
+
+    public static func `for`(_ t: OutputTruth) -> RecoveryAdvice {
+        switch t.state {
+        case .waitingForPermission:
+            return RecoveryAdvice(callSees: "The call gets no picture from this Mac's camera.", fix: .openCameraPrivacySettings, fixTitle: "Open Camera Settings")
+        case .noVirtualCamera:
+            return RecoveryAdvice(callSees: "The call can't see the mixer yet.", fix: .openVirtualCameraHelp, fixTitle: "How to Install")
+        case .stale:
+            return RecoveryAdvice(callSees: "The call sees the last picture from the stopped camera, held still.",
+                                  fix: .reconnect(t.staleSources), fixTitle: t.staleSources.count == 1 ? "Reconnect This Camera" : "Reconnect These Cameras")
+        case .fallbackCard:
+            return RecoveryAdvice(callSees: "The call sees the plain card, nothing private.", fix: .reconnect(t.staleSources), fixTitle: "Reconnect")
+        case .noCameras:
+            return RecoveryAdvice(callSees: "The call sees black.", fix: .pickCamera, fixTitle: "Pick a Camera")
+        case .paused:
+            return RecoveryAdvice(callSees: "The call sees its own “camera off” picture.", fix: .resumeOutput, fixTitle: "Resume Output")
+        case .waitingForFrames, .connecting, .notTakingFrames:
+            return RecoveryAdvice(callSees: "The call gets no new picture yet.", fix: nil, fixTitle: nil)
+        case .privacy, .breakCard, .rehearsal:
+            return RecoveryAdvice(callSees: "The call sees a plain card, nothing private.", fix: nil, fixTitle: nil)
+        case .sendingFresh, .stopped:
+            return RecoveryAdvice(callSees: "", fix: nil, fixTitle: nil)
+        }
+    }
+}

@@ -489,6 +489,9 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     private var privacyItem: NSMenuItem?
     /// C04: what the call can actually receive right now (fresh frames, stale, paused…).
     private let truthLabel = NSTextField(wrappingLabelWithString: "Checking the output…")
+    /// C21: one targeted fix for the current problem (hidden when there is nothing to fix).
+    private let fixButton = NSButton(title: "Fix", target: nil, action: nil)
+    private var currentFix: RecoveryAdvice.Fix?
     private var lastTruth: OutputTruth?
     private var lastAges: [String: Double] = [:]
     private let readinessButton = NSButton(title: "Check readiness", target: nil, action: nil)
@@ -944,6 +947,11 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         noticeLabel.addGestureRecognizer(NSClickGestureRecognizer(target: self, action: #selector(dismissNotice)))
         noticeLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         container.addSubview(truthLabel)
+        fixButton.translatesAutoresizingMaskIntoConstraints = false
+        fixButton.bezelStyle = .rounded; fixButton.controlSize = .small
+        fixButton.target = self; fixButton.action = #selector(applyFix)
+        fixButton.isHidden = true
+        container.addSubview(fixButton)
         container.addSubview(noticeLabel)
         container.addSubview(preview)
         container.addSubview(sourcesLabel)
@@ -980,7 +988,9 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             receivingLabel.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor, constant: -14),
             truthLabel.topAnchor.constraint(equalTo: receivingLabel.bottomAnchor, constant: 3),
             truthLabel.leadingAnchor.constraint(equalTo: receivingLabel.leadingAnchor),
-            truthLabel.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor, constant: -14),
+            truthLabel.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor, constant: -170),
+            fixButton.leadingAnchor.constraint(equalTo: truthLabel.trailingAnchor, constant: 8),
+            fixButton.firstBaselineAnchor.constraint(equalTo: truthLabel.firstBaselineAnchor),
             noticeLabel.topAnchor.constraint(equalTo: truthLabel.bottomAnchor, constant: 3),
             noticeLabel.leadingAnchor.constraint(equalTo: receivingLabel.leadingAnchor),
             noticeLabel.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor, constant: -14),
@@ -1074,7 +1084,34 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             text.replacingOccurrences(of: id, with: sourceTitle(id, choices.first { $0.id == id }?.label ?? id))
         }
         truthLabel.attributedStringValue = Symbols.line(symbol, color, label, font: .systemFont(ofSize: 13, weight: .semibold))
-        truthLabel.setAccessibilityValue(label)
+        let advice = RecoveryAdvice.for(truth)
+        truthLabel.toolTip = advice.callSees.isEmpty ? nil : advice.callSees
+        truthLabel.setAccessibilityValue(advice.callSees.isEmpty ? label : label + ". " + advice.callSees)
+        currentFix = advice.fix
+        fixButton.title = advice.fixTitle ?? "Fix"
+        fixButton.isHidden = advice.fix == nil
+        fixButton.toolTip = advice.callSees
+    }
+
+    /// C21: fixes only the failed part; healthy cameras and the call keep running.
+    @objc private func applyFix() {
+        guard let fix = currentFix else { return }
+        Status.emit(["event": "mixer-fix", "fix": String(describing: fix)])
+        switch fix {
+        case .openCameraPrivacySettings:
+            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera") { NSWorkspace.shared.open(url) }
+        case .reconnect(let ids):
+            var done: [String] = []
+            for id in ids { if let ch = choices.first(where: { $0.id == id }) { mixer.restart(ch.make()); done.append(sourceTitle(id, ch.label)) } }
+            showNotice(done.isEmpty ? "That camera isn't available to reconnect. Check that it's on and nearby." :
+                       "Reconnecting \(done.joined(separator: ", ")). The other cameras and the call are not interrupted.")
+        case .pickCamera:
+            showTileMenu(slot: scene.program, at: NSPoint(x: overlay.bounds.midX, y: overlay.bounds.midY))
+        case .resumeOutput:
+            setZoomOutput(true)
+        case .openVirtualCameraHelp:
+            showNotice("One-time setup: install OBS Studio, click Start Virtual Camera once, allow it in System Settings ▸ General ▸ Login Items & Extensions ▸ Camera Extensions, then quit OBS.")
+        }
     }
 
     /// Q20 / C13: only what is unresolved, each with its next step. Unknown is shown as unknown, never as ready.

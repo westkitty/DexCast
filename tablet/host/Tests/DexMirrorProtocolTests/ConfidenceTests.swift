@@ -195,3 +195,28 @@ final class ConfidenceTests: XCTestCase {
         XCTAssertFalse(m.wasInterrupted)
     }
 }
+
+final class RecoveryAdviceTests: XCTestCase {
+    func testFixTargetsOnlyTheFailedCameras() {
+        let t = OutputTruth(state: .stale, kind: .problem, text: "", staleSources: ["android:Tab"])
+        let a = RecoveryAdvice.for(t)
+        XCTAssertEqual(a.fix, .reconnect(["android:Tab"]))
+        XCTAssertEqual(a.fixTitle, "Reconnect This Camera")
+        XCTAssertTrue(a.callSees.contains("held"))
+    }
+
+    func testSafeStatesOfferNoFixAndSayWhatTheCallSees() {
+        for s in [OutputState.privacy, .breakCard, .rehearsal] {
+            let a = RecoveryAdvice.for(OutputTruth(state: s, kind: .paused, text: ""))
+            XCTAssertNil(a.fix)
+            XCTAssertTrue(a.callSees.contains("nothing private"))
+        }
+        XCTAssertNil(RecoveryAdvice.for(OutputTruth(state: .sendingFresh, kind: .live, text: "")).fix)
+    }
+
+    func testEveryProblemSaysWhatTheCallSees() {
+        for s in OutputState.allCases where s != .sendingFresh && s != .stopped {
+            XCTAssertFalse(RecoveryAdvice.for(OutputTruth(state: s, kind: .problem, text: "")).callSees.isEmpty, s.rawValue)
+        }
+    }
+}
