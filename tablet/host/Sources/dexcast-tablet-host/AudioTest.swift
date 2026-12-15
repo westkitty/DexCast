@@ -17,6 +17,8 @@ final class AudioTestWindow: NSObject, NSWindowDelegate {
     private let note = NSTextField(wrappingLabelWithString: "")
     private let recordButton = NSButton(title: "Record 5 Seconds and Play Back", target: nil, action: nil)
     private var peak: Float = 0
+    /// Guards clip and capturing: the tap runs on an audio thread.
+    private let clipLock = NSLock()
     private var clip: [AVAudioPCMBuffer] = []
     private var capturing = false
     private var format: AVAudioFormat?
@@ -79,7 +81,9 @@ final class AudioTestWindow: NSObject, NSWindowDelegate {
         var sum: Float = 0, mx: Float = 0
         for i in 0..<n { let v = abs(ch[i]); sum += v * v; mx = max(mx, v) }
         let rms = n > 0 ? (sum / Float(n)).squareRoot() : 0
+        clipLock.lock()
         if capturing, let copy = Self.copy(buf) { clip.append(copy) }
+        clipLock.unlock()
         DispatchQueue.main.async {
             // dBFS mapped to 0…1 over -60…0 dB, which matches how loud it sounds.
             let db = 20 * log10(max(rms, 1e-6))
@@ -101,30 +105,43 @@ final class AudioTestWindow: NSObject, NSWindowDelegate {
     }
 
     @objc private func recordClip() {
-        guard engine.isRunning, !capturing else { return }
-        clip = []; capturing = true
+        guard engine.isRunning else { return }
+        clipLock.lock()
+        let busy = capturing
+        if !busy { clip = []; capturing = true }
+        clipLock.unlock()
+        guard !busy else { return }
         recordButton.isEnabled = false; recordButton.title = "Recording… speak now"
         DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in self?.playBack() }
     }
 
     private func playBack() {
+        clipLock.lock()
         capturing = false
+        let clip = self.clip
+        self.clip = []
+        clipLock.unlock()
         recordButton.title = "Playing back…"
-        guard let fmt = format, !clip.isEmpty else { recordButton.title = "Record 5 Seconds and Play Back"; recordButton.isEnabled = true; return }
+        // The window may have closed during the 5 s; never start a player on a stopped engine.
+        guard engine.isRunning, let fmt = format, !clip.isEmpty else { recordButton.title = "Record 5 Seconds and Play Back"; recordButton.isEnabled = true; return }
         let p = player ?? AVAudioPlayerNode()
         if player == nil { engine.attach(p); engine.connect(p, to: engine.mainMixerNode, format: fmt); player = p }
         let last = clip.count - 1
         for (k, b) in clip.enumerated() {
-            p.scheduleBuffer(b, completionHandler: k == last ? { [weak self] in
-                DispatchQueue.main.async { self?.clip = []; self?.recordButton.title = "Record 5 Seconds and Play Back"; self?.recordButton.isEnabled = true }
-            } : nil)
+            if k == last {
+                p.scheduleBuffer(b) { [weak self] in
+                    DispatchQueue.main.async { self?.recordButton.title = "Record 5 Seconds and Play Back"; self?.recordButton.isEnabled = true }
+                }
+            } else {
+                p.scheduleBuffer(b)
+            }
         }
         p.play()
     }
 
     func windowWillClose(_ notification: Notification) {
         // Stop listening at once and drop the test clip.
-        capturing = false; clip = []
+        clipLock.lock(); capturing = false; clip = []; clipLock.unlock()
         player?.stop()
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
