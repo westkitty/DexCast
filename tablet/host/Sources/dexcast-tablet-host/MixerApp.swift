@@ -106,6 +106,19 @@ final class MixerController {
     var onInspect: ((CVPixelBuffer) -> Void)?
     private var inspectID: String?
     func setProgramMonitor(_ on: Bool) { q.async { self.programWanted = on } }
+    /// Q27: a scene the preview shows instead of the draft/live one (before/after compare). Output never uses it.
+    private var previewOverride: MixScene?
+    private var lastStudio: StudioModeState?
+    func setPreviewOverride(_ scene: MixScene?) { q.async { self.previewOverride = scene; self.updatePreviewEngine(now: CACurrentMediaTime()) } }
+    /// M08: opt-in plain card when a camera on air stops.
+    private var continuity = ContinuityGuard()
+    private var coveringStopped = false
+    func setContinuity(enabled: Bool, after: Double) {
+        q.async { self.continuity.enabled = enabled; self.continuity.after = after; self.lastTruthTime = 0 }
+    }
+    /// C23: rehearsal sends the plain card (or nothing), never the practice picture.
+    private var rehearsal = false
+    func setRehearsal(_ on: Bool) { q.async { self.rehearsal = on; self.lastTruthTime = 0 } }
     func setInspect(_ id: String?) { q.async { self.inspectID = id } }
 
     func setPrivacy(_ on: Bool) {
@@ -174,15 +187,21 @@ final class MixerController {
             self.liveBRB = state.liveScene.overlays?.brbCard?.enabled == true
             self.lastTruthTime = 0
             self.engine.setScene(state.liveScene, now: now, take: take)
-            if state.enabled {
-                let draftEngine = self.draftEngine ?? MixerEngine()
-                var scene = state.draftScene
-                scene.transition = .cut
-                draftEngine.setScene(scene, now: now)
-                self.draftEngine = draftEngine
-            } else {
-                self.draftEngine = nil
-            }
+            self.lastStudio = state
+            self.updatePreviewEngine(now: now)
+        }
+    }
+
+    /// The preview shows: a compare override, else the Studio draft, else the live picture (no second render).
+    private func updatePreviewEngine(now: CFTimeInterval) {
+        let wanted: MixScene? = previewOverride ?? ((lastStudio?.enabled ?? false) ? lastStudio?.draftScene : nil)
+        if var scene = wanted {
+            let draftEngine = self.draftEngine ?? MixerEngine()
+            scene.transition = .cut
+            draftEngine.setScene(scene, now: now)
+            self.draftEngine = draftEngine
+        } else {
+            self.draftEngine = nil
         }
     }
 
@@ -223,6 +242,8 @@ final class MixerController {
         for (id, g) in lastGood { ages[id] = max(0, now - g.time) }
         i.sourceAges = ages
         i.lastSentAge = lastSentTime.map { now - $0 }
+        i.fallbackCard = coveringStopped
+        i.rehearsal = rehearsal
         let truth = OutputTruth.evaluate(i)
         if truth != lastTruth {
             lastTruth = truth
@@ -257,9 +278,12 @@ final class MixerController {
             Status.emit(["event": "mixer-output", "connected": ok, "device": name ?? "", "error": err])
             DispatchQueue.main.async { self.onOutput?(name, err) }
         }
+        var ages: [String: Double] = [:]
+        for (id, g) in lastGood { ages[id] = max(0, now - g.time) }
+        coveringStopped = continuity.update(now: now, live: liveIDs, ages: ages)
         if outputEnabled {
             let sentBefore = sink.framesSent
-            if privacy {
+            if privacy || rehearsal || (coveringStopped && !liveBRB) {
                 if let card = privacyCard { sink.send(card) } else if sink.isConnected { sink.disconnect() }   // fail closed
             } else {
                 sink.send(pb)
@@ -270,8 +294,9 @@ final class MixerController {
         frameNo += 1
         if frameNo % 2 == 1 {
             if programWanted {
-                let program = privacy ? (privacyCard ?? pb) : pb
-                if !privacy || privacyCard != nil { DispatchQueue.main.async { self.onProgram?(program) } }
+                let carded = privacy || rehearsal || (coveringStopped && !liveBRB)
+                let program = carded ? (privacyCard ?? pb) : pb
+                if !carded || privacyCard != nil { DispatchQueue.main.async { self.onProgram?(program) } }
             }
             if let id = inspectID, let g = lastGood[id] { let b = g.buffer; DispatchQueue.main.async { self.onInspect?(b) } }
         }
@@ -311,6 +336,17 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     private let goLiveButton = NSButton(title: "Go Live", target: nil, action: nil)
     private let discardButton = NSButton(title: "Discard Draft", target: nil, action: nil)
     private let preview = NSView()
+    private let pictureClip = CALayer()
+    private let pictureLayer = CALayer()
+    /// C05 / Q30: sources under the preview.
+    private let tray = SourceTray(frame: .zero)
+    /// Q31: pinned scenes, one click each.
+    private let sceneStrip = NSStackView()
+    /// M02: program view beside the draft preview in the Director workspace.
+    private let programView = NSView()
+    private let programLabel = NSTextField(labelWithString: "PROGRAM · what the call sees")
+    private var fullWidthPreview: NSLayoutConstraint?
+    private var directorConstraints: [NSLayoutConstraint] = []
     private let overlay = MixerEditOverlay()
     private let flipButton = NSButton(title: "Flip diagonal ⇄", target: nil, action: nil)
     private let resetButton = NSButton(title: "Reset layout", target: nil, action: nil)
@@ -378,6 +414,14 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     private var scrollConstraints: [NSLayoutConstraint] = []
     private lazy var compactConstraint: NSLayoutConstraint? = controlsScroll?.heightAnchor.constraint(equalToConstant: 0)
     private var palette: CommandPalette?
+    private var directorOn = false
+    private var rehearsing: (scene: MixScene, studioWasOn: Bool)?
+    private var simulated: [SimulatedSource] = []
+    private var comparing: (slot: Int, after: TileLook, before: TileLook, showingBefore: Bool, label: String)?
+    private var comparePanel: NSPanel?
+    private var shortcuts = ShortcutMap()
+    private var shortcutDefaults: [String: KeyCombo?] = [:]
+    private var shortcutEditor: ShortcutEditor?
     private var programMonitor: FrameWindow?
     private var inspector: FrameWindow?
     /// Q10: copied look (this session only).
@@ -422,7 +466,11 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             if !list.contains(name) { list.append(name); UserDefaults.standard.set(list, forKey: Self.androidKey) }
         }
         restoreSafeGuides()
+        shortcuts = loadShortcuts()
+        let after = UserDefaults.standard.integer(forKey: "mixerContinuityAfter")
+        mixer.setContinuity(enabled: after > 0, after: Double(max(after, 1)))
         NSApp.mainMenu = makeMainMenu()
+        applyShortcuts()
         refreshScenesMenu()
         watchMenuTracking()
         if !headless { buildWindow() }
@@ -445,10 +493,13 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         applyScene(save: false)
         mixer.onPreview = { [weak self] pb, holding in
             guard let self = self, let surface = CVPixelBufferGetIOSurface(pb)?.takeUnretainedValue() else { return }
-            self.preview.layer?.contents = surface
+            self.pictureLayer.contents = surface
             self.overlay.holdingSources = holding
         }
-        mixer.onProgram = { [weak self] pb in self?.programMonitor?.show(pb) }
+        mixer.onProgram = { [weak self] pb in
+            self?.programMonitor?.show(pb)
+            if let self = self, self.directorOn, let surface = CVPixelBufferGetIOSurface(pb)?.takeUnretainedValue() { self.programView.layer?.contents = surface }
+        }
         mixer.onInspect = { [weak self] pb in self?.inspector?.show(pb) }
         mixer.onOutput = { [weak self] name, err in self?.showOutput(name, err) }
         mixer.onTruth = { [weak self] truth, ages in self?.showTruth(truth, ages: ages) }
@@ -686,6 +737,14 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         preview.wantsLayer = true
         preview.layer?.backgroundColor = NSColor.black.cgColor
         preview.layer?.contentsGravity = .resizeAspect          // same fit MixViewMap uses for mouse positions
+        // Q21: the picture sits in a clipped sublayer so the editor can magnify it; geometry follows MixViewMap.
+        pictureClip.masksToBounds = true
+        pictureLayer.contentsGravity = .resize
+        pictureClip.addSublayer(pictureLayer)
+        preview.layer?.addSublayer(pictureClip)
+        preview.postsFrameChangedNotifications = true
+        NotificationCenter.default.addObserver(self, selector: #selector(layoutPicture), name: NSView.frameDidChangeNotification, object: preview)
+        overlay.onEditorZoom = { [weak self] _ in self?.layoutPicture() }
         preview.translatesAutoresizingMaskIntoConstraints = false
         overlay.translatesAutoresizingMaskIntoConstraints = false
         overlay.setAccessibilityElement(true)
@@ -759,6 +818,25 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         container.addSubview(noticeLabel)
         container.addSubview(preview)
         container.addSubview(sourcesLabel)
+        sceneStrip.orientation = .horizontal; sceneStrip.spacing = 6
+        sceneStrip.translatesAutoresizingMaskIntoConstraints = false
+        sceneStrip.setAccessibilityLabel("Pinned scenes")
+        container.addSubview(sceneStrip)
+        tray.translatesAutoresizingMaskIntoConstraints = false
+        tray.onPress = { [weak self] id, view in self?.showTrayMenu(id: id, from: view) }
+        container.addSubview(tray)
+        programView.wantsLayer = true
+        programView.layer?.backgroundColor = NSColor.black.cgColor
+        programView.layer?.contentsGravity = .resizeAspect
+        programView.translatesAutoresizingMaskIntoConstraints = false
+        programView.isHidden = true
+        programView.setAccessibilityLabel("Program: what the call sees")
+        programLabel.font = .systemFont(ofSize: 12, weight: .bold)
+        programLabel.textColor = .systemRed
+        programLabel.translatesAutoresizingMaskIntoConstraints = false
+        programLabel.isHidden = true
+        container.addSubview(programView)
+        container.addSubview(programLabel)
         container.addSubview(scroll)
         controlsScroll = scroll
         let docH = max(root.fittingSize.height, 120)
@@ -780,22 +858,43 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             studioBar.topAnchor.constraint(equalTo: noticeLabel.bottomAnchor, constant: 6),
             studioBar.leadingAnchor.constraint(equalTo: receivingLabel.leadingAnchor),
             studioBar.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor, constant: -14),
-            preview.topAnchor.constraint(equalTo: studioBar.bottomAnchor, constant: 6),
+            sceneStrip.topAnchor.constraint(equalTo: studioBar.bottomAnchor, constant: 4),
+            sceneStrip.leadingAnchor.constraint(equalTo: receivingLabel.leadingAnchor),
+            sceneStrip.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor, constant: -14),
+            preview.topAnchor.constraint(equalTo: sceneStrip.bottomAnchor, constant: 4),
             preview.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 10),
-            preview.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -10),
             sourcesLabel.topAnchor.constraint(equalTo: preview.bottomAnchor, constant: 5),
             sourcesLabel.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 14),
             sourcesLabel.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor, constant: -14),
-            scroll.topAnchor.constraint(equalTo: sourcesLabel.bottomAnchor, constant: 4),
+            tray.topAnchor.constraint(equalTo: sourcesLabel.bottomAnchor, constant: 3),
+            tray.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 10),
+            tray.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -10),
+            scroll.topAnchor.constraint(equalTo: tray.bottomAnchor, constant: 4),
             scroll.leadingAnchor.constraint(equalTo: container.leadingAnchor),
             scroll.trailingAnchor.constraint(equalTo: container.trailingAnchor),
             scroll.bottomAnchor.constraint(equalTo: container.bottomAnchor),
             prefer, minScroll, minPreview, minPreviewW,
         ])
         scrollConstraints = [prefer, minScroll]
+        let full = preview.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -10)
+        full.isActive = true
+        fullWidthPreview = full
+        directorConstraints = [
+            preview.trailingAnchor.constraint(equalTo: container.centerXAnchor, constant: -4),
+            programView.leadingAnchor.constraint(equalTo: container.centerXAnchor, constant: 4),
+            programView.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -10),
+            programView.topAnchor.constraint(equalTo: preview.topAnchor),
+            programView.bottomAnchor.constraint(equalTo: preview.bottomAnchor),
+            programLabel.leadingAnchor.constraint(equalTo: programView.leadingAnchor, constant: 6),
+            programLabel.topAnchor.constraint(equalTo: programView.topAnchor, constant: 4),
+        ]
+        overlay.registerForDraggedTypes([MixerEditOverlay.sourceType])
+        overlay.onDropSource = { [weak self] slot, id in self?.dropSource(id, on: slot) }
+        overlay.describeDrop = { [weak self] slot, id in self?.describeDrop(id, on: slot) }
         if UserDefaults.standard.bool(forKey: "mixerCompact") { setCompact(true) }
         NotificationCenter.default.addObserver(self, selector: #selector(screensChanged), name: NSApplication.didChangeScreenParametersNotification, object: nil)
         fitWindowToScreen(first: true)
+        if UserDefaults.standard.bool(forKey: "mixerDirector") { directorOn = true; applyDirector() }
         window.makeKeyAndOrderFront(nil)
     }
 
@@ -1164,6 +1263,7 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             c.append(MixerChoice(id: "mac-cam:" + d.uniqueID, label: "Mac: \(d.localizedName)", make: { MacCameraSource(device: d) }))
         }
         c.append(MixerChoice(id: "screen", label: "Mac screen", make: { ScreenSource() }))
+        for sim in simulated { c.append(MixerChoice(id: sim.id, label: sim.name + " (rehearsal)", make: { sim })) }
         choices = c
         for p in slotPopups {
             p.removeAllItems()
@@ -1270,7 +1370,7 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         mixer.setStudio(studio, take: take)
         for id in Array(mixer.sources.keys) where !needed.contains(id) { mixer.drop(id) }
         syncControls()
-        if save, !presetActive { saveScene(studio.liveScene) }
+        if save, !presetActive, rehearsing == nil { saveScene(studio.liveScene) }
         let live = studio.liveScene
         Status.emit(["event": "mixer-scene", "layout": live.layout.rawValue, "program": live.program])
         Status.emit(["event": "mixer-receiving", "text": receiving(), "preset": presetActive,
@@ -1738,7 +1838,7 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         for (n, l) in MixLayout.allCases.enumerated() {
             let i = item(l.label, #selector(pickLayout(_:)), MixPanel.layoutKey(n) ?? "", target: self); i.tag = n; layoutItems.append(i)
         }
-        layoutItems += [.separator(), item("Flip Diagonal", #selector(flipDiagonal), "d", [.command, .option], target: self),
+        layoutItems += [.separator(), item("Flip Diagonal", #selector(flipDiagonal), "f", [.command, .option], target: self),
                         item("Reset Layout", #selector(resetLayout), "r", [.command, .option], target: self)]
         top("Layout", layoutItems)
         let outputItem = item("Pause Zoom output", #selector(toggleZoomOutput), target: self)
@@ -1761,6 +1861,10 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             item("Discard Draft", #selector(discardDraft), target: self),
             item("Review Draft Changes…", #selector(reviewDraft), target: self),
             item("Recall Previous Scene", #selector(recallPrevious), "z", [.command, .option], target: self),
+            .separator(),
+            continuityMenuItem(),
+            item("Rehearsal Mode (simulated cameras)…", #selector(toggleRehearsal(_:)), "", [], target: self),
+            item("Simulate Camera Dropout", #selector(simulateDropout), "", [], target: self),
             .separator(), editOverlaysItem, brb, outputItem,
         ])
         let scenesRoot = NSMenuItem(title: "Scenes", action: nil, keyEquivalent: "")
@@ -1783,6 +1887,7 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         top("Tile", [
             item("Select Next Tile", #selector(selectNextTile), "]", target: self),
             item("Select Previous Tile", #selector(selectPreviousTile), "[", target: self),
+            item("Add Next Tile to Selection", #selector(extendSelectionNext), "]", [.command, .shift], target: self),
             .separator(),
             item("Open Tile Menu (⋯)", #selector(openTileMenuFromKeyboard), "k", target: self),
             item("Adjust This Feed… (sliders)", #selector(adjustSelectedFeed), "e", target: self),
@@ -1802,6 +1907,15 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         compact.state = UserDefaults.standard.bool(forKey: "mixerCompact") ? .on : .off
         win.addItem(compact)
         win.addItem(item("Reset Window Position", #selector(resetWindowPosition), "", [], target: self))
+        let director = item("Director Workspace (draft and program side by side)", #selector(toggleDirector(_:)), "d", [.command, .control], target: self)
+        director.state = UserDefaults.standard.bool(forKey: "mixerDirector") ? .on : .off
+        win.addItem(director)
+        win.addItem(.separator())
+        win.addItem(item("Magnify Editor", #selector(editorZoomIn), "=", [.command, .control], target: self))
+        win.addItem(item("Reduce Editor Magnification", #selector(editorZoomOut), "-", [.command, .control], target: self))
+        win.addItem(item("Fit Editor", #selector(editorZoomFit), "0", [.command, .control], target: self))
+        win.addItem(.separator())
+        win.addItem(item("Keyboard Shortcuts…", #selector(showShortcutEditor), "k", [.command, .option], target: self))
         win.addItem(.separator())
         win.addItem(item("Program Monitor (what the call sees)", #selector(toggleProgramMonitor), "p", [.command, .control], target: self))
         win.addItem(item("Inspect Selected Camera", #selector(inspectSelected), "i", [.command, .option], target: self))
@@ -2147,13 +2261,15 @@ extension MixerAppDelegate: NSMenuDelegate {
                     addMenuItem(al, "Distribute Horizontally", #selector(distributeItem(_:)), info: ["slot": slot, "h": true])
                     addMenuItem(al, "Distribute Vertically", #selector(distributeItem(_:)), info: ["slot": slot, "h": false])
                 }
-                let i = NSMenuItem(title: "Align Other Windows", action: nil, keyEquivalent: ""); i.submenu = al; menu.addItem(i)
+                let multi = overlay.extraSelection.count >= 1 && overlay.selectedSlot == slot
+                let i = NSMenuItem(title: multi ? "Align Selected Windows" : "Align Other Windows", action: nil, keyEquivalent: ""); i.submenu = al; menu.addItem(i)
             }
         }
         // Q23 duplicate.
         addMenuItem(menu, "Duplicate Tile", #selector(duplicateTileItem(_:)), info: ["slot": slot],
                     enabled: current != nil && scene.layout != .single && TileAssign.tiles(scene).count < scene.layout.slots)
         // Q10 copy / paste look.
+        addMenuItem(menu, "Compare Look (before / after)…", #selector(compareLookItem(_:)), info: ["slot": slot], enabled: current != nil && comparing == nil)
         addMenuItem(menu, "Copy Look", #selector(copyLookItem(_:)), info: ["slot": slot], enabled: current != nil)
         let pm = NSMenu(); pm.autoenablesItems = false
         addMenuItem(pm, "Everything", #selector(pasteLookItem(_:)), info: ["slot": slot, "parts": LookClipboard.Part.allCases.map(\.rawValue)], enabled: lookClip != nil)
@@ -2191,19 +2307,17 @@ extension MixerAppDelegate: NSMenuDelegate {
     }
     @objc func alignItem(_ item: NSMenuItem) {
         guard let slot = info(item)["slot"] as? Int, let a = (info(item)["align"] as? String).flatMap(PipEditor.Align.init(rawValue:)) else { return }
-        let others = Array(scene.visibleSlots().dropFirst()).filter { $0 != slot }
-        guard PipEditor.align(&scene, slots: [slot] + others, a) else { showNotice("Nothing to move: the other windows are already aligned or locked."); return }
+        guard PipEditor.align(&scene, slots: arrangeTargets(reference: slot), a) else { showNotice("Nothing to move: the other windows are already aligned or locked."); return }
         applyScene()
     }
     @objc func matchSizeItem(_ item: NSMenuItem) {
         guard let slot = info(item)["slot"] as? Int else { return }
-        let others = Array(scene.visibleSlots().dropFirst()).filter { $0 != slot }
-        guard PipEditor.matchSize(&scene, slots: [slot] + others) else { showNotice("Nothing to resize: the windows already match or are locked."); return }
+        guard PipEditor.matchSize(&scene, slots: arrangeTargets(reference: slot)) else { showNotice("Nothing to resize: the windows already match or are locked."); return }
         applyScene()
     }
     @objc func distributeItem(_ item: NSMenuItem) {
-        guard let h = info(item)["h"] as? Bool else { return }
-        guard PipEditor.distribute(&scene, slots: Array(scene.visibleSlots().dropFirst()), horizontal: h) else { NSSound.beep(); return }
+        guard let h = info(item)["h"] as? Bool, let slot = info(item)["slot"] as? Int else { return }
+        guard PipEditor.distribute(&scene, slots: arrangeTargets(reference: slot), horizontal: h) else { NSSound.beep(); return }
         applyScene()
     }
     @objc func duplicateTileItem(_ item: NSMenuItem) {
@@ -2284,6 +2398,8 @@ extension MixerAppDelegate: NSMenuDelegate {
 
     func updateStudioExtras() {
         updateTallies()
+        updateTray()
+        refreshSceneStrip()
         let lines = draftSummary()
         goLiveButton.toolTip = lines.isEmpty ? "Nothing to send: the draft matches what the call sees." : "Go Live sends:\n• " + lines.joined(separator: "\n• ")
     }
@@ -2443,6 +2559,389 @@ extension MixerAppDelegate: NSMenuDelegate {
         palette?.show(over: window, menu: NSApp.mainMenu)
     }
 
+    // MARK: Q34 keyboard shortcuts
+
+    static let globalShortcutPath = "DexCast menu bar (everywhere) ▸ Cast to Tablet"
+    private func loadShortcuts() -> ShortcutMap {
+        guard let d = UserDefaults.standard.data(forKey: "mixerShortcuts"), let m = try? JSONDecoder().decode(ShortcutMap.self, from: d) else { return ShortcutMap() }
+        return m
+    }
+    private func saveShortcuts() {
+        if let d = try? JSONEncoder().encode(shortcuts) { UserDefaults.standard.set(d, forKey: "mixerShortcuts") }
+    }
+    /// Editable menu items by path. The Scenes menu (rebuilt live) and the palette are left out.
+    private func shortcutItems() -> [String: NSMenuItem] {
+        var out: [String: NSMenuItem] = [:]
+        func walk(_ m: NSMenu, _ prefix: String) {
+            for i in m.items where !i.isSeparatorItem {
+                let path = prefix.isEmpty ? i.title : prefix + " ▸ " + i.title
+                if let sub = i.submenu { if i.title != "Scenes" { walk(sub, prefix.isEmpty ? i.title : path) }; continue }
+                if i.action != nil, !i.title.isEmpty, !prefix.hasPrefix("Edit") { out[path] = i }
+            }
+        }
+        if let m = NSApp.mainMenu { walk(m, "") }
+        return out
+    }
+    private static func combo(of i: NSMenuItem) -> KeyCombo? {
+        guard !i.keyEquivalent.isEmpty else { return nil }
+        let m = i.keyEquivalentModifierMask
+        return KeyCombo(key: i.keyEquivalent, command: m.contains(.command), shift: m.contains(.shift), option: m.contains(.option), control: m.contains(.control))
+    }
+    func applyShortcuts() {
+        let items = shortcutItems()
+        if shortcutDefaults.isEmpty {
+            for (p, i) in items { shortcutDefaults[p] = .some(Self.combo(of: i)) }
+            // DexCast's global hotkey (⌥⌘D) works everywhere, so nothing here may use it.
+            shortcutDefaults[Self.globalShortcutPath] = .some(KeyCombo(key: "d", option: true))
+        }
+        let eff = shortcuts.effective(defaults: shortcutDefaults)
+        for (p, i) in items {
+            let c = eff[p] ?? nil
+            i.keyEquivalent = c?.key ?? ""
+            var mods: NSEvent.ModifierFlags = []
+            if c?.command == true { mods.insert(.command) }; if c?.shift == true { mods.insert(.shift) }
+            if c?.option == true { mods.insert(.option) }; if c?.control == true { mods.insert(.control) }
+            i.keyEquivalentModifierMask = mods
+        }
+    }
+    @objc func showShortcutEditor() {
+        if shortcutEditor == nil {
+            shortcutEditor = ShortcutEditor(
+                rows: { [weak self] in
+                    guard let self = self else { return [] }
+                    let eff = self.shortcuts.effective(defaults: self.shortcutDefaults)
+                    return self.shortcutDefaults.keys.sorted().map { p in
+                        (p, (eff[p] ?? nil)?.display ?? "", p == Self.globalShortcutPath ? ShortcutScope.global.label : ShortcutScope.mixerWindow.label,
+                         self.shortcuts.custom[p] != nil)
+                    }
+                },
+                assign: { [weak self] path, combo in
+                    guard let self = self else { return "Not available" }
+                    guard path != Self.globalShortcutPath else { return "Change this in DexCast, not the mixer." }
+                    if let p = self.shortcuts.assign(combo, to: path, defaults: self.shortcutDefaults) { return p.message }
+                    self.saveShortcuts(); self.applyShortcuts(); return nil
+                },
+                reset: { [weak self] path in
+                    guard let self = self else { return }
+                    if let p = path { self.shortcuts.reset(p) } else { self.shortcuts.resetAll() }
+                    self.saveShortcuts(); self.applyShortcuts()
+                },
+                reference: { [weak self] in
+                    guard let self = self else { return "" }
+                    return "DexCast Webcam Mixer shortcuts (typing in text fields is never intercepted)\n\n" + self.shortcuts.reference(defaults: self.shortcutDefaults)
+                })
+        }
+        shortcutEditor?.show()
+    }
+
+    // MARK: C05 / Q30 source tray
+
+    private func sourceRole(_ id: String) -> String {
+        if id.hasPrefix("sim:") { return "Simulated" }
+        if id == "screen" { return "Mac screen" }
+        if id.hasPrefix("mac-cam:") { return "Mac camera" }
+        let model = id.replacingOccurrences(of: "android:", with: "")
+        return model.contains("SM-X") ? "Tablet camera" : "Phone camera"
+    }
+
+    func updateTray() {
+        let live = studio.liveScene, draft = scene
+        let onAir = Set(live.visibleSlots().compactMap { live.look($0).hidden ? nil : live.slots[$0] })
+        let inDraft = Set(draft.visibleSlots().compactMap { draft.slots[$0] })
+        var items: [SourceTray.Item] = []
+        for id in devices.sorted(choices.map(\.id)) {
+            guard let ch = choices.first(where: { $0.id == id }) else { continue }
+            let age = lastAges[id]
+            let (state, color): (String, NSColor)
+            if onAir.contains(id) {
+                (state, color) = age.map { $0 <= OutputTruth.freshSeconds } == true ? ("On air", .systemRed) : ("On air · no fresh frames", .systemOrange)
+            } else if studio.enabled, inDraft.contains(id) {
+                (state, color) = ("In preview", .systemGreen)
+            } else if mixer.sources[id] != nil {
+                (state, color) = age == nil ? ("Connecting…", .systemYellow) : ("Ready", .systemGray)
+            } else {
+                (state, color) = ("Not running", .tertiaryLabelColor)
+            }
+            items.append(.init(id: id, title: sourceTitle(id, ch.label), role: sourceRole(id), state: state, color: color))
+        }
+        tray.update(items)
+    }
+
+    private func showTrayMenu(id: String, from view: NSView) {
+        let menu = NSMenu(); menu.autoenablesItems = false
+        let head = NSMenuItem(title: "Put \(sourceTitle(id, choices.first { $0.id == id }?.label ?? id)) in…", action: nil, keyEquivalent: ""); head.isEnabled = false
+        menu.addItem(head)
+        for ref in TileAssign.tiles(scene) {
+            let text = describeDrop(id, on: ref.slot) ?? "Tile \(Self.slotNames[safe: ref.slot] ?? "?")"
+            addMenuItem(menu, text, #selector(trayAssignItem(_:)), info: ["slot": ref.slot, "id": id], enabled: !overlay.showsBRB)
+        }
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: view.bounds.height + 4), in: view)
+    }
+    @objc func trayAssignItem(_ item: NSMenuItem) {
+        guard let slot = info(item)["slot"] as? Int, let id = info(item)["id"] as? String else { return }
+        dropSource(id, on: slot)
+    }
+
+    /// The predicted result of dropping `id` on `slot`, shown while dragging. nil = no change possible.
+    func describeDrop(_ id: String, on slot: Int) -> String? {
+        let name = Self.slotNames[safe: slot] ?? "?"
+        let current = scene.slots[safe: slot] ?? nil
+        if current == id { return nil }
+        if let other = scene.slots.indices.first(where: { $0 != slot && scene.slots[$0] == id }) {
+            return "Swap with tile \(Self.slotNames[safe: other] ?? "?")"
+        }
+        let target = studio.enabled ? " (draft)" : ""
+        return current == nil ? "Put in tile \(name)\(target)" : "Replace tile \(name)\(target)"
+    }
+
+    func dropSource(_ id: String, on slot: Int) {
+        guard !overlay.showsBRB, describeDrop(id, on: slot) != nil else { NSSound.beep(); return }
+        if let ch = choices.first(where: { $0.id == id }), mixer.sources[id] == nil { mixer.ensure(ch.make()) }
+        if id.hasPrefix("android:"), !AndroidCameraSource.isPaired(String(id.dropFirst("android:".count))) {
+            // Pairing stays deliberate: the tile menu path asks for the code.
+            let item = NSMenuItem(); item.representedObject = ["slot": slot, "id": id]
+            assignSource(item); return
+        }
+        TileAssign.assign(&scene, slot: slot, source: id)
+        devices.used(id); saveDevices()
+        applyScene()
+    }
+
+    // MARK: Q31 pinned scene strip
+
+    func refreshSceneStrip() {
+        let pinned = library.pinned
+        let want = pinned.map(\.id)
+        let have = sceneStrip.arrangedSubviews.compactMap { ($0 as? NSButton)?.identifier?.rawValue }
+        if want != have {
+            sceneStrip.arrangedSubviews.forEach { $0.removeFromSuperview() }
+            for sc in pinned {
+                let b = NSButton(title: sc.name, target: self, action: #selector(stripApply(_:)))
+                b.identifier = NSUserInterfaceItemIdentifier(sc.id)
+                b.bezelStyle = .rounded; b.font = .systemFont(ofSize: 12)
+                sceneStrip.addArrangedSubview(b)
+            }
+        }
+        let avail = availableSources
+        for case let b as NSButton in sceneStrip.arrangedSubviews {
+            guard let id = b.identifier?.rawValue, let sc = library.scenes.first(where: { $0.id == id }) else { continue }
+            let isLive = sc.scene.slots == studio.liveScene.slots && sc.scene.layout == studio.liveScene.layout
+            let isDraft = studio.enabled && sc.scene.slots == studio.draftScene.slots && sc.scene.layout == studio.draftScene.layout
+            let missing = SourceReplacement.missing(sc.scene, available: avail)
+            let mark = isLive ? "● " : (isDraft ? "◐ " : "")
+            let title = mark + sc.name + (missing.isEmpty ? "" : " ⚠︎")
+            if b.title != title { b.title = title }
+            b.toolTip = (isLive ? "On air now. " : isDraft ? "In the draft. " : "")
+                + (missing.isEmpty ? "Click to use this scene." : "Missing: " + missing.map { sourceTitle($0, $0) }.joined(separator: ", ") + ". You'll pick replacements.")
+            b.setAccessibilityLabel(sc.name + (isLive ? ", on air" : isDraft ? ", in draft" : "") + (missing.isEmpty ? "" : ", missing cameras"))
+        }
+        sceneStrip.isHidden = pinned.isEmpty
+    }
+    @objc func stripApply(_ b: NSButton) {
+        guard let id = b.identifier?.rawValue, let sc = library.scenes.first(where: { $0.id == id }) else { return }
+        library.markApplied(id); saveLibrary()
+        switchScene(to: sc.scene, name: sc.name)
+    }
+
+    // MARK: Q24 multi-selection
+
+    @objc func extendSelectionNext() {
+        let shown = TileAssign.tiles(scene).map { $0.slot }
+        guard let main = overlay.selectedSlot else { stepTile(1); return }
+        let taken = Set([main]).union(overlay.extraSelection)
+        guard let next = shown.first(where: { !taken.contains($0) && shown.firstIndex(of: $0)! > (shown.firstIndex(of: main) ?? -1) })
+                ?? shown.first(where: { !taken.contains($0) }) else { NSSound.beep(); return }
+        overlay.extraSelection.insert(next)
+        announce(next)
+    }
+    /// The windows an align/match/distribute acts on: the selection when it has 2+ windows, else every window.
+    func arrangeTargets(reference slot: Int) -> [Int] {
+        let insets = Array(scene.visibleSlots().dropFirst())
+        let sel = ([overlay.selectedSlot].compactMap { $0 } + overlay.extraSelection.sorted()).filter { insets.contains($0) }
+        if sel.count >= 2, sel.contains(slot) { return [slot] + sel.filter { $0 != slot } }
+        return [slot] + insets.filter { $0 != slot }
+    }
+
+    // MARK: M02 director workspace
+
+    @objc func toggleDirector(_ item: NSMenuItem?) {
+        directorOn.toggle()
+        item?.state = directorOn ? .on : .off
+        UserDefaults.standard.set(directorOn, forKey: "mixerDirector")
+        applyDirector()
+        if directorOn, !studio.enabled { toggleStudio() }
+        showNotice(directorOn ? "Director: edit the preview on the left, Go Live sends it to the program on the right." : "Simple workspace.")
+    }
+    func applyDirector() {
+        guard let full = fullWidthPreview else { return }
+        if directorOn { full.isActive = false; NSLayoutConstraint.activate(directorConstraints) }
+        else { NSLayoutConstraint.deactivate(directorConstraints); full.isActive = true; programView.layer?.contents = nil }
+        programView.isHidden = !directorOn
+        programLabel.isHidden = !directorOn
+        updateProgramTap()
+        DispatchQueue.main.async { self.layoutPicture() }
+    }
+    func updateProgramTap() {
+        mixer.setProgramMonitor(directorOn || programMonitor?.window.isVisible == true)
+    }
+
+    // MARK: Q27 before / after
+
+    @objc func compareLookItem(_ item: NSMenuItem) {
+        guard let slot = info(item)["slot"] as? Int else { return }
+        let after = scene.look(slot)
+        var against = TileLook(); against.hidden = after.hidden
+        var label = "default"
+        if studio.enabled, studio.liveScene.slots[slot] == scene.slots[slot], studio.liveScene.look(slot) != after {
+            against = studio.liveScene.look(slot); label = "on-air"
+        }
+        guard against != after else { showNotice("This tile already uses the \(label) look; nothing to compare."); return }
+        comparing = (slot, after, against, true, label)
+        showCompare()
+    }
+    private func showCompare() {
+        guard let c = comparing, let window = window else { return }
+        var preview = scene; preview.setLook(c.slot, c.showingBefore ? c.before : c.after)
+        mixer.setPreviewOverride(preview)
+        overlay.banner = "COMPARE · showing \(c.showingBefore ? "BEFORE (" + c.label + " look)" : "AFTER (current look)") · preview only"
+        if comparePanel == nil {
+            let p = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 360, height: 90), styleMask: [.titled, .utilityWindow], backing: .buffered, defer: true)
+            p.title = "Compare look"
+            p.isFloatingPanel = true
+            let seg = NSSegmentedControl(labels: ["Before", "After"], trackingMode: .selectOne, target: self, action: #selector(compareToggle(_:)))
+            seg.identifier = NSUserInterfaceItemIdentifier("compareSeg")
+            let keep = NSButton(title: "Keep Current", target: self, action: #selector(compareKeep))
+            let use = NSButton(title: "Use Before", target: self, action: #selector(compareUseBefore))
+            keep.keyEquivalent = "\u{1b}"
+            let row = NSStackView(views: [seg, keep, use]); row.spacing = 8
+            let note = NSTextField(labelWithString: "Only the preview changes. B switches, Escape keeps the current look.")
+            note.font = .systemFont(ofSize: 12); note.textColor = .secondaryLabelColor
+            let col = NSStackView(views: [row, note]); col.orientation = .vertical; col.alignment = .leading
+            col.edgeInsets = NSEdgeInsets(top: 10, left: 12, bottom: 10, right: 12)
+            p.contentView = col
+            comparePanel = p
+        }
+        if let seg = comparePanel?.contentView?.subviews.first?.subviews.first as? NSSegmentedControl { seg.selectedSegment = c.showingBefore ? 0 : 1 }
+        if comparePanel?.isVisible != true {
+            let f = window.frame
+            comparePanel?.setFrameOrigin(NSPoint(x: f.midX - 180, y: f.minY + 40))
+            comparePanel?.orderFront(nil)
+        }
+    }
+    @objc func compareToggle(_ seg: NSSegmentedControl) {
+        guard comparing != nil else { return }
+        comparing!.showingBefore = seg.selectedSegment == 0
+        showCompare()
+    }
+    @objc func compareKeep() { endCompare(apply: nil) }
+    @objc func compareUseBefore() { endCompare(apply: comparing?.before) }
+    private func endCompare(apply: TileLook?) {
+        guard let c = comparing else { return }
+        comparing = nil
+        mixer.setPreviewOverride(nil)
+        overlay.banner = rehearsing != nil ? rehearsalBanner : nil
+        comparePanel?.orderOut(nil)
+        if let l = apply { scene.setLook(c.slot, l); applyScene() }
+    }
+
+    // MARK: C23 rehearsal
+
+    private var rehearsalBanner: String { "REHEARSAL · simulated cameras · the call sees a plain card" }
+
+    @objc func toggleRehearsal(_ item: NSMenuItem?) {
+        if rehearsing != nil { stopRehearsal(); item?.state = .off; return }
+        guard let window = window else { return }
+        let a = NSAlert()
+        a.messageText = "Start rehearsal?"
+        a.informativeText = "The call sees a plain card until you stop. Three simulated cameras appear so you can practise switching, moving windows and recovering from a dropout. Your saved scene comes back when you stop."
+        a.addButton(withTitle: "Start Rehearsal"); a.addButton(withTitle: "Cancel")
+        a.beginSheetModal(for: window) { [weak self] r in
+            guard let self = self, r == .alertFirstButtonReturn else { return }
+            self.startRehearsal(); item?.state = .on
+        }
+    }
+    private func startRehearsal() {
+        overlay.cancelGesture()
+        rehearsing = (studio.liveScene, studio.enabled)
+        mixer.setRehearsal(true)
+        simulated = (1...3).map { SimulatedSource(index: $0) }
+        var practice = MixScene(); practice.layout = .pip; practice.transition = .fade
+        practice.slots[0] = simulated[0].id; practice.slots[1] = simulated[1].id; practice.slots[2] = simulated[2].id
+        rebuildChoicesNow()
+        if studio.enabled { studio.setEnabled(false) }
+        scene = practice
+        applyScene(save: false, recordUndo: false)
+        overlay.banner = rehearsalBanner
+        Status.emit(["event": "mixer-rehearsal", "on": true])
+    }
+    private func stopRehearsal() {
+        guard let r = rehearsing else { return }
+        overlay.cancelGesture()
+        endCompare(apply: nil)
+        if studio.enabled { studio.setEnabled(false) }
+        scene = r.scene
+        rehearsing = nil
+        simulated.forEach { $0.stop() }
+        simulated = []
+        rebuildChoicesNow()
+        if r.studioWasOn { studio.setEnabled(true) }
+        liveUndo.removeAllActions(); draftUndo.removeAllActions()
+        applyScene(save: false, recordUndo: false)
+        mixer.setRehearsal(false)
+        overlay.banner = nil
+        Status.emit(["event": "mixer-rehearsal", "on": false])
+        showNotice("Rehearsal ended. Your scene is back on air.")
+    }
+    @objc func simulateDropout() {
+        guard rehearsing != nil, let s = simulated.dropFirst().first else { showNotice("Start Rehearsal first (Studio menu)."); return }
+        s.dropOut(for: 12)
+        showNotice("Simulated camera 2 stopped for 12 seconds. Practise: watch its tile, use Reconnect, or switch scenes.")
+    }
+
+    // MARK: M08 continuity
+
+    func continuityMenuItem() -> NSMenuItem {
+        let m = NSMenu(); m.autoenablesItems = false
+        let now = UserDefaults.standard.integer(forKey: "mixerContinuityAfter")
+        for (title, tag) in [("Keep Showing Its Last Picture", 0), ("Show the Plain Card After 5 Seconds", 5),
+                             ("Show the Plain Card After 10 Seconds", 10), ("Show the Plain Card After 20 Seconds", 20)] {
+            let i = NSMenuItem(title: title, action: #selector(setContinuityItem(_:)), keyEquivalent: "")
+            i.target = self; i.tag = tag; i.state = tag == now ? .on : .off
+            m.addItem(i)
+        }
+        let root = NSMenuItem(title: "If a Camera on Air Stops", action: nil, keyEquivalent: ""); root.submenu = m
+        return root
+    }
+
+    @objc func setContinuityItem(_ item: NSMenuItem) {
+        let after = item.tag                         // 0 = off
+        UserDefaults.standard.set(after, forKey: "mixerContinuityAfter")
+        mixer.setContinuity(enabled: after > 0, after: Double(max(after, 1)))
+        item.menu?.items.forEach { $0.state = $0.tag == after ? .on : .off }
+    }
+
+    // MARK: Q21 editor magnifier
+
+    /// Places the picture layer exactly where MixViewMap says the picture is (the overlay uses the same map).
+    @objc func layoutPicture() {
+        let m = overlay.map, F = m.frame, P = m.fitted
+        let H = Double(preview.bounds.height)
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        pictureClip.frame = CGRect(x: F.x, y: H - (F.y + F.h), width: F.w, height: F.h)   // layer y is bottom-up
+        pictureLayer.frame = CGRect(x: P.x - F.x, y: F.y + F.h - P.y - P.h, width: P.w, height: P.h)
+        CATransaction.commit()
+        positionToolbar()
+    }
+    @objc func editorZoomIn() { overlay.editorZoom = overlay.editorZoom.stepped(1, around: zoomFocus()) }
+    @objc func editorZoomOut() { overlay.editorZoom = overlay.editorZoom.stepped(-1) }
+    @objc func editorZoomFit() { overlay.editorZoom = EditorZoom() }
+    /// Zooming in centres on the selected tile (else the current centre), so the thing being placed stays in view.
+    private func zoomFocus() -> (x: Double, y: Double)? {
+        guard overlay.editorZoom.isFit, let slot = overlay.selectedSlot,
+              let r = TileAssign.tiles(scene).first(where: { $0.slot == slot })?.rect else { return nil }
+        return (r.x + r.w / 2, r.y + r.h / 2)
+    }
+
     // MARK: Q18 per-camera recovery
 
     /// Restarts only this camera's input. Other cameras, the output and the call keep running; while it comes back
@@ -2460,9 +2959,10 @@ extension MixerAppDelegate: NSMenuDelegate {
         if let m = programMonitor, m.window.isVisible { m.window.performClose(nil); return }
         let m = programMonitor ?? FrameWindow(title: "Program — what the call sees", note: "Clean output. No editing marks. Closing it doesn't change the call.",
                                               autosave: "mixerProgramMonitor", allowsOnTop: true)
-        m.onClose = { [weak self] in self?.mixer.setProgramMonitor(false) }
+        m.onClose = { [weak self] in DispatchQueue.main.async { self?.updateProgramTap() } }
         programMonitor = m
-        mixer.setProgramMonitor(true)
+        m.window.makeKeyAndOrderFront(nil)
+        updateProgramTap()
         m.window.makeKeyAndOrderFront(nil)
     }
     @objc func inspectSelected() {
@@ -2666,6 +3166,230 @@ final class FrameWindow: NSObject, NSWindowDelegate {
     func windowWillClose(_ notification: Notification) { view.layer?.contents = nil; onClose?() }
 }
 
+/// C05: every source as a stable row of chips under the preview. Status changes update chips in place (no reordering,
+/// no moving targets). Drag a chip onto a tile (Q30), or press it for a menu of tiles (keyboard / VoiceOver path).
+final class SourceTray: NSView {
+    struct Item: Equatable { var id: String; var title: String; var role: String; var state: String; var color: NSColor }
+    private let stack = NSStackView()
+    private var chips: [String: TrayChip] = [:]
+    private var order: [String] = []
+    var onPress: ((String, NSView) -> Void)?
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        stack.orientation = .horizontal
+        stack.spacing = 6
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        let scroll = NSScrollView()
+        scroll.hasHorizontalScroller = true; scroll.autohidesScrollers = true; scroll.drawsBackground = false
+        scroll.documentView = stack
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(scroll)
+        NSLayoutConstraint.activate([
+            scroll.leadingAnchor.constraint(equalTo: leadingAnchor), scroll.trailingAnchor.constraint(equalTo: trailingAnchor),
+            scroll.topAnchor.constraint(equalTo: topAnchor), scroll.bottomAnchor.constraint(equalTo: bottomAnchor),
+            stack.topAnchor.constraint(equalTo: scroll.contentView.topAnchor), stack.leadingAnchor.constraint(equalTo: scroll.contentView.leadingAnchor),
+            heightAnchor.constraint(equalToConstant: 44),
+        ])
+        setAccessibilityElement(true)
+        setAccessibilityRole(.group)
+        setAccessibilityLabel("Sources. Drag one onto a tile, or press it to choose a tile.")
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    /// Same ids in the same order: labels update in place. A different set of ids rebuilds the row.
+    func update(_ items: [Item]) {
+        let ids = items.map(\.id)
+        if ids != order {
+            stack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+            chips = [:]
+            for it in items {
+                let c = TrayChip(id: it.id)
+                c.onPress = { [weak self, weak c] in if let c = c { self?.onPress?(it.id, c) } }
+                chips[it.id] = c
+                stack.addArrangedSubview(c)
+            }
+            order = ids
+        }
+        for it in items { chips[it.id]?.set(it) }
+    }
+}
+
+final class TrayChip: NSView, NSDraggingSource {
+    let id: String
+    private let title = NSTextField(labelWithString: "")
+    private let detail = NSTextField(labelWithString: "")
+    private let dot = NSView()
+    var onPress: (() -> Void)?
+    private var down: NSPoint?
+
+    init(id: String) {
+        self.id = id
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.cornerRadius = 7
+        layer?.borderWidth = 1
+        layer?.borderColor = NSColor.separatorColor.cgColor
+        layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
+        dot.wantsLayer = true; dot.layer?.cornerRadius = 4
+        title.font = .systemFont(ofSize: 12, weight: .semibold)
+        detail.font = .systemFont(ofSize: 12); detail.textColor = .secondaryLabelColor
+        for v in [dot, title, detail] as [NSView] { v.translatesAutoresizingMaskIntoConstraints = false; addSubview(v) }
+        NSLayoutConstraint.activate([
+            dot.widthAnchor.constraint(equalToConstant: 8), dot.heightAnchor.constraint(equalToConstant: 8),
+            dot.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8), dot.centerYAnchor.constraint(equalTo: title.centerYAnchor),
+            title.leadingAnchor.constraint(equalTo: dot.trailingAnchor, constant: 6), title.topAnchor.constraint(equalTo: topAnchor, constant: 3),
+            title.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -8),
+            detail.leadingAnchor.constraint(equalTo: title.leadingAnchor), detail.topAnchor.constraint(equalTo: title.bottomAnchor),
+            detail.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -8),
+            heightAnchor.constraint(equalToConstant: 40), widthAnchor.constraint(greaterThanOrEqualToConstant: 120),
+        ])
+        setAccessibilityElement(true)
+        setAccessibilityRole(.button)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    func set(_ it: SourceTray.Item) {
+        if title.stringValue != it.title { title.stringValue = it.title }
+        let d = it.role + " · " + it.state
+        if detail.stringValue != d { detail.stringValue = d }
+        dot.layer?.backgroundColor = it.color.cgColor
+        setAccessibilityLabel("\(it.title), \(it.role), \(it.state)")
+        setAccessibilityHelp("Press to choose a tile for this source, or drag it onto a tile.")
+        toolTip = "Drag onto a tile, or click to choose a tile"
+    }
+
+    override func accessibilityPerformPress() -> Bool { onPress?(); return true }
+    override func mouseDown(with e: NSEvent) { down = convert(e.locationInWindow, from: nil) }
+    override func mouseDragged(with e: NSEvent) {
+        guard let d = down else { return }
+        let p = convert(e.locationInWindow, from: nil)
+        guard hypot(p.x - d.x, p.y - d.y) > 4 else { return }
+        down = nil
+        let item = NSPasteboardItem()
+        item.setString(id, forType: MixerEditOverlay.sourceType)
+        let drag = NSDraggingItem(pasteboardWriter: item)
+        let img = NSImage(size: bounds.size)
+        if let rep = bitmapImageRepForCachingDisplay(in: bounds) { cacheDisplay(in: bounds, to: rep); img.addRepresentation(rep) }
+        drag.setDraggingFrame(bounds, contents: img)
+        beginDraggingSession(with: [drag], event: e, source: self)
+    }
+    override func mouseUp(with e: NSEvent) { if down != nil { down = nil; onPress?() } }
+    func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
+        context == .withinApplication ? .copy : []
+    }
+}
+
+/// Q34: searchable list of mixer shortcuts. Change… records the next key combination; conflicts and reserved
+/// shortcuts are explained inline and not saved.
+final class ShortcutEditor: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate {
+    typealias Row = (path: String, keys: String, scope: String, custom: Bool)
+    private let window: NSWindow
+    private let table = NSTableView()
+    private let search = NSSearchField()
+    private let message = NSTextField(labelWithString: "")
+    private var all: [Row] = []
+    private var rows: [Row] = []
+    private let rowsFn: () -> [Row]
+    private let assign: (String, KeyCombo?) -> String?
+    private let reset: (String?) -> Void
+    private let reference: () -> String
+
+    init(rows: @escaping () -> [Row], assign: @escaping (String, KeyCombo?) -> String?, reset: @escaping (String?) -> Void, reference: @escaping () -> String) {
+        rowsFn = rows; self.assign = assign; self.reset = reset; self.reference = reference
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 480), styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: true)
+        super.init()
+        window.title = "Keyboard Shortcuts"
+        window.isReleasedWhenClosed = false
+        search.placeholderString = "Search commands"; search.delegate = self
+        for (id, title, w) in [("path", "Command", 360.0), ("keys", "Shortcut", 110.0), ("scope", "Works in", 150.0)] {
+            let c = NSTableColumn(identifier: .init(id)); c.title = title; c.width = w; table.addTableColumn(c)
+        }
+        table.dataSource = self; table.delegate = self; table.usesAlternatingRowBackgroundColors = true
+        table.target = self; table.doubleAction = #selector(change)
+        let sc = NSScrollView(); sc.documentView = table; sc.hasVerticalScroller = true
+        sc.heightAnchor.constraint(greaterThanOrEqualToConstant: 280).isActive = true
+        message.font = .systemFont(ofSize: 12); message.textColor = .systemRed
+        let buttons = NSStackView(views: [NSButton(title: "Change…", target: self, action: #selector(change)),
+                                          NSButton(title: "No Shortcut", target: self, action: #selector(clear)),
+                                          NSButton(title: "Reset", target: self, action: #selector(resetOne)),
+                                          NSButton(title: "Reset All", target: self, action: #selector(resetAll)),
+                                          NSButton(title: "Copy Reference", target: self, action: #selector(copyRef))])
+        let col = NSStackView(views: [search, sc, message, buttons]); col.orientation = .vertical; col.alignment = .leading
+        col.edgeInsets = NSEdgeInsets(top: 12, left: 12, bottom: 12, right: 12)
+        sc.widthAnchor.constraint(equalTo: col.widthAnchor, constant: -24).isActive = true
+        window.contentView = col
+        window.center()
+    }
+
+    func show() { reload(); window.makeKeyAndOrderFront(nil) }
+    private func reload() {
+        all = rowsFn()
+        let q = search.stringValue.lowercased()
+        rows = q.isEmpty ? all : all.filter { $0.path.lowercased().contains(q) || $0.keys.lowercased().contains(q) }
+        table.reloadData()
+    }
+    func controlTextDidChange(_ obj: Notification) { reload() }
+    private var selected: Row? { rows.indices.contains(table.selectedRow) ? rows[table.selectedRow] : nil }
+
+    @objc private func change() {
+        guard let r = selected else { return }
+        let rec = KeyRecorder(frame: NSRect(x: 0, y: 0, width: 260, height: 32))
+        let a = NSAlert()
+        a.messageText = "Press the new shortcut for “\(r.path)”"
+        a.informativeText = "Use ⌘ or ⌃ with a key. macOS shortcuts (⌘Q, ⌘W, ⌘C…) can't be used."
+        a.accessoryView = rec
+        a.addButton(withTitle: "Save"); a.addButton(withTitle: "Cancel")
+        a.window.initialFirstResponder = rec
+        a.beginSheetModal(for: window) { [weak self] resp in
+            guard let self = self, resp == .alertFirstButtonReturn, let c = rec.combo else { return }
+            self.message.stringValue = self.assign(r.path, c) ?? ""
+            self.reload()
+        }
+    }
+    @objc private func clear() { guard let r = selected else { return }; message.stringValue = assign(r.path, nil) ?? ""; reload() }
+    @objc private func resetOne() { guard let r = selected else { return }; reset(r.path); message.stringValue = ""; reload() }
+    @objc private func resetAll() { reset(nil); message.stringValue = ""; reload() }
+    @objc private func copyRef() {
+        NSPasteboard.general.clearContents(); NSPasteboard.general.setString(reference(), forType: .string)
+        message.textColor = .secondaryLabelColor; message.stringValue = "Copied the shortcut list."
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.message.textColor = .systemRed }
+    }
+
+    func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
+    func tableView(_ tableView: NSTableView, viewFor col: NSTableColumn?, row: Int) -> NSView? {
+        let r = rows[row]
+        let t = NSTextField(labelWithString: col?.identifier.rawValue == "path" ? r.path : col?.identifier.rawValue == "keys" ? r.keys + (r.custom ? "  (changed)" : "") : r.scope)
+        t.font = .systemFont(ofSize: 12); t.lineBreakMode = .byTruncatingTail
+        return t
+    }
+}
+
+/// Records one key combination.
+final class KeyRecorder: NSView {
+    private(set) var combo: KeyCombo?
+    private let label = NSTextField(labelWithString: "Type a shortcut…")
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        label.font = .systemFont(ofSize: 15, weight: .semibold)
+        label.frame = bounds.insetBy(dx: 8, dy: 5)
+        addSubview(label)
+        wantsLayer = true; layer?.cornerRadius = 6; layer?.borderWidth = 1; layer?.borderColor = NSColor.controlAccentColor.cgColor
+        setAccessibilityRole(.textField); setAccessibilityLabel("Shortcut recorder")
+    }
+    required init?(coder: NSCoder) { fatalError() }
+    override var acceptsFirstResponder: Bool { true }
+    override func performKeyEquivalent(with e: NSEvent) -> Bool { keyDown(with: e); return true }
+    override func keyDown(with e: NSEvent) {
+        guard let ch = e.charactersIgnoringModifiers?.lowercased(), !ch.isEmpty else { return }
+        let m = e.modifierFlags
+        let c = KeyCombo(key: ch, command: m.contains(.command), shift: m.contains(.shift), option: m.contains(.option), control: m.contains(.control))
+        combo = c
+        label.stringValue = c.display
+        setAccessibilityValue(c.display)
+    }
+}
+
 /// C19: searchable list of every menu command, with its shortcut. Runs the same action the menu item runs, so
 /// enabling rules and Studio Mode semantics are identical. Escape closes it; Return runs the selected row.
 final class CommandPalette: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate, NSWindowDelegate {
@@ -2815,7 +3539,10 @@ final class MixerEditOverlay: NSView {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override var acceptsFirstResponder: Bool { true }
 
-    var map: MixViewMap { MixViewMap(width: Double(bounds.width), height: Double(bounds.height)) }
+    /// Q21: editor-only magnification; the scene and the output never change with it.
+    var editorZoom = EditorZoom() { didSet { if editorZoom != oldValue { onEditorZoom?(editorZoom); needsDisplay = true } } }
+    var onEditorZoom: ((EditorZoom) -> Void)?
+    var map: MixViewMap { MixViewMap(width: Double(bounds.width), height: Double(bounds.height), zoom: editorZoom) }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -2915,9 +3642,19 @@ final class MixerEditOverlay: NSView {
     }
 
     private func select(_ slot: Int?) {
+        if shiftClick, let slot = slot, let main = selectedSlot, slot != main {
+            // Q24: ⇧-click adds or removes a tile from the multi-selection; the first one stays the reference.
+            if extraSelection.contains(slot) { extraSelection.remove(slot) } else { extraSelection.insert(slot) }
+            onSelect?(main)
+            return
+        }
+        extraSelection = []
         selectedSlot = slot
         onSelect?(slot)
     }
+    /// Q24: tiles selected besides `selectedSlot` (⇧-click or ⇧⌘]).
+    var extraSelection: Set<Int> = [] { didSet { if extraSelection != oldValue { needsDisplay = true } } }
+    private var shiftClick = false
 
     func pointerMenu(_ p: NSPoint) {
         guard let slot = menuSlot(at: p) else { return }
@@ -3106,6 +3843,74 @@ final class MixerEditOverlay: NSView {
         }
     }
 
+    /// One line across the top of the preview for modes that change what the preview means (rehearsal, compare).
+    var banner: String? { didSet { if banner != oldValue { needsDisplay = true } } }
+    private func drawBanner() {
+        guard let b = banner else { return }
+        let t = NSAttributedString(string: b, attributes: [.font: NSFont.systemFont(ofSize: 13, weight: .bold), .foregroundColor: NSColor.black])
+        let sz = t.size(), fr = map.frame
+        let box = NSRect(x: fr.x + (fr.w - sz.width) / 2 - 10, y: fr.y + 6, width: sz.width + 20, height: sz.height + 8)
+        NSColor.systemYellow.setFill(); NSBezierPath(roundedRect: box, xRadius: 6, yRadius: 6).fill()
+        t.draw(at: NSPoint(x: box.minX + 10, y: box.minY + 4))
+    }
+    private func drawEditorZoomBadge() {
+        guard !editorZoom.isFit else { return }
+        let t = NSAttributedString(string: "Editor \(Int((editorZoom.level * 100).rounded())) % · ⌃⌘0 fits · ⌃-scroll pans",
+                                   attributes: [.font: NSFont.systemFont(ofSize: 12, weight: .semibold), .foregroundColor: NSColor.white])
+        let sz = t.size(), fr = map.frame
+        let box = NSRect(x: fr.x + fr.w - sz.width - 22, y: fr.y + fr.h - sz.height - 16, width: sz.width + 14, height: sz.height + 8)
+        NSColor.black.withAlphaComponent(0.7).setFill(); NSBezierPath(roundedRect: box, xRadius: 5, yRadius: 5).fill()
+        t.draw(at: NSPoint(x: box.minX + 7, y: box.minY + 4))
+    }
+
+    // MARK: Q30 drop a source from the tray onto a tile
+
+    static let sourceType = NSPasteboard.PasteboardType("local.dexcast.mixer-source")
+    var onDropSource: ((Int, String) -> Void)?
+    /// What dropping here would do, e.g. "Replace in tile B". nil = can't drop.
+    var describeDrop: ((Int, String) -> String?)?
+    private var dropTarget: (slot: Int, text: String)? { didSet { needsDisplay = true } }
+
+    private func dropSlot(_ sender: NSDraggingInfo) -> (Int, String)? {
+        guard !showsBRB, let id = sender.draggingPasteboard.string(forType: Self.sourceType) else { return nil }
+        let p = convert(sender.draggingLocation, from: nil), m = map, n = m.normalized(x: Double(p.x), y: Double(p.y))
+        guard m.contains(x: Double(p.x), y: Double(p.y)) else { return nil }
+        let s = scene()
+        // Topmost tile under the point (PiP windows are drawn last).
+        guard let ref = TileAssign.tiles(s).reversed().first(where: { t in
+            let r = t.rect
+            return n.x >= r.x && n.x <= r.x + r.w && n.y >= r.y && n.y <= r.y + r.h
+        }) else { return nil }
+        guard let text = describeDrop?(ref.slot, id) else { return nil }
+        return (ref.slot, text)
+    }
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { draggingUpdated(sender) }
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard let (slot, text) = dropSlot(sender) else { dropTarget = nil; return [] }
+        if dropTarget?.slot != slot || dropTarget?.text != text { dropTarget = (slot, text) }
+        return .copy
+    }
+    override func draggingExited(_ sender: NSDraggingInfo?) { dropTarget = nil }
+    override func draggingEnded(_ sender: NSDraggingInfo) { dropTarget = nil }
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        defer { dropTarget = nil }
+        guard let (slot, _) = dropSlot(sender), let id = sender.draggingPasteboard.string(forType: Self.sourceType) else { return false }
+        onDropSource?(slot, id)
+        return true
+    }
+    private func drawDropTarget() {
+        guard let d = dropTarget, let ref = TileAssign.tiles(scene()).first(where: { $0.slot == d.slot }) else { return }
+        let r = viewRect(ref.rect)
+        NSColor.controlAccentColor.withAlphaComponent(0.25).setFill(); r.fill(using: .sourceOver)
+        let path = NSBezierPath(rect: r.insetBy(dx: 2, dy: 2)); path.lineWidth = 4
+        NSColor.controlAccentColor.setStroke(); path.stroke()
+        let t = NSAttributedString(string: d.text, attributes: [.font: NSFont.systemFont(ofSize: 13, weight: .semibold), .foregroundColor: NSColor.white])
+        let sz = t.size()
+        let box = NSRect(x: r.midX - sz.width / 2 - 8, y: r.midY - sz.height / 2 - 4, width: sz.width + 16, height: sz.height + 8)
+        NSColor.black.withAlphaComponent(0.75).setFill(); NSBezierPath(roundedRect: box, xRadius: 6, yRadius: 6).fill()
+        t.draw(at: NSPoint(x: box.minX + 8, y: box.minY + 4))
+    }
+
     /// Q16: per-tile tally (LIVE / PREVIEW / Frozen / Reconnecting / Hidden / Unavailable). Preview chrome only.
     var tallies: [Int: Tally] = [:] { didSet { if tallies != oldValue { needsDisplay = true } } }
     /// Q25: composition guides drawn over the preview, never into the output.
@@ -3189,6 +3994,13 @@ final class MixerEditOverlay: NSView {
         let rect = NSRect(x: CGFloat(a.x), y: CGFloat(a.y), width: CGFloat(b.x - a.x), height: CGFloat(b.y - a.y)).insetBy(dx: 2, dy: 2)
         let path = NSBezierPath(rect: rect); path.lineWidth = 3
         NSColor.controlAccentColor.setStroke(); path.stroke()
+        for extra in extraSelection {
+            guard let er = tileRect(extra, in: scene()) else { continue }
+            let ea = m.point(x: er.x / W, y: er.y / H), eb = m.point(x: (er.x + er.w) / W, y: (er.y + er.h) / H)
+            let p2 = NSBezierPath(rect: NSRect(x: ea.x, y: ea.y, width: eb.x - ea.x, height: eb.y - ea.y).insetBy(dx: 2, dy: 2))
+            p2.lineWidth = 2; p2.setLineDash([6, 3], count: 2, phase: 0)
+            NSColor.controlAccentColor.setStroke(); p2.stroke()
+        }
     }
 
     func showBadge(slot: Int, text: String) {
@@ -3201,6 +4013,12 @@ final class MixerEditOverlay: NSView {
 
     private var scrollAccum = 0.0
     override func scrollWheel(with e: NSEvent) {
+        if !editorZoom.isFit, e.modifierFlags.contains(.control) || e.modifierFlags.contains(.shift) {
+            // Q21: ⌃- or ⇧-scroll pans the magnified editor.
+            let k: Double = e.hasPreciseScrollingDeltas ? 1 : 10
+            editorZoom = editorZoom.panned(dx: Double(e.scrollingDeltaX) * k, dy: Double(e.scrollingDeltaY) * k, frame: map.frame)
+            return
+        }
         let dy = e.hasPreciseScrollingDeltas ? Double(e.scrollingDeltaY) / 200 : Double(e.scrollingDeltaY) / 10
         guard dy != 0 else { return }
         let trackpadGesture = e.phase != [] || e.momentumPhase != []
@@ -3213,6 +4031,8 @@ final class MixerEditOverlay: NSView {
     var onResetZoom: ((Int) -> Void)?
     override func mouseUp(with e: NSEvent) {
         let wasPan = panSlot != nil, moved = panMoved
+        shiftClick = e.modifierFlags.contains(.shift)
+        defer { shiftClick = false }
         pointerUp(local(e))
         if e.clickCount == 2, wasPan, !moved, let slot = menuSlot(at: local(e)) { onResetZoom?(slot) }
     }
@@ -3327,7 +4147,12 @@ final class MixerEditOverlay: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
+        drawBanner()
         guard !showsBRB else { return }
+        let fr = map.frame
+        NSGraphicsContext.saveGraphicsState()
+        defer { NSGraphicsContext.restoreGraphicsState(); drawEditorZoomBadge(); drawDropTarget() }
+        if !editorZoom.isFit { NSBezierPath(rect: NSRect(x: fr.x, y: fr.y, width: fr.w, height: fr.h)).addClip() }
         drawEmptyHints()
         drawHoldBadges()
         drawSelection()
@@ -3786,6 +4611,27 @@ enum MixerSelfTest {
         let before3 = MixEdit.pipRects(r)
         let moved = PipEditor.restack(&r, slot: 1, .front)
         out.append(("Bring to Front keeps window geometry", moved && MixEdit.pipRects(r)[1] == before3[0], ""))
+        // Editor magnifier: the view centre maps to the zoom centre, and a grip stays under the pointer.
+        o.safeGuides = []; o.tallies = [:]
+        let outFit = frame(s)
+        o.editorZoom = EditorZoom(level: 2, center: (0.75, 0.75))
+        let m = o.map, mid = m.normalized(x: 480, y: 270)
+        out.append(("2x editor maps view centre to zoom centre", abs(mid.x - 0.75) < 0.002 && abs(mid.y - 0.75) < 0.002, "\(mid)"))
+        if let pip = MixEdit.pipRects(s).last {
+            let gp = m.point(x: pip.x + pip.w, y: pip.y + pip.h), back = m.normalized(x: gp.x, y: gp.y)
+            out.append(("2x editor round-trips the grip corner", abs(back.x - (pip.x + pip.w)) < 1e-6 && abs(back.y - (pip.y + pip.h)) < 1e-6, ""))
+        }
+        _ = render()
+        if let a = outFit, let b = frame(s) {
+            let probes = [(960, 540), (100, 100), (1800, 1000)]
+            let diff = probes.filter { p in let x = pixel(a, p.0, p.1), y = pixel(b, p.0, p.1); return x.r != y.r || x.g != y.g || x.b != y.b }
+            out.append(("editor magnifier never reaches the output", diff.isEmpty, ""))
+        }
+        o.editorZoom = EditorZoom()
+        out.append(("Fit Editor restores the full frame", o.map.frame == MixViewMap(width: 960, height: 540).frame, ""))
+        // A simulated source labels itself and never claims to be a camera.
+        let sim = SimulatedSource(index: 1)
+        out.append(("simulated source is labelled", sim.id.hasPrefix("sim:") && sim.status.contains("rehearsal"), sim.status))
         return out
     }
 

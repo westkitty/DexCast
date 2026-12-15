@@ -330,4 +330,77 @@ final class ScreenSource: NSObject, MixerSource, SCStreamOutput, SCStreamDelegat
         status = "stopped"
     }
 }
+
+/// C23: a practice camera for Rehearsal mode. Draws a labelled test picture ("SIMULATED") with a moving bar so
+/// freezes are visible; `dropOut(for:)` stops it for a while to practise recovery. Never used outside rehearsal.
+final class SimulatedSource: MixerSource {
+    let id: String
+    let name: String
+    let frame = LatestFrame()
+    let fills = true
+    let status = "Simulated (rehearsal only)"
+    private let index: Int
+    private var timer: DispatchSourceTimer?
+    private let q = DispatchQueue(label: "dexcast.simulated")
+    private var pausedUntil: CFTimeInterval = 0
+    private var pool: CVPixelBufferPool?
+    private var t0 = CACurrentMediaTime()
+
+    init(index: Int) {
+        self.index = index
+        id = "sim:\(index)"
+        name = "Simulated camera \(index)"
+    }
+
+    func start() {
+        guard timer == nil else { return }
+        let attrs: [String: Any] = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                                    kCVPixelBufferWidthKey as String: 640, kCVPixelBufferHeightKey as String: 360,
+                                    kCVPixelBufferIOSurfacePropertiesKey as String: [:]]
+        CVPixelBufferPoolCreate(nil, nil, attrs as CFDictionary, &pool)
+        let t = DispatchSource.makeTimerSource(queue: q)
+        t.schedule(deadline: .now(), repeating: 1.0 / 15)
+        t.setEventHandler { [weak self] in self?.draw() }
+        t.resume()
+        timer = t
+    }
+
+    func stop() { timer?.cancel(); timer = nil; frame.clear() }
+
+    func dropOut(for seconds: Double) { q.async { self.pausedUntil = CACurrentMediaTime() + seconds } }
+
+    private func draw() {
+        let now = CACurrentMediaTime()
+        guard now >= pausedUntil, let pool = pool else { return }
+        var out: CVPixelBuffer?
+        CVPixelBufferPoolCreatePixelBuffer(nil, pool, &out)
+        guard let pb = out else { return }
+        CVPixelBufferLockBaseAddress(pb, [])
+        defer { CVPixelBufferUnlockBaseAddress(pb, []) }
+        let w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb)
+        guard let ctx = CGContext(data: CVPixelBufferGetBaseAddress(pb), width: w, height: h, bitsPerComponent: 8,
+                                  bytesPerRow: CVPixelBufferGetBytesPerRow(pb), space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue) else { return }
+        let hues: [(CGFloat, CGFloat, CGFloat)] = [(0.20, 0.35, 0.55), (0.45, 0.30, 0.20), (0.20, 0.45, 0.30), (0.40, 0.25, 0.45)]
+        let c = hues[(index - 1) % hues.count]
+        ctx.setFillColor(red: c.0, green: c.1, blue: c.2, alpha: 1); ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+        // Diagonal stripes so the source is never mistaken for a real camera.
+        ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 0.08)
+        for x in stride(from: -h, to: w, by: 40) {
+            ctx.beginPath(); ctx.move(to: CGPoint(x: x, y: 0)); ctx.addLine(to: CGPoint(x: x + 20, y: 0))
+            ctx.addLine(to: CGPoint(x: x + 20 + h, y: h)); ctx.addLine(to: CGPoint(x: x + h, y: h)); ctx.closePath(); ctx.fillPath()
+        }
+        let phase = (now - t0).truncatingRemainder(dividingBy: 4) / 4
+        ctx.setFillColor(red: 1, green: 0.85, blue: 0.2, alpha: 1)
+        ctx.fill(CGRect(x: CGFloat(phase) * CGFloat(w - 60), y: 40, width: 60, height: 14))
+        let ns = NSGraphicsContext(cgContext: ctx, flipped: false)
+        NSGraphicsContext.saveGraphicsState(); NSGraphicsContext.current = ns
+        let big = NSAttributedString(string: "SIMULATED \(index)", attributes: [.font: NSFont.systemFont(ofSize: 52, weight: .heavy), .foregroundColor: NSColor.white])
+        let small = NSAttributedString(string: "Rehearsal only · not a real camera", attributes: [.font: NSFont.systemFont(ofSize: 22, weight: .semibold), .foregroundColor: NSColor.white])
+        big.draw(at: NSPoint(x: (CGFloat(w) - big.size().width) / 2, y: CGFloat(h) / 2))
+        small.draw(at: NSPoint(x: (CGFloat(w) - small.size().width) / 2, y: CGFloat(h) / 2 - 36))
+        NSGraphicsContext.restoreGraphicsState()
+        frame.put(pb)
+    }
+}
 #endif

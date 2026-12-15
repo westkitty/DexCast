@@ -23,13 +23,27 @@ public enum MixDrag: Equatable {
 /// the view, so every mouse position is mapped through the fitted rectangle, never the raw view size.
 public struct MixViewMap: Equatable {
     public let viewW: Double, viewH: Double
-    public init(width: Double, height: Double) { viewW = max(width, 1); viewH = max(height, 1) }
+    /// Q21: editor-only magnification. Changes what the editor shows and hits, never the scene or the output.
+    public let zoom: EditorZoom
+    public init(width: Double, height: Double, zoom: EditorZoom = EditorZoom()) {
+        viewW = max(width, 1); viewH = max(height, 1); self.zoom = zoom
+    }
     static let aspect = Double(MixGeometry.outputWidth) / Double(MixGeometry.outputHeight)
 
-    /// The picture's rectangle inside the view, in view points (centered, bars on the longer side).
-    public var fitted: MixRect {
+    /// Where the whole picture would sit with no editor zoom (the visible frame; bars outside it).
+    public var frame: MixRect {
         let w = min(viewW, viewH * Self.aspect), h = w / Self.aspect
         return MixRect(x: (viewW - w) / 2, y: (viewH - h) / 2, w: w, h: h)
+    }
+
+    /// The whole picture's rectangle in view points. With editor zoom it is larger than the view and only the part
+    /// inside `frame` is visible; every mapping below goes through it, so hits stay exact at any zoom.
+    public var fitted: MixRect {
+        let f = frame, z = zoom.level
+        guard z > 1 else { return f }
+        let c = zoom.clampedCenter
+        let w = f.w * z, h = f.h * z
+        return MixRect(x: f.x + f.w / 2 - c.x * w, y: f.y + f.h / 2 - c.y * h, w: w, h: h)
     }
     /// View point (top-left origin) -> fraction of the output frame. Outside the picture gives <0 or >1.
     public func normalized(x: Double, y: Double) -> (x: Double, y: Double) {
@@ -53,6 +67,43 @@ public struct MixViewMap: Equatable {
     public func slop(points: Double) -> (x: Double, y: Double) {
         let f = fitted
         return (points / f.w, points / f.h)
+    }
+}
+
+/// Q21: editor magnification (1 = fit). `center` is the output point (normalized) shown in the middle of the preview.
+public struct EditorZoom: Equatable {
+    public static let levels: [Double] = [1, 1.5, 2, 3, 4]
+    public var level: Double
+    public var center: (x: Double, y: Double)
+    public init(level: Double = 1, center: (x: Double, y: Double) = (0.5, 0.5)) {
+        self.level = min(max(level, 1), Self.levels.last!); self.center = center
+    }
+    public static func == (a: EditorZoom, b: EditorZoom) -> Bool { a.level == b.level && a.center == b.center }
+    /// The center kept so the visible part never leaves the picture.
+    public var clampedCenter: (x: Double, y: Double) {
+        let half = 0.5 / level
+        return (min(max(center.x, half), 1 - half), min(max(center.y, half), 1 - half))
+    }
+    /// The visible part of the output, normalized.
+    public var visible: MixRect {
+        let c = clampedCenter, s = 1 / level
+        return MixRect(x: c.x - s / 2, y: c.y - s / 2, w: s, h: s)
+    }
+    public var isFit: Bool { level <= 1 }
+    public func stepped(_ d: Int, around p: (x: Double, y: Double)? = nil) -> EditorZoom {
+        let i = Self.levels.lastIndex { $0 <= level + 1e-9 } ?? 0
+        let n = Self.levels[min(max(i + d, 0), Self.levels.count - 1)]
+        var z = EditorZoom(level: n, center: p ?? clampedCenter)
+        z.center = z.clampedCenter
+        return z
+    }
+    /// Pan by a distance in view points (positive = content follows the pointer).
+    public func panned(dx: Double, dy: Double, frame: MixRect) -> EditorZoom {
+        var z = self
+        let c = clampedCenter
+        z.center = (c.x - dx / (frame.w * level), c.y - dy / (frame.h * level))
+        z.center = z.clampedCenter
+        return z
     }
 }
 

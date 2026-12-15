@@ -17,7 +17,7 @@ public enum PermissionState: String, Codable {
 /// Every distinct thing the mixer output can be doing. "Sending" is only claimed with fresh frames going out.
 public enum OutputState: String, Codable, CaseIterable {
     case stopped, waitingForPermission, noVirtualCamera, connecting, paused, privacy, breakCard, noCameras,
-         waitingForFrames, notTakingFrames, stale, sendingFresh
+         waitingForFrames, notTakingFrames, stale, sendingFresh, fallbackCard, rehearsal
 }
 
 public struct OutputInputs: Equatable {
@@ -38,6 +38,10 @@ public struct OutputInputs: Equatable {
     public var sourceAges: [String: Double] = [:]
     /// Seconds since a frame was handed to the virtual camera (nil = never).
     public var lastSentAge: Double?
+    /// M08: the continuity guard is covering the call with the plain card because a camera on air stopped.
+    public var fallbackCard = false
+    /// C23: rehearsal: output is held back; simulated sources may be on screen.
+    public var rehearsal = false
     public init() {}
 }
 
@@ -63,6 +67,9 @@ public struct OutputTruth: Equatable, Codable {
         if i.privacy {
             return OutputTruth(state: .privacy, kind: .paused, text: "Privacy on: the call sees a plain card, no cameras")
         }
+        if i.rehearsal {
+            return OutputTruth(state: .rehearsal, kind: .paused, text: "Rehearsal: the call sees a plain card; nothing you practise is sent")
+        }
         guard i.outputEnabled else { return OutputTruth(state: .paused, kind: .paused, text: "Output paused") }
         if i.needsCameraPermission {
             switch i.cameraPermission {
@@ -82,6 +89,12 @@ public struct OutputTruth: Equatable, Codable {
             return OutputTruth(state: .connecting, kind: .waiting, text: "Connecting to \(device)…" + why)
         }
         if i.breakCard { return OutputTruth(state: .breakCard, kind: .paused, text: "Be right back card is on air") }
+        if i.fallbackCard {
+            let gone = i.liveSources.filter { (i.sourceAges[$0] ?? .infinity) > freshSeconds }
+            return OutputTruth(state: .fallbackCard, kind: .problem,
+                               text: "A camera on air stopped (\(gone.map(label).joined(separator: ", "))): the call sees the plain card",
+                               staleSources: gone)
+        }
         guard !i.liveSources.isEmpty else {
             return OutputTruth(state: .noCameras, kind: .problem, text: "No camera picked: the call sees black")
         }
@@ -337,4 +350,40 @@ public struct RunMarker {
         try? Data(ISO8601DateFormatter().string(from: now).utf8).write(to: url, options: .atomic)
     }
     public func stoppedCleanly() { try? FileManager.default.removeItem(at: url) }
+}
+
+
+/// M08: decides when a stopped camera on air should be covered by the plain card (opt-in), and when to come back.
+/// A camera that never delivered is given `after` seconds from when it went on air; recovery needs `recoverAfter`
+/// seconds of fresh frames from every camera on air, so a flapping feed doesn't flicker the call.
+public struct ContinuityGuard: Equatable {
+    public var enabled: Bool
+    public var after: Double
+    public var recoverAfter: Double
+    public private(set) var covering = false
+    private var onAirSince: [String: Double] = [:]
+    private var healthySince: Double?
+
+    public init(enabled: Bool = false, after: Double = 8, recoverAfter: Double = 3) {
+        self.enabled = enabled; self.after = max(1, after); self.recoverAfter = max(0, recoverAfter)
+    }
+
+    /// `ages`: seconds since each source's last frame (missing = none). Returns whether to send the card now.
+    public mutating func update(now: Double, live: [String], ages: [String: Double]) -> Bool {
+        for id in live where onAirSince[id] == nil { onAirSince[id] = now }
+        onAirSince = onAirSince.filter { live.contains($0.key) }
+        guard enabled, !live.isEmpty else { covering = false; healthySince = nil; return false }
+        let stopped = live.contains { id in
+            if let a = ages[id] { return a > after }
+            return now - (onAirSince[id] ?? now) > after
+        }
+        let allFresh = live.allSatisfy { (ages[$0] ?? .infinity) <= OutputTruth.freshSeconds }
+        if stopped { covering = true; healthySince = nil; return true }
+        guard covering else { return false }
+        if allFresh {
+            if healthySince == nil { healthySince = now }
+            if now - healthySince! >= recoverAfter { covering = false; healthySince = nil }
+        } else { healthySince = nil }
+        return covering
+    }
 }
