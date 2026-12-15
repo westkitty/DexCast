@@ -2607,9 +2607,10 @@ extension MixerAppDelegate: NSMenuDelegate {
         if let why = ClipRecorder.admission() { showNotice("Can't record: \(why)"); return }
         guard let w = window else { return }
         // Only sources on a tile are running; those are the ones that can be recorded individually.
-        let s = studio.live
+        let s = studio.liveScene
         var seen: Set<String> = [], feeds: [(String, String)] = []
-        for id in s.slots.prefix(s.layout.slotCount).compactMap({ $0 }) where !seen.contains(id) && !id.hasPrefix("sim:") {
+        for t in TileAssign.tiles(s) {
+            guard let id = s.slots[safe: t.slot] ?? nil, !seen.contains(id), !id.hasPrefix("sim:") else { continue }
             seen.insert(id); feeds.append((id, sourceTitle(id, choices.first(where: { $0.id == id })?.label ?? id)))
         }
         let a = NSAlert()
