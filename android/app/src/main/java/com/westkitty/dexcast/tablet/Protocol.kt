@@ -274,6 +274,10 @@ data class MixerState(
     val slots: List<MixerSlot>,
     val zoomOutput: Boolean?,
     val preview: Boolean,
+    /** Confidence release: Privacy on the Mac (null = an older mixer that doesn't report it). */
+    val privacy: Boolean? = null,
+    /** What the Mac says the call is actually getting (e.g. "Sending fresh frames…"); null = not reported. */
+    val output: String? = null,
 )
 
 data class MixerCommand(val action: String, val layout: String? = null, val slot: Int? = null, val enabled: Boolean? = null)
@@ -300,7 +304,7 @@ object MixerControl {
         return when (action) {
             "setLayout" -> body.optString("layout").takeIf { it in layouts }?.let { MixerCommand(action, layout = it) }
             "makeMain", "toggleHide" -> (body.opt("slot") as? Int)?.takeIf { it in 0..8 }?.let { MixerCommand(action, slot = it) }
-            "setZoomOutput" -> (body.opt("enabled") as? Boolean)?.let { MixerCommand(action, enabled = it) }
+            "setZoomOutput", "setPrivacy" -> (body.opt("enabled") as? Boolean)?.let { MixerCommand(action, enabled = it) }
             else -> null
         }
     }
@@ -318,7 +322,8 @@ object MixerControl {
             MixerSlot(index, feed.optString("name").take(120), feed.optBoolean("hidden"))
         }.distinctBy { it.index }
         return MixerState(body.optString("layout").takeIf { it in layouts }, body.opt("program") as? Int,
-            feeds, body.opt("zoomOutput") as? Boolean, body.optBoolean("preview"))
+            feeds, body.opt("zoomOutput") as? Boolean, body.optBoolean("preview"),
+            body.opt("privacy") as? Boolean, body.optString("output").takeIf { it.isNotBlank() }?.take(160))
     }
 }
 

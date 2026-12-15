@@ -71,6 +71,7 @@ class MainActivity : Activity() {
     private lateinit var mixerMain: Button
     private lateinit var mixerHide: Button
     private lateinit var mixerOutput: Button
+    private lateinit var mixerPrivacy: Button
     private var mixerState: MixerState? = null
     private var mixerExpanded = false
     private val monitorSwipe by lazy { MonitorSwipe(minTravelPx = dp(140).toFloat()) }
@@ -505,7 +506,11 @@ class MainActivity : Activity() {
                 mixerOutput = control("Pause Zoom", "Pause or resume the picture sent to Zoom") {
                     mixerState?.zoomOutput?.let { sendMixer(MixerCommand("setZoomOutput", enabled = !it)) }
                 }
-                listOf(mixerLayout, mixerMain, mixerHide, mixerOutput).forEach {
+                // C14: Privacy is reachable from the deck. The button shows the state the Mac reports, not the tap.
+                mixerPrivacy = control("Privacy", "Hide all cameras from the call at once") {
+                    mixerState?.privacy?.let { sendMixer(MixerCommand("setPrivacy", enabled = !it)) }
+                }
+                listOf(mixerPrivacy, mixerLayout, mixerMain, mixerHide, mixerOutput).forEach {
                     addView(it, spaced(it, 6))
                 }
             })
@@ -528,6 +533,10 @@ class MainActivity : Activity() {
         mixerOutput.isEnabled = state?.zoomOutput != null
         mixerOutput.text = if (state?.zoomOutput == false) "Resume Zoom" else "Pause Zoom"
         mixerOutput.contentDescription = mixerOutput.text
+        mixerPrivacy.isEnabled = state?.privacy != null
+        mixerPrivacy.text = if (state?.privacy == true) "Privacy on · Show cameras" else "Privacy"
+        mixerPrivacy.contentDescription = if (state?.privacy == true) "Privacy is on. Tap to show cameras again." else "Privacy: hide all cameras"
+        mixerPrivacy.setTextColor(if (state?.privacy == true) android.graphics.Color.rgb(255, 120, 120) else mixerLayout.currentTextColor)
     }
 
     private fun sendMixer(command: MixerCommand) {
