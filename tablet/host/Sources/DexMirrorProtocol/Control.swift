@@ -36,6 +36,7 @@ public enum ControlMessage: Equatable {
     case cameraControl(CameraSettings)
     case cameraState(CameraSettings)
     case cameraCapabilities(CameraCapabilities)
+    case deviceHealth(DeviceHealth)
     case hello(Hello)
     case welcome(Welcome)
     case reject(reason: String)
@@ -174,6 +175,7 @@ public enum ControlMessage: Equatable {
         var cameraControl: CameraSettings?
         var cameraState: CameraSettings?
         var cameraCapabilities: CameraCapabilities?
+        var deviceHealth: DeviceHealth?
         var hello: Hello?
         var welcome: Welcome?
         var reason: String?
@@ -228,6 +230,7 @@ public enum ControlMessage: Equatable {
         case .cameraControl(let settings): e.type = "cameraControl"; e.cameraControl = settings
         case .cameraState(let settings): e.type = "cameraState"; e.cameraState = settings
         case .cameraCapabilities(let caps): e.type = "cameraCapabilities"; e.cameraCapabilities = caps
+        case .deviceHealth(let h): e.type = "deviceHealth"; e.deviceHealth = h
         case .hello(let h): e.type = "hello"; e.hello = h
         case .welcome(let w): e.type = "welcome"; e.welcome = w
         case .reject(let r): e.type = "reject"; e.reason = r
@@ -280,6 +283,7 @@ public enum ControlMessage: Equatable {
         case "cameraControl": return .cameraControl(e.cameraControl ?? CameraSettings())
         case "cameraState": return .cameraState(e.cameraState ?? CameraSettings())
         case "cameraCapabilities": return .cameraCapabilities(e.cameraCapabilities ?? CameraCapabilities())
+        case "deviceHealth": return .deviceHealth((e.deviceHealth ?? DeviceHealth()).sanitized)
         case "hello": return .hello(try need(e.hello, "hello"))
         case "welcome": return .welcome(try need(e.welcome, "welcome"))
         case "reject": return .reject(reason: e.reason ?? "")

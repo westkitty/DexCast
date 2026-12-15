@@ -44,6 +44,16 @@ class ShareService : Service() {
     private var audio: AudioCapture? = null
     private var displayListener: DisplayManager.DisplayListener? = null
     private val worker = java.util.concurrent.Executors.newSingleThreadExecutor()
+    /** Q17: every 15 s, battery/temperature/Wi-Fi to a viewer that asked for it. Reading is cheap; sending is off the main thread. */
+    private val healthTick = object : Runnable {
+        override fun run() {
+            if (!running) return
+            val msg = try { DeviceHealthProbe.read(this@ShareService) } catch (_: Exception) { null }
+            val srv = server
+            if (msg != null && srv != null) try { worker.execute { srv.sendHealth(msg) } } catch (_: Exception) {}
+            main.postDelayed(this, 15_000)
+        }
+    }
     @Volatile private var tuner: AutoTuner? = null
     @Volatile private var recorder: ClipRecorder? = null
     private var overlay: QuickOverlay? = null
@@ -240,6 +250,7 @@ class ShareService : Service() {
         activeServer = srv
         running = true
         if (cam == null) watchRotation(enc, srv)
+        main.removeCallbacks(healthTick); main.postDelayed(healthTick, 3_000)
         status = if (cam != null) "Camera ready — it turns on when a viewer connects" else "Waiting for the Mac"
         detail = (if (cam != null) CameraPlan.label(cam.facing) + " · " else "") +
             "${enc.codecName.uppercase()} ${enc.width}×${enc.height} @ ${enc.fps} fps"
@@ -490,6 +501,7 @@ class ShareService : Service() {
     }
 
     override fun onDestroy() {
+        main.removeCallbacks(healthTick)
         main.removeCallbacks(retryCamera)
         running = false
         forPeer = false

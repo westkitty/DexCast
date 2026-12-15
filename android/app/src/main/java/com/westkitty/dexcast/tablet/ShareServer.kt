@@ -78,6 +78,7 @@ class ShareServer(
     private class Viewer(val socket: Socket, val out: OutputStream, val token: Long, val name: String, val isPeer: Boolean = false, val cameraControls: Boolean = false) {
         @Volatile var videoTarget: SocketAddress? = null
         @Volatile var wantsAudio = false
+        @Volatile var wantsHealth = false
         val files = HashMap<String, Pair<FileReceiver, Incoming>>()
         /** v7 B: this viewer as a PeerLink (Android viewers only), so notifications/clipboard/files can use it. */
         var link: PeerLink? = null
@@ -254,6 +255,13 @@ class ShareServer(
         }
     }
 
+    /** Q17: only to a viewer that asked for it (older Macs don't know the message). Call off the main thread. */
+    fun sendHealth(o: JSONObject) {
+        val v = viewer ?: return
+        if (!v.wantsHealth) return
+        try { send(v.out, o) } catch (_: Exception) {}
+    }
+
     private fun send(out: OutputStream, o: JSONObject) {
         val bytes = Control.frame(o)
         synchronized(out) { out.write(bytes); out.flush() }
@@ -289,6 +297,7 @@ class ShareServer(
                                     val v = Viewer(s, out, rng.nextLong(), h.optString("name", if (isPeer) "Android" else "Mac"),
                                         isPeer, canControlCamera)
                                     v.wantsAudio = h.optBoolean("audio", false)
+                                    v.wantsHealth = features != null && (0 until features.length()).any { features.optString(it) == DeviceHealthProbe.FEATURE }
                                     val old = viewer
                                     viewer = v; me = v; myToken = r.token
                                     if (old != null && old.socket !== s) {

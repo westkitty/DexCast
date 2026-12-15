@@ -114,6 +114,8 @@ final class ViewerSession {
     var onCameraState: ((CameraSettings) -> Void)?
     var onCameraCapabilities: ((CameraCapabilities?) -> Void)?
     var onRemoteName: ((String) -> Void)?
+    /// Q17: battery, temperature and Wi-Fi as the device reports them (main thread).
+    var onHealth: ((DeviceHealth) -> Void)?
     /// Q40: transfer list updates (main thread).
     var onTransferAdd: ((TransferQueue.Item) -> Void)?
     var onTransferUpdate: ((String, (inout TransferQueue.Item) -> Void) -> Void)?
@@ -329,7 +331,7 @@ final class ViewerSession {
                           name: opts.viewerLabel ?? (Host.current().localizedName ?? "Mac"),
                           maxWidth: Int(screen.width * scale), maxHeight: Int(screen.height * scale),
                           maxFps: 120, transport: .udp,
-                          audio: audioOn, quality: preset.rawValue, features: Proto14.features + (opts.cameraControls ? ["camera-control"] : []))))
+                          audio: audioOn, quality: preset.rawValue, features: Proto14.features + [DeviceHealth.feature] + (opts.cameraControls ? ["camera-control"] : []))))
         receiveControl(c)
         title("pairing…")
     }
@@ -411,6 +413,8 @@ final class ViewerSession {
             stop()
         case .pong(let t, _):
             rttMs = Double(HostClock.nowUs() - t) / 1000
+        case .deviceHealth(let h):
+            DispatchQueue.main.async { self.onHealth?(h) }
         case .clipboard(let text):
             DispatchQueue.main.async { self.onClipboard?(text) }
         case .cameraState(let settings) where tabletFeatures.contains("camera-control"):
@@ -1180,6 +1184,11 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     // Q38
     private var followRotation = UserDefaults.standard.object(forKey: "viewerFollowRotation") as? Bool ?? true
     private var followItem: NSMenuItem?
+    // Q17
+    private var health: DeviceHealth?
+    private var healthAt: Date?
+    private var healthItem: NSMenuItem?
+    private var lastHealthWarning: String?
     private var audioItem: NSMenuItem?
     private var qualityItems: [NSMenuItem] = []
     // v5
@@ -1239,6 +1248,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         view.onKey = { [weak self] k in self?.sendKey(k) }
         view.localShortcuts = localShortcutKeys()
         session.onRemoteName = { [weak self] name in self?.deviceConnected(name) }
+        session.onHealth = { [weak self] h in self?.receiveHealth(h) }
         session.onTransferAdd = { [weak self] i in self?.transfers.add(i); self?.transferWindow?.reload() }
         session.onTransferUpdate = { [weak self] id, f in self?.transfers.update(id, f); self?.transferWindow?.reload() }
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
@@ -1347,7 +1357,8 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         case .off: c = .systemGray
         }
         light.layer?.backgroundColor = c.cgColor
-        light.toolTip = "Connection: \(l.rawValue)"
+        light.toolTip = "Connection: \(l.rawValue)\n" + healthLine()
+        healthItem?.title = healthLine()
         statsLabel.stringValue = text
         updateModeUI()
     }
@@ -1462,6 +1473,21 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         view.updateRing()
     }
     func windowDidBecomeKey(_ n: Notification) { view.updateRing() }
+
+    // MARK: Q17 device health
+
+    private func healthLine() -> String {
+        guard let h = health, let at = healthAt else { return "Device health: not reported (older DexCast on the device, or not yet received)" }
+        return h.line(age: Date().timeIntervalSince(at))
+    }
+    private func receiveHealth(_ h: DeviceHealth) {
+        guard UIGuard.check("receiveHealth") else { return }
+        health = h; healthAt = Date()
+        healthItem?.title = healthLine()
+        // Say a warning once when it appears, not on every report.
+        if let w = h.warning, w != lastHealthWarning { statsLabel.stringValue = w }
+        lastHealthWarning = h.warning
+    }
 
     // MARK: Q38 size and orientation
 
@@ -1666,6 +1692,9 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         one.target = self; v.addItem(one)
         let fr = NSMenuItem(title: "Follow Device Rotation", action: #selector(toggleFollowRotation), keyEquivalent: "")
         fr.target = self; followItem = fr; v.addItem(fr)
+        v.addItem(.separator())
+        let hi = NSMenuItem(title: "Device health: not reported yet", action: nil, keyEquivalent: "")
+        hi.isEnabled = false; healthItem = hi; v.addItem(hi)
         viewItem.submenu = v
         NSApp.mainMenu = main
     }
