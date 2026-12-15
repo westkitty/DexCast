@@ -612,13 +612,29 @@ final class ViewerSession {
                 }
                 return
             }
-            let r = ClipRecorder(url: ClipRecorder.newURL(source: "Tablet"), withAudio: true)
+            if let why = ClipRecorder.admission() {
+                Status.emit(["event": "recording", "on": false, "message": "Can't record: \(why)"])
+                DispatchQueue.main.async { self.onRecording?(false, "Can't record: \(why)") }
+                return
+            }
+            let r = ClipRecorder(url: ClipRecorder.newURL(source: "Tablet"), withAudio: true, source: "Tablet", role: "tablet")
+            r.onLowDisk = { [weak self] in
+                self?.queue.async { if self?.recorder === r { self?.notice("The disk is almost full, so the recording was finished and saved."); self?.toggleRecording() } }
+            }
             self.recorder = r
             self.decoder.recordTap = { data, fd, key, pts in r.appendVideo(lengthPrefixed: data, format: fd, keyframe: key, ptsUs: pts) }
             self.askKeyframe()
             Status.emit(["event": "recording", "on": true, "path": r.url.path])
             DispatchQueue.main.async { self.onRecording?(true, "Recording to Movies/DexCast…") }
         }
+    }
+
+    var isRecording: Bool { queue.sync { recorder != nil } }
+    var recordingPath: String? { queue.sync { recorder?.url.path } }
+    /// Q43: a numbered (or named) marker at this point of the recording.
+    func addMarker(_ name: String?) -> RecordingMarker? {
+        guard let r = queue.sync(execute: { recorder }) else { return nil }
+        return r.mark(name)
     }
 
     func setAudio(_ on: Bool) {
@@ -1499,6 +1515,27 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         }
     }
 
+    @objc private func addMarker() { placeMarker(nil) }
+    @objc private func addNamedMarker() {
+        guard session.isRecording else { statsLabel.stringValue = "Markers are added while recording"; NSSound.beep(); return }
+        let a = NSAlert(); a.messageText = "Name this marker"
+        let f = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24)); f.placeholderString = "Optional"
+        a.accessoryView = f; a.addButton(withTitle: "Add Marker"); a.addButton(withTitle: "Cancel")
+        a.window.initialFirstResponder = f
+        a.beginSheetModal(for: window) { [weak self] r in if r == .alertFirstButtonReturn { self?.placeMarker(f.stringValue) } }
+    }
+    private func placeMarker(_ name: String?) {
+        guard let m = session.addMarker(name) else {
+            statsLabel.stringValue = session.isRecording ? "Recording hasn't started yet — try again in a moment" : "Markers are added while recording"
+            NSSound.beep(); return
+        }
+        statsLabel.stringValue = "\(m.label) at \(RecordingManifest.timecode(m.seconds))"
+        Status.emit(["event": "marker", "ok": true, "number": m.number, "seconds": m.seconds])
+    }
+    @objc private func showRecordings() {
+        RecordingBrowser.shared.show(active: { [weak self] in Set([self?.session.recordingPath].compactMap { $0 }) })
+    }
+
     @objc private func revealMovies() {
         try? FileManager.default.createDirectory(at: ClipRecorder.folder, withIntermediateDirectories: true)
         NSWorkspace.shared.open(ClipRecorder.folder)
@@ -1589,7 +1626,13 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         let rec = NSMenuItem(title: "Start Recording", action: #selector(toggleRecording), keyEquivalent: "r")
         rec.keyEquivalentModifierMask = [.command, .option]
         rec.target = self; recItem = rec; t.addItem(rec)
-        let movies = NSMenuItem(title: "Show Recordings", action: #selector(revealMovies), keyEquivalent: "")
+        let mk = NSMenuItem(title: "Add Marker", action: #selector(addMarker), keyEquivalent: "m")
+        mk.keyEquivalentModifierMask = [.command, .option]; mk.target = self; t.addItem(mk)
+        let mkn = NSMenuItem(title: "Add Named Marker…", action: #selector(addNamedMarker), keyEquivalent: "m")
+        mkn.keyEquivalentModifierMask = [.command, .option, .shift]; mkn.target = self; t.addItem(mkn)
+        let browse = NSMenuItem(title: "Recordings…", action: #selector(showRecordings), keyEquivalent: "")
+        browse.target = self; t.addItem(browse)
+        let movies = NSMenuItem(title: "Show Recordings Folder", action: #selector(revealMovies), keyEquivalent: "")
         movies.target = self; t.addItem(movies)
         t.addItem(.separator())
         let a = NSMenuItem(title: "Play Tablet Audio", action: #selector(toggleAudio), keyEquivalent: "")

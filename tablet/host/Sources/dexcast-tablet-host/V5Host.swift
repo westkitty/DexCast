@@ -344,6 +344,13 @@ final class ClipRecorder {
     private var audioFormat: CMAudioFormatDescription?
     private var audioFormatKey = ""
     private var done = false
+    // Q43 / M09: session manifest sidecar with markers. Written when the first frame lands and on finish.
+    private(set) var manifest: RecordingManifest
+    private var startedHost: CFTimeInterval?
+    private var lastDiskCheck: CFTimeInterval = 0
+    /// Called (on the recorder's queue) when free disk space runs out and the recording is finished safely.
+    var onLowDisk: (() -> Void)?
+    var manifestURL: URL { url.deletingLastPathComponent().appendingPathComponent(RecordingManifest.sidecarName(for: url.lastPathComponent)) }
 
     static var folder: URL {
         let movies = FileManager.default.urls(for: .moviesDirectory, in: .userDomainMask).first
@@ -358,9 +365,36 @@ final class ClipRecorder {
         return folder.appendingPathComponent(unique)
     }
 
-    init(url: URL, withAudio: Bool) {
+    init(url: URL, withAudio: Bool, source: String = "DexCast", role: String = "screen") {
         self.url = url
         self.withAudio = withAudio
+        manifest = RecordingManifest(session: (url.lastPathComponent as NSString).deletingPathExtension, source: source,
+                                     files: [.init(name: url.lastPathComponent, role: role, label: source)], startedAt: Date(), audio: withAudio)
+    }
+
+    static func freeBytes(at dir: URL = folder) -> Int64? {
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let v = try? dir.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey])
+        if let i = v?.volumeAvailableCapacityForImportantUsage { return i }
+        return v?.volumeAvailableCapacity.map(Int64.init)
+    }
+    /// nil when there is room to start recording; otherwise why not.
+    static func admission() -> String? { DiskAdmission.check(freeBytes: freeBytes()) }
+
+    /// Adds a marker at the current point of the recording. nil until the first frame is written.
+    func mark(_ name: String? = nil) -> RecordingMarker? {
+        q.sync {
+            guard !done, let t0 = startedHost else { return nil }
+            let m = manifest.addMarker(at: CACurrentMediaTime() - t0, name: name)
+            writeManifest()
+            return m
+        }
+    }
+    var markers: [RecordingMarker] { q.sync { manifest.markers } }
+
+    private func writeManifest() {
+        guard let d = manifest.encoded() else { return }
+        try? d.write(to: manifestURL, options: .atomic)
     }
 
     private func begin(format: CMFormatDescription, pts: CMTime) -> Bool {
@@ -381,6 +415,10 @@ final class ClipRecorder {
             guard w.startWriting() else { Status.log("recorder: \(w.error?.localizedDescription ?? "can't start")"); return false }
             w.startSession(atSourceTime: pts)
             writer = w; videoIn = v; startPts = pts
+            // Marker time 0 is this first frame, so markers line up with the movie's own timeline.
+            startedHost = CACurrentMediaTime()
+            manifest.startedAt = Date()
+            writeManifest()
             return true
         } catch {
             Status.log("recorder: \(error.localizedDescription)")
@@ -400,6 +438,11 @@ final class ClipRecorder {
             guard let v = videoIn, v.isReadyForMoreMediaData else { return }
             if lastVideoPts.isValid && CMTimeCompare(pts, lastVideoPts) <= 0 { return }
             if v.append(sb) { lastVideoPts = pts }
+            let now = CACurrentMediaTime()
+            if now - lastDiskCheck > 5 {
+                lastDiskCheck = now
+                if DiskAdmission.shouldStop(freeBytes: Self.freeBytes(at: url.deletingLastPathComponent())) { onLowDisk?() }
+            }
         }
     }
 
@@ -497,14 +540,22 @@ final class ClipRecorder {
             done = true
             guard let w = writer, w.status == .writing else {
                 completion(nil, writer?.error?.localizedDescription ?? "no picture arrived while recording")
-                try? FileManager.default.removeItem(at: url)
+                // Nothing playable was written: remove the empty file. A partly written one is kept.
+                if writer == nil { try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: manifestURL) }
+                else { manifest.note = "Writing failed: \(writer?.error?.localizedDescription ?? "unknown")"; writeManifest() }
                 return
             }
             videoIn?.markAsFinished()
             audioIn?.markAsFinished()
             if lastVideoPts.isValid { w.endSession(atSourceTime: lastVideoPts) }
+            let duration = lastVideoPts.isValid && startPts.isValid ? CMTimeGetSeconds(CMTimeSubtract(lastVideoPts, startPts)) : nil
             w.finishWriting {
-                completion(w.status == .completed ? self.url : nil, w.error?.localizedDescription)
+                self.q.async {
+                    if w.status == .completed { self.manifest.finish(at: Date(), duration: duration) }
+                    else { self.manifest.note = "Writing failed: \(w.error?.localizedDescription ?? "unknown")" }
+                    self.writeManifest()
+                    completion(w.status == .completed ? self.url : nil, w.error?.localizedDescription)
+                }
             }
         }
     }
@@ -557,6 +608,8 @@ enum HostCommands {
             server.setRecording(on)
         case .forgetTablet:
             server.forgetTablet()
+        case .marker(let name):
+            server.addMarker(name)
         }
     }
 

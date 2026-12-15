@@ -244,6 +244,7 @@ public enum HostCommand: Equatable {
     case extend(Bool)             // "extend on|off"
     case record(Bool)             // "record on|off"
     case forgetTablet             // "forget"
+    case marker(String?)          // "marker" or "marker Some name" (Q43, while recording)
 
     public static func parse(_ line: String) -> HostCommand? {
         let p = line.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: " ").map(String.init)
@@ -258,6 +259,9 @@ public enum HostCommand: Equatable {
         case "extend": return onOff(arg).map { .extend($0) }
         case "record": return onOff(arg).map { .record($0) }
         case "forget": return .forgetTablet
+        case "marker":
+            let name = p.dropFirst().joined(separator: " ")
+            return .marker(name.isEmpty ? nil : name)
         default: return nil
         }
     }
@@ -269,6 +273,7 @@ public enum HostCommand: Equatable {
         case .extend(let on): return "extend \(on ? "on" : "off")"
         case .record(let on): return "record \(on ? "on" : "off")"
         case .forgetTablet: return "forget"
+        case .marker(let n): return n.map { "marker \($0)" } ?? "marker"
         }
     }
 }

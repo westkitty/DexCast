@@ -405,6 +405,13 @@ final class MirrorServer {
         }
     }
 
+    func addMarker(_ name: String?) {
+        q.async {
+            guard let s = self.session else { Status.emit(["event": "marker", "ok": false, "message": "Not recording"]); return }
+            s.addMarker(name)
+        }
+    }
+
     func forgetTablet() {
         q.async {
             self.trust.forget()
@@ -591,9 +598,16 @@ final class ClientSession {
     private var audioForRecorder = false
 
     func startRecording() {
+        if let why = ClipRecorder.admission() {
+            Status.emit(["event": "recording", "on": false, "message": "Can't record: \(why)"]); return
+        }
         lock.lock()
         guard recorder == nil else { lock.unlock(); return }
-        let r = ClipRecorder(url: ClipRecorder.newURL(source: "Mac"), withAudio: options.audio)
+        let r = ClipRecorder(url: ClipRecorder.newURL(source: "Mac"), withAudio: options.audio, source: "Mac screen", role: "screen")
+        r.onLowDisk = { [weak self] in
+            Status.emit(["event": "notice", "message": "The disk is almost full, so the recording was finished and saved."])
+            DispatchQueue.global().async { self?.finishRecording() }
+        }
         recorder = r
         recordStream = primaryStream
         let p = pipelines[primaryStream]
@@ -601,6 +615,12 @@ final class ClientSession {
         if options.audio { audioForRecorder = true; setAudio(true, forRecorder: true) }
         p?.requestKeyframe()
         Status.emit(["event": "recording", "on": true, "path": r.url.path])
+    }
+
+    func addMarker(_ name: String?) {
+        lock.lock(); let r = recorder; lock.unlock()
+        guard let m = r?.mark(name) else { Status.emit(["event": "marker", "ok": false, "message": "Not recording yet"]); return }
+        Status.emit(["event": "marker", "ok": true, "number": m.number, "seconds": m.seconds])
     }
 
     func finishRecording() {

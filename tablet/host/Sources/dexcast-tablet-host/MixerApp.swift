@@ -119,6 +119,19 @@ final class MixerController {
     /// C23: rehearsal sends the plain card (or nothing), never the practice picture.
     private var rehearsal = false
     func setRehearsal(_ on: Bool) { q.async { self.rehearsal = on; self.lastTruthTime = 0 } }
+
+    // MARK: M09 studio recording (render queue owns `recording`)
+    private var recording: StudioRecording?
+    private var lastDiskCheck: CFTimeInterval = 0
+    var onRecordingStopped: ((String) -> Void)?
+    func startRecording(_ r: StudioRecording) { q.async { self.recording = r } }
+    func stopRecording(_ done: @escaping (String) -> Void) {
+        q.async {
+            guard let r = self.recording else { return }
+            self.recording = nil
+            r.finish { _, msg in DispatchQueue.main.async { done(msg) } }
+        }
+    }
     func setInspect(_ id: String?) { q.async { self.inspectID = id } }
 
     func setPrivacy(_ on: Bool) {
@@ -291,6 +304,19 @@ final class MixerController {
             if sink.framesSent != sentBefore { lastSentTime = now }
         }
         if now - lastTruthTime >= 0.5 { reportTruth(now: now) }
+        if let rec = recording {
+            // The program file holds what the call was sent (the card included while privacy is on).
+            let carded = privacy || (coveringStopped && !liveBRB)
+            rec.program(carded ? (privacyCard ?? pb) : pb, now: now)
+            for id in rec.feeds { if let g = lastGood[id] { rec.feed(id, g.buffer, frameTime: g.time, now: now) } }
+            if now - lastDiskCheck > 5 {
+                lastDiskCheck = now
+                if DiskAdmission.shouldStop(freeBytes: ClipRecorder.freeBytes()) {
+                    recording = nil
+                    rec.finish { _, msg in DispatchQueue.main.async { self.onRecordingStopped?("The disk is almost full, so recording stopped. " + msg) } }
+                }
+            }
+        }
         frameNo += 1
         if frameNo % 2 == 1 {
             if programWanted {
@@ -422,6 +448,8 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     private var shortcuts = ShortcutMap()
     private var shortcutDefaults: [String: KeyCombo?] = [:]
     private var shortcutEditor: ShortcutEditor?
+    private var studioRecording: StudioRecording?
+    private var recordingTimer: Timer?
     private var programMonitor: FrameWindow?
     private var inspector: FrameWindow?
     /// Q10: copied look (this session only).
@@ -502,6 +530,7 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         }
         mixer.onInspect = { [weak self] pb in self?.inspector?.show(pb) }
         mixer.onOutput = { [weak self] name, err in self?.showOutput(name, err) }
+        mixer.onRecordingStopped = { [weak self] msg in self?.recordingEnded(msg) }
         mixer.onTruth = { [weak self] truth, ages in self?.showTruth(truth, ages: ages) }
         mixer.setPrivacy(privacyOn)
         mixer.start()
@@ -1865,6 +1894,11 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             continuityMenuItem(),
             item("Rehearsal Mode (simulated cameras)…", #selector(toggleRehearsal(_:)), "", [], target: self),
             item("Simulate Camera Dropout", #selector(simulateDropout), "", [], target: self),
+            .separator(),
+            item("Record…", #selector(toggleStudioRecording), "r", [.command, .control], target: self),
+            item("Add Marker", #selector(addStudioMarker), "m", [.command, .control], target: self),
+            item("Add Named Marker…", #selector(addNamedStudioMarker), "m", [.command, .control, .shift], target: self),
+            item("Recordings…", #selector(showRecordingBrowser), target: self),
             .separator(), editOverlaysItem, brb, outputItem,
         ])
         let scenesRoot = NSMenuItem(title: "Scenes", action: nil, keyEquivalent: "")
@@ -2546,6 +2580,12 @@ extension MixerAppDelegate: NSMenuDelegate {
     /// Quit from the menu asks first when the Studio draft has changes that would be lost. Quit from DexCast
     /// (SIGTERM / Stop) never waits for this, so Stop always works.
     @objc func quitFromMenu() {
+        // Finish a studio recording first so its files are playable.
+        if studioRecording != nil {
+            showNotice("Finishing the recording before quitting…")
+            mixer.stopRecording { [weak self] msg in self?.recordingEnded(msg); self?.quitFromMenu() }
+            return
+        }
         guard studio.enabled, studio.hasPendingChanges, let window = window, window.isVisible else { NSApp.terminate(nil); return }
         let a = NSAlert()
         a.messageText = "Quit with unsent draft changes?"
@@ -2557,6 +2597,90 @@ extension MixerAppDelegate: NSMenuDelegate {
         guard let window = window else { return }
         if palette == nil { palette = CommandPalette() }
         palette?.show(over: window, menu: NSApp.mainMenu)
+    }
+
+    // MARK: M09 / Q43 studio recording
+
+    @objc func toggleStudioRecording() {
+        if studioRecording != nil { stopStudioRecording(); return }
+        guard rehearsing == nil else { showNotice("Rehearsal sends nothing real — stop it before recording"); return }
+        if let why = ClipRecorder.admission() { showNotice("Can't record: \(why)"); return }
+        guard let w = window else { return }
+        // Only sources on a tile are running; those are the ones that can be recorded individually.
+        let s = studio.live
+        var seen: Set<String> = [], feeds: [(String, String)] = []
+        for id in s.slots.prefix(s.layout.slotCount).compactMap({ $0 }) where !seen.contains(id) && !id.hasPrefix("sim:") {
+            seen.insert(id); feeds.append((id, sourceTitle(id, choices.first(where: { $0.id == id })?.label ?? id)))
+        }
+        let a = NSAlert()
+        a.messageText = "Record a studio session"
+        a.informativeText = "Saved to Movies/DexCast. Recording uses extra processor time; if the call stutters, record only the program. Video only — no sound."
+        let name = NSTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24)); name.placeholderString = "Session name (optional)"
+        let program = NSButton(checkboxWithTitle: "Program (what the call sees)", target: nil, action: nil); program.state = .on
+        let boxes = feeds.map { f -> NSButton in let b = NSButton(checkboxWithTitle: "Camera: \(f.1)", target: nil, action: nil); b.state = .off; return b }
+        let stack = NSStackView(views: [name, program] + boxes); stack.orientation = .vertical; stack.alignment = .leading
+        stack.frame = NSRect(x: 0, y: 0, width: 330, height: CGFloat(56 + 24 * boxes.count))
+        a.accessoryView = stack
+        a.addButton(withTitle: "Start Recording"); a.addButton(withTitle: "Cancel")
+        a.window.initialFirstResponder = name
+        a.beginSheetModal(for: w) { [weak self] r in
+            guard let self = self, r == .alertFirstButtonReturn else { return }
+            let chosen = zip(feeds, boxes).filter { $0.1.state == .on }.map { $0.0 }
+            guard program.state == .on || !chosen.isEmpty else { self.showNotice("Choose at least one thing to record"); return }
+            do {
+                let rec = try StudioRecording(name: name.stringValue, program: program.state == .on, feeds: chosen)
+                self.studioRecording = rec
+                self.mixer.startRecording(rec)
+                self.recordingTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.updateRecordingTitle() }
+                self.updateRecordingTitle()
+                Status.emit(["event": "recording", "on": true, "path": rec.folder.path, "source": "mixer"])
+            } catch { self.showNotice("Couldn't start recording: \(error.localizedDescription)") }
+        }
+    }
+    private func stopStudioRecording() {
+        guard studioRecording != nil else { return }
+        mixer.stopRecording { [weak self] msg in self?.recordingEnded(msg) }
+    }
+    func recordingEnded(_ msg: String) {
+        let path = studioRecording?.folder.path ?? ""
+        studioRecording = nil
+        recordingTimer?.invalidate(); recordingTimer = nil
+        updateRecordingTitle()
+        showNotice(msg)
+        Status.emit(["event": "recording", "on": false, "path": path, "message": msg, "source": "mixer"])
+    }
+    private func updateRecordingTitle() {
+        func find(_ m: NSMenu?) -> NSMenuItem? {
+            for i in m?.items ?? [] { if i.action == #selector(toggleStudioRecording) { return i }; if let f = find(i.submenu) { return f } }
+            return nil
+        }
+        find(NSApp.mainMenu)?.title = studioRecording == nil ? "Record…" : "Stop Recording"
+        guard let r = studioRecording else { window?.subtitle = ""; return }
+        let n = r.manifest.files.count
+        window?.subtitle = "● Recording \(RecordingBrowser.short(r.elapsed)) · \(n) file\(n == 1 ? "" : "s")"
+    }
+    @objc func addStudioMarker() { placeStudioMarker(nil) }
+    @objc func addNamedStudioMarker() {
+        guard studioRecording != nil, let w = window else { showNotice("Markers are added while recording"); return }
+        let a = NSAlert(); a.messageText = "Name this marker"
+        let f = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24)); f.placeholderString = "Optional"
+        a.accessoryView = f; a.addButton(withTitle: "Add Marker"); a.addButton(withTitle: "Cancel")
+        a.window.initialFirstResponder = f
+        a.beginSheetModal(for: w) { [weak self] r in if r == .alertFirstButtonReturn { self?.placeStudioMarker(f.stringValue) } }
+    }
+    @discardableResult
+    func placeStudioMarker(_ name: String?) -> RecordingMarker? {
+        guard let r = studioRecording else { showNotice("Markers are added while recording"); return nil }
+        guard let m = r.mark(name) else { showNotice("Recording hasn't started yet — try again in a moment"); return nil }
+        showNotice("\(m.label) at \(RecordingManifest.timecode(m.seconds))")
+        Status.emit(["event": "marker", "ok": true, "number": m.number, "seconds": m.seconds, "source": "mixer"])
+        return m
+    }
+    @objc func showRecordingBrowser() {
+        RecordingBrowser.shared.show(active: { [weak self] in
+            guard let r = self?.studioRecording else { return [] }
+            return Set(r.manifest.files.map { r.folder.appendingPathComponent($0.name).path })
+        })
     }
 
     // MARK: Q34 keyboard shortcuts
@@ -4367,6 +4491,7 @@ enum MixerSelfTest {
         }
         gripOutputChecks(check: check, frame: frame, green: green)
         for (name, ok, detail) in studioChromeChecks(frame: frame) { check(name, ok, detail) }
+        for (name, ok, detail) in recordingChecks() { check(name, ok, detail) }
         let (undoOK, undoDetail) = undoRouting()
         check("Edit ▸ Undo reaches the mixer's undo manager", undoOK, undoDetail)
 
@@ -4572,6 +4697,36 @@ enum MixerSelfTest {
     /// Drives the real overlay with the mouse only (no modifier keys): grip moves, picture pans, Escape cancels,
     /// a click selects, locked tiles and the BRB card refuse edits, and Studio Mode edits only the draft.
     /// Q16 / Q25: tally badges and composition guides draw on the preview and never reach the output.
+    /// M09: the pixel recorder writes a playable movie with the frames it was given (temp folder only).
+    static func recordingChecks() -> [(String, Bool, String)] {
+        var out: [(String, Bool, String)] = []
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("dexcast-selftest-\(getpid())", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let sessionDir = dir.appendingPathComponent("S", isDirectory: true)
+        try? FileManager.default.createDirectory(at: sessionDir, withIntermediateDirectories: true)
+        let url = sessionDir.appendingPathComponent("p.mov")
+        let q = DispatchQueue(label: "selftest.rec")
+        let r = PixelRecorder(url: url, queue: q)
+        guard let pb = solidOrNil(640, 360, RGB(r: 30, g: 160, b: 60)) else { return [("recorder test frame", false, "")] }
+        q.sync { for k in 0..<15 { r.append(pb, t: Double(k) / 15) } }
+        let sem = DispatchSemaphore(value: 0)
+        var ok = false, err: String?
+        q.async { r.finish { o, e in ok = o; err = e; sem.signal() } }
+        _ = sem.wait(timeout: .now() + 20)
+        let dur = ok ? CMTimeGetSeconds(AVURLAsset(url: url).duration) : 0
+        out.append(("studio recorder writes a movie", ok && FileManager.default.fileExists(atPath: url.path), err ?? ""))
+        out.append(("studio recorder keeps the timeline", abs(dur - 14.0 / 15) < 0.1, "\(dur) s"))
+        var m = RecordingManifest(session: "t", source: "Webcam Mixer", files: [.init(name: "p.mov", role: "program", label: "Program")], startedAt: Date(), audio: false)
+        m.addMarker(at: 0.5, name: "a"); m.finish(at: Date(), duration: dur)
+        try? m.encoded()?.write(to: sessionDir.appendingPathComponent(RecordingManifest.sessionFileName))
+        let listed = RecordingBrowser.scan(folder: dir, active: [])
+        out.append(("recording browser lists the session as complete with its marker",
+                    listed.count == 1 && listed.first?.status == .complete && listed.first?.manifest?.markers.count == 1,
+                    listed.map { $0.status.label }.joined(separator: ",")))
+        return out
+    }
+
     static func studioChromeChecks(frame: (MixScene) -> CVPixelBuffer?) -> [(String, Bool, String)] {
         var out: [(String, Bool, String)] = []
         var s = MixScene(); s.transition = .cut; s.layout = .pip; s.slots[0] = "a"; s.slots[1] = "b"

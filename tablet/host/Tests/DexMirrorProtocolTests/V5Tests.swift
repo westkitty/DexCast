@@ -145,6 +145,9 @@ final class V5Tests: XCTestCase {
     func testHostCommands() {
         XCTAssertEqual(HostCommand.parse("window 1234\n"), .castWindow(1234))
         XCTAssertEqual(HostCommand.parse("window 0"), .castDisplay)
+        XCTAssertEqual(HostCommand.parse("marker"), .marker(nil))
+        XCTAssertEqual(HostCommand.parse("marker Dexter waves\n"), .marker("Dexter waves"))
+        XCTAssertEqual(HostCommand.parse(HostCommand.marker("A b").line), .marker("A b"))
         XCTAssertEqual(HostCommand.parse("display"), .castDisplay)
         XCTAssertEqual(HostCommand.parse("extend on"), .extend(true))
         XCTAssertEqual(HostCommand.parse("record stop"), .record(false))
