@@ -42,3 +42,19 @@ object DeviceHealthProbe {
         return message(pct, charging, temp, thermal, rssi, link)
     }
 }
+
+/**
+ * Q41: DexCast-owned power choices while this device streams its camera. Both act on DexCast's own window only:
+ * system brightness and sleep settings are never changed, so leaving the screen restores everything.
+ */
+object PowerPlan {
+    const val DIM_LEVEL = 0.02f
+    const val NO_OVERRIDE = -1f      // WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+    const val WAKE_FOR_MS = 10_000L
+
+    /** Window brightness to use: dim only while the camera streams, and never right after a touch (Stop stays easy to see). */
+    fun brightness(cameraOn: Boolean, dim: Boolean, msSinceTouch: Long): Float =
+        if (cameraOn && dim && msSinceTouch >= WAKE_FOR_MS) DIM_LEVEL else NO_OVERRIDE
+
+    fun keepScreenOn(cameraOn: Boolean, keepAwake: Boolean) = cameraOn && keepAwake
+}

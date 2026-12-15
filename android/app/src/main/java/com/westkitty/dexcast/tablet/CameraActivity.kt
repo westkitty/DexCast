@@ -27,6 +27,22 @@ class CameraActivity : Activity() {
     private var note = ""
     private var lastKey: String? = null
     private val tick = object : Runnable { override fun run() { render(); main.postDelayed(this, 1000) } }
+    private val prefs by lazy { getSharedPreferences("camera-power", MODE_PRIVATE) }
+    private var lastTouch = android.os.SystemClock.uptimeMillis()
+
+    override fun onUserInteraction() {
+        super.onUserInteraction()
+        lastTouch = android.os.SystemClock.uptimeMillis()
+        applyPower(ShareService.running && ShareService.cameraOn)
+    }
+
+    /** Q41: only this window's brightness and keep-on flag; restored when the window goes away. */
+    private fun applyPower(camOn: Boolean) {
+        if (PowerPlan.keepScreenOn(camOn, prefs.getBoolean("keepAwake", true))) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        val want = PowerPlan.brightness(camOn, prefs.getBoolean("dim", false), android.os.SystemClock.uptimeMillis() - lastTouch)
+        if (window.attributes.screenBrightness != want) window.attributes = window.attributes.apply { screenBrightness = want }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -37,18 +53,21 @@ class CameraActivity : Activity() {
     }
 
     override fun onResume() { super.onResume(); lastKey = null; main.post(tick) }
-    override fun onPause() { main.removeCallbacks(tick); super.onPause() }
+    override fun onPause() {
+        main.removeCallbacks(tick)
+        window.attributes = window.attributes.apply { screenBrightness = PowerPlan.NO_OVERRIDE }
+        super.onPause()
+    }
 
     private fun render() {
         val camOn = ShareService.running && ShareService.cameraOn
         // Keep the screen on while the camera streams from this screen (some phones pause the camera when asleep).
-        if (camOn) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        applyPower(camOn)
         // v8.9: rebuild only when something shown changes. Rebuilding every second reset TalkBack focus and could
         // swallow a tap that landed between two rebuilds.
         val key = listOf(camOn, ShareService.running, ShareService.cameraLive, ShareService.cameraFacing,
             ShareService.peerViewer, ShareService.viewerName, ShareService.status, ShareService.detail,
-            ShareService.pairCode, note).joinToString("\u0001")
+            ShareService.pairCode, note, prefs.getBoolean("keepAwake", true), prefs.getBoolean("dim", false)).joinToString("\u0001")
         if (key == lastKey) return
         lastKey = key
         form.removeAllViews()
@@ -94,6 +113,17 @@ class CameraActivity : Activity() {
             startService(Intent(this, ShareService::class.java).setAction(ShareService.ACTION_FLIP_CAMERA))
             main.postDelayed({ render() }, 500)
         }, ui.full())
+        val keep = prefs.getBoolean("keepAwake", true)
+        val dim = prefs.getBoolean("dim", false)
+        form.addView(ui.smallButton(if (keep) "Keep screen awake: On" else "Keep screen awake: Off") {
+            prefs.edit().putBoolean("keepAwake", !keep).apply(); render()
+        }, ui.full())
+        form.addView(ui.smallButton(if (dim) "Dim this screen while streaming: On" else "Dim this screen while streaming: Off") {
+            prefs.edit().putBoolean("dim", !dim).apply(); lastTouch = android.os.SystemClock.uptimeMillis(); render()
+        }, ui.full())
+        form.addView(ui.label("Dim only darkens DexCast's own screen (system brightness is unchanged); touch to brighten it for 10 seconds. " +
+            "Turning the screen fully off isn't available: Android would need device-admin rights, and some phones stop the camera then." +
+            (if (!keep) " With Keep awake off, some phones pause the camera when the screen sleeps." else ""), 18f, BigUi.SOFT))
         form.addView(ui.label("Keep this screen open for the steadiest picture. The camera only turns on while a viewer is connected; then the red \"CAMERA ON\" pill and notification show.", 18f, BigUi.SOFT))
     }
 

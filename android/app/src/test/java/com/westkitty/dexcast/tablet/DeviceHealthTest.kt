@@ -19,3 +19,13 @@ class DeviceHealthTest {
         assertEquals(0, b.length())
     }
 }
+
+class PowerPlanTest {
+    @Test fun dimsOnlyWhileStreamingAndNotRightAfterATouch() {
+        assertEquals(PowerPlan.DIM_LEVEL, PowerPlan.brightness(cameraOn = true, dim = true, msSinceTouch = 20_000))
+        assertEquals(PowerPlan.NO_OVERRIDE, PowerPlan.brightness(cameraOn = true, dim = true, msSinceTouch = 1_000))
+        assertEquals(PowerPlan.NO_OVERRIDE, PowerPlan.brightness(cameraOn = false, dim = true, msSinceTouch = 20_000))
+        assertEquals(PowerPlan.NO_OVERRIDE, PowerPlan.brightness(cameraOn = true, dim = false, msSinceTouch = 20_000))
+        assertTrue(PowerPlan.keepScreenOn(true, true)); assertFalse(PowerPlan.keepScreenOn(true, false)); assertFalse(PowerPlan.keepScreenOn(false, true))
+    }
+}
