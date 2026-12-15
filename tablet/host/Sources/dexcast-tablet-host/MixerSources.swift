@@ -151,6 +151,7 @@ final class AndroidCameraSource: MixerSource {
         dec.sampleTap = { [weak self] sb in self?.pixel.decode(sb) }
         let s = ViewerSession(opts: o, decoder: dec)
         s.audioOn = false
+        if let p = feedPreset { s.autoQuality = false; s.preset = p }
         s.onCameraCapabilities = { [weak self, weak s] caps in
             guard let self, self.session === s else { return }
             self.cameraCapabilities = caps
@@ -193,6 +194,13 @@ final class AndroidCameraSource: MixerSource {
     }
 
     func stop() { stopSession(); frame.clear(); set("stopped") }
+
+    /// M07: what the mixer currently asks this camera to send (kept across reconnects).
+    private(set) var feedPreset: QualityPreset?
+    func setFeedPreset(_ p: QualityPreset) {
+        feedPreset = p
+        session?.applyMixerQuality(p)
+    }
 }
 
 /// The Mac's own camera (built-in, USB, Continuity). Virtual cameras are never offered (no feedback loop).

@@ -520,6 +520,12 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     private var studioRecording: StudioRecording?
     private var lastDeckAck: String?
     private var autoFraming: [String: (FramingTracker.Sensitivity, Bool)] = [:]
+    /// M07: adaptive quality for network cameras. Pins are the user's manual override per camera.
+    private var feedPlanner: FeedPlanner = {
+        var p = FeedPlanner()
+        for (k, v) in UserDefaults.standard.dictionary(forKey: "feedPins") as? [String: Int] ?? [:] { p.pinned[k] = FeedTier(rawValue: v) }
+        return p
+    }()
     private var framingLabels: [String: String] = [:]
     private var recordingTimer: Timer?
     private var programMonitor: FrameWindow?
@@ -622,6 +628,7 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         }
         statusTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             self?.refreshSources()
+            self?.planFeeds()
             // Started by DexCast and DexCast is gone: stop (unless the user is working in the window).
             if self?.headless == true, getppid() == 1, self?.window?.isVisible != true { NSApp.terminate(nil) }
         }
@@ -1651,6 +1658,17 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             }
         }
         if let id = current, id.hasPrefix("android:") {
+            let root = NSMenuItem(title: "Stream Quality", action: nil, keyEquivalent: "")
+            let sub = NSMenu(title: "Stream Quality")
+            let pin = feedPlanner.pinned[id]
+            let now = feedPlanner.current[id].map { " (now \($0.label))" } ?? ""
+            addMenuItem(sub, "Automatic" + now, #selector(feedPinItem(_:)), info: ["id": id], checked: pin == nil)
+            for t in FeedTier.allCases.reversed() {
+                addMenuItem(sub, "Always " + t.label, #selector(feedPinItem(_:)), info: ["id": id, "t": t.rawValue], checked: pin == t)
+            }
+            let note = NSMenuItem(title: "Automatic sends less for small or hidden tiles and restores full quality at once when needed.", action: nil, keyEquivalent: "")
+            note.isEnabled = false; sub.addItem(note)
+            root.submenu = sub; menu.addItem(root)
             addCameraControls(to: menu, slot: slot, id: id)
         }
         menu.addItem(.separator())
@@ -2282,6 +2300,25 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         } else {
             outputLabel.attributedStringValue = Symbols.line("exclamationmark.triangle.fill", .systemOrange, "Output: \(err)", font: font, textColor: .systemOrange)
         }
+    }
+
+    /// M07: once a second, match each network camera's quality to where it appears (live and, in Studio Mode,
+    /// the draft being prepared, so a camera is already sharp before Go Live). Hysteresis lives in FeedPlanner.
+    private func planFeeds() {
+        let android = mixer.sources.compactMap { $0.value as? AndroidCameraSource }
+        let ids = android.map { $0.id }
+        let demand = FeedDemand.from(live: studio.liveScene, draft: studio.enabled ? studio.draftScene : nil)
+        let changes = feedPlanner.update(demand: demand, sources: ids, now: CACurrentMediaTime())
+        for src in android { if let t = changes[src.id] { src.setFeedPreset(t.preset) } }
+    }
+
+    @objc private func feedPinItem(_ sender: NSMenuItem) {
+        guard let info = sender.representedObject as? [String: Any], let id = info["id"] as? String else { return }
+        feedPlanner.pinned[id] = (info["t"] as? Int).flatMap(FeedTier.init(rawValue:))
+        var stored: [String: Int] = [:]
+        for (k, v) in feedPlanner.pinned { stored[k] = v.rawValue }
+        UserDefaults.standard.set(stored, forKey: "feedPins")
+        planFeeds()
     }
 
     private func refreshSources() {
@@ -4880,14 +4917,15 @@ enum MixerSelfTest {
         let q = DispatchQueue(label: "selftest.rec")
         let r = PixelRecorder(url: url, queue: q)
         guard let pb = solidOrNil(640, 360, RGB(r: 30, g: 160, b: 60)) else { return [("recorder test frame", false, "")] }
-        q.sync { for k in 0..<15 { r.append(pb, t: Double(k) / 15) } }
+        // Frames arrive in real time when recording (the writer is real-time and may refuse a burst), so pace them.
+        for k in 0..<15 { q.sync { r.append(pb, t: Double(k) / 15) }; Thread.sleep(forTimeInterval: 1.0 / 15) }
         let sem = DispatchSemaphore(value: 0)
         var ok = false, err: String?
         q.async { r.finish { o, e in ok = o; err = e; sem.signal() } }
         _ = sem.wait(timeout: .now() + 20)
         let dur = ok ? CMTimeGetSeconds(AVURLAsset(url: url).duration) : 0
         out.append(("studio recorder writes a movie", ok && FileManager.default.fileExists(atPath: url.path), err ?? ""))
-        out.append(("studio recorder keeps the timeline", abs(dur - 14.0 / 15) < 0.1, "\(dur) s"))
+        out.append(("studio recorder keeps the timeline", abs(dur - 14.0 / 15) < 0.1, "\(dur) s, \(q.sync { r.frames }) written, \(q.sync { r.dropped }) dropped"))
         var m = RecordingManifest(session: "t", source: "Webcam Mixer", files: [.init(name: "p.mov", role: "program", label: "Program")], startedAt: Date(), audio: false)
         m.addMarker(at: 0.5, name: "a"); m.finish(at: Date(), duration: dur)
         try? m.encoded()?.write(to: sessionDir.appendingPathComponent(RecordingManifest.sessionFileName))

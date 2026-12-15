@@ -582,6 +582,12 @@ final class ViewerSession {
 
     // MARK: v4 settings
 
+    /// M07: the Webcam Mixer picks this session's quality from where its picture appears. Not saved as the
+    /// viewer's own default, and it turns the device's own auto-tuning off for this session only.
+    func applyMixerQuality(_ p: QualityPreset) {
+        queue.async { self.autoQuality = false; self.preset = p; self.send(.quality(p)) }
+    }
+
     func setQuality(_ p: QualityPreset) {
         UserDefaults.standard.set(p.rawValue, forKey: "quality")
         queue.async { self.preset = p; self.send(.quality(p)) }
