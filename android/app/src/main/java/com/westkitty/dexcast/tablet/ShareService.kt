@@ -42,6 +42,9 @@ class ShareService : Service() {
     private var nsdListener: NsdManager.RegistrationListener? = null
     private val main = Handler(Looper.getMainLooper())
     private var audio: AudioCapture? = null
+    private var mic: MicCapture? = null
+    /** The connected viewer asked for sound (kept so turning the mic switch on later can start it). */
+    private var viewerWantsAudio = false
     private var displayListener: DisplayManager.DisplayListener? = null
     private val worker = java.util.concurrent.Executors.newSingleThreadExecutor()
     /** Q17: every 15 s, battery/temperature/Wi-Fi to a viewer that asked for it. Reading is cheap; sending is off the main thread. */
@@ -80,6 +83,7 @@ class ShareService : Service() {
         if (intent?.action == ACTION_STOP) { stopSelf(); return START_NOT_STICKY }
         if (intent?.action == ACTION_MUTE) { muted = !muted; overlay?.refresh(); updateNotification(); return START_NOT_STICKY }
         if (intent?.action == ACTION_OVERLAY) { syncOverlay(); return START_NOT_STICKY }
+        if (intent?.action == ACTION_MIC) { if (cameraOn) { refreshForegroundType(); updateMic() }; return START_NOT_STICKY }
         if (intent?.action == ACTION_FLIP_CAMERA) { setCamera(CameraPlan.FLIP); return START_NOT_STICKY }
         if (intent?.action == ACTION_CAMERA) { intent.getStringExtra(EXTRA_FACING)?.let(::setCamera); return START_NOT_STICKY }
         if (projection != null || camera != null) return START_NOT_STICKY
@@ -92,7 +96,7 @@ class ShareService : Service() {
         @Suppress("DEPRECATION")
         val data: Intent? = intent?.getParcelableExtra(EXTRA_DATA)
         if (facing != null && Build.VERSION.SDK_INT >= 30)
-            startForeground(NOTIFICATION_ID, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA)
+            startForeground(NOTIFICATION_ID, notification(), cameraServiceType())
         else if (facing == null && Build.VERSION.SDK_INT >= 29)
             startForeground(NOTIFICATION_ID, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
         else startForeground(NOTIFICATION_ID, notification())
@@ -180,6 +184,7 @@ class ShareService : Service() {
                 status = if (camera != null) (if (name == null) "Camera ready — it turns on when a viewer connects" else "Camera on — streaming to $name")
                          else if (name == null) "Waiting for the Mac (still sharing)" else "Sharing to $name"
                 if (camera != null) main.post { cameraForViewer(if (srv.viewerConnected) viewerName else null) }
+                if (name == null) main.post { viewerWantsAudio = false; updateMic() }
                 peerViewer = if (name != null && srv.viewerIsPeer) name else null
                 if (peerViewer != null) sendPeerControlStatus()
                 applyCast(CastLifecycle.onViewerChanged(forPeer, name, srv.viewerIsPeer))
@@ -437,7 +442,38 @@ class ShareService : Service() {
         displayListener = l
     }
 
+    private fun micAllowed() = checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+    private fun micWanted() = getSharedPreferences("camera-power", MODE_PRIVATE).getBoolean(MicPlan.PREF, false)
+
+    /** Camera services may add the microphone type only once the person allowed it and turned it on. */
+    private fun cameraServiceType(): Int {
+        var t = ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+        if (Build.VERSION.SDK_INT >= 30 && micWanted() && micAllowed()) t = t or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        return t
+    }
+    private fun refreshForegroundType() {
+        if (Build.VERSION.SDK_INT < 30) return
+        try { startForeground(NOTIFICATION_ID, notification(), cameraServiceType()) }
+        catch (e: Exception) { Log.w(TAG, "couldn't add the microphone to the camera service", e); micNote = "Couldn't open the microphone: start the camera again" }
+    }
+
+    /** Opens or closes the microphone to match MicPlan (main thread). */
+    private fun updateMic() {
+        val want = MicPlan.shouldCapture(cameraOn, micWanted(), micAllowed(), server?.viewerConnected == true, viewerWantsAudio)
+        if (!want) {
+            mic?.stop(); mic = null
+            if (micLive) { micLive = false; updateNotification() }
+            return
+        }
+        if (mic != null) return
+        val m = MicCapture { buf, n, us -> if (!muted) server?.sendAudio(buf, n, MicCapture.CHANNELS, MicCapture.RATE, us) }
+        if (m.start()) { mic = m; micLive = true; micNote = "" } else { micNote = "This device refused the microphone (another app may be using it)" }
+        updateNotification()
+    }
+
     private fun setAudio(on: Boolean) {
+        viewerWantsAudio = on
+        if (cameraOn) { updateMic(); return }
         if (!on) { audio?.stop(); audio = null; return }
         if (audio != null) return
         val p = projection ?: return
@@ -515,6 +551,7 @@ class ShareService : Service() {
         try { displayListener?.let { getSystemService(DisplayManager::class.java)?.unregisterDisplayListener(it) } } catch (_: Exception) {}
         recorder?.let { r -> recorder = null; recording = false; recordNote = r.finish()?.let { "Saved Movies/DexCast/$it" } ?: "" }
         audio?.stop(); audio = null
+        mic?.stop(); mic = null; micLive = false
         InputService.onClipboard = null
         activeServer = null
         worker.shutdownNow()
@@ -546,10 +583,17 @@ class ShareService : Service() {
                 .setSmallIcon(android.R.drawable.ic_menu_camera)
                 .setContentTitle(if (cameraLive) "● DexCast CAMERA ON — " + CameraPlan.label(cameraFacing.ifEmpty { CameraPlan.BACK }).lowercase()
                                  else "DexCast camera ready (off) — " + CameraPlan.label(cameraFacing.ifEmpty { CameraPlan.BACK }).lowercase())
-                .setContentText(if (who != null) "Streaming to $who" else "Turns on when a viewer connects · tap to see the code")
+                .setContentText((if (who != null) "Streaming to $who" else "Turns on when a viewer connects · tap to see the code") +
+                                (if (micLive) (if (muted) " · mic muted" else " · ● MIC ON") else ""))
                 .setContentIntent(open)
                 .addAction(Notification.Action.Builder(null, "Stop camera", stop).build())
                 .addAction(Notification.Action.Builder(null, "Flip", flip).build())
+                .apply {
+                    if (micLive) {
+                        val mute = PendingIntent.getService(this@ShareService, 6, Intent(this@ShareService, ShareService::class.java).setAction(ACTION_MUTE), PendingIntent.FLAG_IMMUTABLE)
+                        addAction(Notification.Action.Builder(null, if (muted) "Unmute mic" else "Mute mic", mute).build())
+                    }
+                }
                 .setColor(android.graphics.Color.rgb(200, 50, 50))
                 .setOngoing(true)
                 .build()
@@ -578,6 +622,8 @@ class ShareService : Service() {
         const val ACTION_STOP = "com.westkitty.dexcast.tablet.STOP_SHARE"
         const val ACTION_RECORD = "com.westkitty.dexcast.tablet.TOGGLE_RECORD"
         const val ACTION_MUTE = "com.westkitty.dexcast.tablet.TOGGLE_MUTE"
+        /** The camera screen's microphone switch changed: re-check whether to open it. */
+        const val ACTION_MIC = "com.westkitty.dexcast.tablet.MIC_CHANGED"
         const val ACTION_OVERLAY = "com.westkitty.dexcast.tablet.SYNC_OVERLAY"
         // v8 camera-as-webcam
         const val EXTRA_SOURCE = "source"
@@ -604,6 +650,9 @@ class ShareService : Service() {
         @Volatile var viewerStats = ""
         @Volatile var lastFile = ""
         @Volatile var audioNote = ""
+        /** The microphone is open and sending to the viewer (camera mode). */
+        @Volatile var micLive = false
+        @Volatile var micNote = ""
         // v5
         @Volatile var autoNote = ""
         @Volatile var recording = false

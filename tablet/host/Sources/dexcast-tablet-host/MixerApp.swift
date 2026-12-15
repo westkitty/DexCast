@@ -632,6 +632,7 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         statusTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             self?.refreshSources()
             self?.planFeeds()
+            self?.refreshMic()
             // Started by DexCast and DexCast is gone: stop (unless the user is working in the window).
             if self?.headless == true, getppid() == 1, self?.window?.isVisible != true { NSApp.terminate(nil) }
         }
@@ -953,6 +954,11 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         fixButton.isHidden = true
         container.addSubview(fixButton)
         container.addSubview(noticeLabel)
+        micLabel.translatesAutoresizingMaskIntoConstraints = false
+        micLabel.isHidden = true
+        micLabel.setAccessibilityLabel("Phone or tablet microphone")
+        micLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        container.addSubview(micLabel)
         container.addSubview(preview)
         container.addSubview(sourcesLabel)
         sceneStrip.orientation = .horizontal; sceneStrip.spacing = 6
@@ -994,7 +1000,10 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             noticeLabel.topAnchor.constraint(equalTo: truthLabel.bottomAnchor, constant: 3),
             noticeLabel.leadingAnchor.constraint(equalTo: receivingLabel.leadingAnchor),
             noticeLabel.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor, constant: -14),
-            studioBar.topAnchor.constraint(equalTo: noticeLabel.bottomAnchor, constant: 6),
+            micLabel.topAnchor.constraint(equalTo: noticeLabel.bottomAnchor, constant: 2),
+            micLabel.leadingAnchor.constraint(equalTo: receivingLabel.leadingAnchor),
+            micLabel.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor, constant: -14),
+            studioBar.topAnchor.constraint(equalTo: micLabel.bottomAnchor, constant: 6),
             studioBar.leadingAnchor.constraint(equalTo: receivingLabel.leadingAnchor),
             studioBar.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor, constant: -14),
             sceneStrip.topAnchor.constraint(equalTo: studioBar.bottomAnchor, constant: 4),
@@ -1050,7 +1059,8 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         overlay.cancelGesture()
         updatePrivacyControls()
         Status.emit(["event": "mixer-privacy", "on": on])
-        let text = on ? "Privacy on. The call sees a plain card. Audio isn't sent by the mixer; mute your call app's microphone too."
+        MicRoute.shared.setBlocked(privacy: on, rehearsal: rehearsing != nil)
+        let text = on ? "Privacy on. The call sees a plain card and any phone/tablet microphone used here is silenced. Mute your call app's own microphone too."
                       : "Privacy off. Cameras are back on air."
         NSAccessibility.post(element: privacyButton, notification: .announcementRequested,
                              userInfo: [.announcement: text, .priority: NSAccessibilityPriorityLevel.high.rawValue])
@@ -1706,6 +1716,7 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             let note = NSMenuItem(title: "Automatic sends less for small or hidden tiles and restores full quality at once when needed.", action: nil, keyEquivalent: "")
             note.isEnabled = false; sub.addItem(note)
             root.submenu = sub; menu.addItem(root)
+            addMicItems(to: menu, id: id)
             addCameraControls(to: menu, slot: slot, id: id)
         }
         menu.addItem(.separator())
@@ -2382,6 +2393,66 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         let demand = FeedDemand.from(live: studio.liveScene, draft: studio.enabled ? studio.draftScene : nil)
         let changes = feedPlanner.update(demand: demand, sources: ids, now: CACurrentMediaTime())
         for src in android { if let t = changes[src.id] { src.setFeedPreset(t.preset) } }
+    }
+
+    // MARK: Phone/tablet microphone
+
+    private let micLabel = NSTextField(wrappingLabelWithString: "")
+
+    /// Keeps the router's Privacy/Rehearsal state in step (fails closed) and shows one honest status line.
+    private func refreshMic() {
+        let mic = MicRoute.shared
+        mic.setBlocked(privacy: privacyOn, rehearsal: rehearsing != nil)
+        let src = mic.routing.source
+        let name = src.map { id in sourceTitle(id, choices.first { $0.id == id }?.label ?? String(id.dropFirst("android:".count))) }
+        let text = mic.status(sourceName: name)
+        micLabel.isHidden = text == nil
+        if let t = text {
+            let live = t.contains(" → ") && !t.contains("no sound") && !t.contains("silenced")
+            micLabel.attributedStringValue = Symbols.line(live ? "mic.fill" : "mic.slash", live ? .systemRed : .secondaryLabelColor, t,
+                                                          font: .systemFont(ofSize: 12, weight: .medium))
+            micLabel.setAccessibilityValue(t)
+        }
+    }
+
+    @objc private func useMicItem(_ sender: NSMenuItem) {
+        guard let id = (sender.representedObject as? [String: Any])?["id"] as? String else { return }
+        let turnOn = MicRoute.shared.routing.source != id
+        for (b, src) in androids { src.micOn = turnOn && "android:" + b == id }
+        MicRoute.shared.setSource(turnOn ? id : nil)
+        Status.emit(["event": "mixer-mic", "source": turnOn ? id : ""])
+        if turnOn {
+            let name = sourceTitle(id, choices.first { $0.id == id }?.label ?? id)
+            showNotice(MicRoute.shared.routing.outputUID == nil
+                ? "Using \(name)'s microphone. Choose where to send it: tile menu ▸ Send Microphone To. On \(name), turn on “Send microphone to the Mac”."
+                : "Using \(name)'s microphone. On \(name), turn on “Send microphone to the Mac” if it's off.")
+        }
+        refreshMic()
+    }
+
+    @objc private func micOutputItem(_ sender: NSMenuItem) {
+        guard let uid = (sender.representedObject as? [String: Any])?["uid"] as? String,
+              let dev = MicRoute.outputDevices().first(where: { $0.uid == uid }) else { NSSound.beep(); return }
+        MicRoute.shared.setOutput(dev)
+        refreshMic()
+    }
+
+    private func addMicItems(to menu: NSMenu, id: String) {
+        let route = MicRoute.shared.routing
+        addMenuItem(menu, "Use This Device's Microphone", #selector(useMicItem(_:)), info: ["id": id], checked: route.source == id)
+        let root = NSMenuItem(title: "Send Microphone To", action: nil, keyEquivalent: "")
+        let sub = NSMenu(title: "Send Microphone To")
+        sub.autoenablesItems = false
+        let devices = MicRoute.outputDevices().sorted { MicRouting.looksLikeLoopback($0.name) && !MicRouting.looksLikeLoopback($1.name) }
+        for d in devices {
+            let tag = MicRouting.looksLikeLoopback(d.name) ? "  (call apps can use it as a microphone)" : "  (speaker: you'd hear it, the call wouldn't)"
+            addMenuItem(sub, d.name + tag, #selector(micOutputItem(_:)), info: ["uid": d.uid], checked: route.outputUID == d.uid)
+        }
+        if !devices.contains(where: { MicRouting.looksLikeLoopback($0.name) }) {
+            let n = NSMenuItem(title: "No loopback device found. Install one once (for example the free BlackHole 2ch), then pick it here and as the call app's microphone.", action: nil, keyEquivalent: "")
+            n.isEnabled = false; sub.addItem(n)
+        }
+        root.submenu = sub; menu.addItem(root)
     }
 
     @objc private func feedPinItem(_ sender: NSMenuItem) {
@@ -3216,6 +3287,7 @@ extension MixerAppDelegate: NSMenuDelegate {
         overlay.cancelGesture()
         rehearsing = (studio.liveScene, studio.enabled)
         mixer.setRehearsal(true)
+        MicRoute.shared.setBlocked(privacy: privacyOn, rehearsal: true)
         simulated = (1...3).map { SimulatedSource(index: $0) }
         var practice = MixScene(); practice.layout = .pip; practice.transition = .fade
         practice.slots[0] = simulated[0].id; practice.slots[1] = simulated[1].id; practice.slots[2] = simulated[2].id
@@ -3233,6 +3305,7 @@ extension MixerAppDelegate: NSMenuDelegate {
         if studio.enabled { studio.setEnabled(false) }
         scene = r.scene
         rehearsing = nil
+        MicRoute.shared.setBlocked(privacy: privacyOn, rehearsal: false)
         simulated.forEach { $0.stop() }
         simulated = []
         rebuildChoicesNow()
@@ -4864,6 +4937,11 @@ enum MixerSelfTest {
         gripOutputChecks(check: check, frame: frame, green: green)
         for (name, ok, detail) in studioChromeChecks(frame: frame) { check(name, ok, detail) }
         for (name, ok, detail) in recordingChecks() { check(name, ok, detail) }
+        // Phone/tablet microphone: the CoreAudio listing runs for real; a packet is never played while Privacy is on.
+        let outs = MicRoute.outputDevices()
+        check("microphone: output devices can be listed", true, outs.map(\.name).joined(separator: ", "))
+        var r = MicRouting(source: "android:Test", outputUID: "x", outputName: "BlackHole 2ch"); r.privacy = true
+        check("microphone: silenced while Privacy is on", !r.shouldPlay(from: "android:Test"), "")
         // M03: the detector never invents a person in an empty picture (no simulated tracking).
         if let blank = solidOrNil(640, 360, RGB(r: 40, g: 40, b: 40)) {
             check("auto framing finds no person in an empty picture", MixerController.detectPerson(blank) == nil)

@@ -150,7 +150,9 @@ final class AndroidCameraSource: MixerSource {
         let dec = ViewerDecoder(layer: layer)
         dec.sampleTap = { [weak self] sb in self?.pixel.decode(sb) }
         let s = ViewerSession(opts: o, decoder: dec)
-        s.audioOn = false
+        s.audioOn = micOn
+        let myID = id
+        s.onAudioPacket = { p in MicRoute.shared.receive(from: myID, p) }
         if let p = feedPreset { s.autoQuality = false; s.preset = p }
         s.onCameraCapabilities = { [weak self, weak s] caps in
             guard let self, self.session === s else { return }
@@ -194,6 +196,11 @@ final class AndroidCameraSource: MixerSource {
     }
 
     func stop() { stopSession(); frame.clear(); set("stopped") }
+
+    /// The mixer uses this device's microphone: asks it for sound (the device must also allow it there).
+    var micOn = false {
+        didSet { if micOn != oldValue { session?.requestAudio(micOn) } }
+    }
 
     /// M07: what the mixer currently asks this camera to send (kept across reconnects).
     private(set) var feedPreset: QualityPreset?

@@ -2,6 +2,8 @@
 import Foundation
 import AppKit
 import AVFoundation
+import AudioToolbox
+import CoreAudio
 import CoreMedia
 import Network
 import CryptoKit
@@ -647,6 +649,11 @@ final class ViewerSession {
         return r.mark(name)
     }
 
+    /// Webcam Mixer: audio packets go here instead of this window's speaker player (network queue).
+    var onAudioPacket: ((AudioPacket) -> Void)?
+    /// Asks the device for sound (or stops asking) without changing the viewer's saved preference.
+    func requestAudio(_ on: Bool) { queue.async { self.audioOn = on; self.send(.audio(on)) } }
+
     func setAudio(_ on: Bool) {
         UserDefaults.standard.set(on, forKey: "playTabletAudio")
         queue.async { self.audioOn = on; self.send(.audio(on)); if !on { self.audio.stop() } }
@@ -675,7 +682,7 @@ final class ViewerSession {
             guard let self = self, gen == self.generation else { return }
             if let d = data, !d.isEmpty, AudioPacket.isAudio(d) {
                 if let p = AudioPacket.decode(d) {
-                    if self.audioOn { self.audio.play(p) }
+                    if let route = self.onAudioPacket { route(p) } else if self.audioOn { self.audio.play(p) }
                     self.recorder?.appendAudio(pcm16: p.payload, channels: Int(p.channels), rate: Int(p.sampleRate), captureUs: Int64(p.captureUs))
                 }
             } else if let d = data, !d.isEmpty {
@@ -841,6 +848,8 @@ final class ViewerAudio {
     private var format: AVAudioFormat?
     private var policy = AudioJitterPolicy()
     private var attached = false
+    /// Output device (CoreAudio id); nil = the Mac's current default output.
+    private var outputDevice: AudioDeviceID?
     /// Q36: silences this Mac's playback only. Recording still gets the tablet's sound.
     var muted = false { didSet { let m = muted; DispatchQueue.main.async { self.node.volume = m ? 0 : 1 } } }
     /// Guards play/setup/stop. Never taken by AVAudio callbacks.
@@ -888,6 +897,11 @@ final class ViewerAudio {
         clearQueued()
         guard let fmt = AVAudioFormat(standardFormatWithSampleRate: rate, channels: AVAudioChannelCount(channels)) else { return false }
         if !attached { engine.attach(node); attached = true }
+        if let dev = outputDevice, let au = engine.outputNode.audioUnit {
+            var d = dev
+            let err = AudioUnitSetProperty(au, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &d, UInt32(MemoryLayout<AudioDeviceID>.size))
+            if err != noErr { Status.log("viewer: couldn't select audio output \(dev): \(err)") }
+        }
         engine.disconnectNodeOutput(node)
         engine.connect(node, to: engine.mainMixerNode, format: fmt)
         node.volume = muted ? 0 : 1
@@ -895,6 +909,14 @@ final class ViewerAudio {
         format = fmt
         policy = AudioJitterPolicy()
         return true
+    }
+
+    /// Sends the sound to another output device from the next packet on.
+    func setOutputDevice(_ id: AudioDeviceID?) {
+        lock.lock(); defer { lock.unlock() }
+        guard id != outputDevice else { return }
+        outputDevice = id
+        if format != nil { node.stop(); engine.stop(); format = nil; clearQueued(); policy = AudioJitterPolicy() }
     }
 
     func stop() {

@@ -61,6 +61,7 @@ Use the same Android key for each release to support in-place updates.
 - DexCast opens on Home ("What do you want to do?"). The command bar at the top always shows the webcam state with Privacy and Stop buttons.
 - Routines (e.g. Prepare my call) run steps one at a time, check each against what is really happening, and offer Retry for a failed step.
 - Viewer: View Only (⌃⌘I), Fit / Actual Size (⌘0 / ⌘1), Back/Home/Recents buttons, per-device clipboard directions (off for new devices), Transfers (⌥⌘T), markers (⌥⌘M), Hold to Mute.
+- Phone/tablet microphone: turn on "Send microphone to the Mac" on the device's camera screen, then in the mixer tile menu pick Use This Device's Microphone and Send Microphone To (a loopback device such as BlackHole 2ch, which the call app then uses as its microphone). Privacy and Rehearsal silence it.
 - Android: the deck can recall pinned scenes and add markers; the camera screen can stay awake and dim only DexCast's own window; device health (battery, temperature, Wi-Fi) goes only to a Mac that asks.
 
 Requirement status and evidence: `docs/confidence-release/LEDGER.md`. Nothing in this release has been tested on real hardware yet.

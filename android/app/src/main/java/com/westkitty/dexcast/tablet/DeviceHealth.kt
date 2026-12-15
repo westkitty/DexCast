@@ -58,3 +58,24 @@ object PowerPlan {
 
     fun keepScreenOn(cameraOn: Boolean, keepAwake: Boolean) = cameraOn && keepAwake
 }
+
+/**
+ * Sending this device's microphone to the Mac (camera mode only). It runs only when all of these hold:
+ * the person turned it on here, Android granted the microphone, a viewer is connected and asked for sound.
+ * Anything else means the microphone is closed (Android's own mic dot goes away too).
+ */
+object MicPlan {
+    const val PREF = "sendMic"
+    fun shouldCapture(cameraMode: Boolean, userOn: Boolean, permission: Boolean, viewerConnected: Boolean, viewerWants: Boolean): Boolean =
+        cameraMode && userOn && permission && viewerConnected && viewerWants
+
+    /** What the camera screen says about the microphone. */
+    fun label(userOn: Boolean, permission: Boolean, live: Boolean, muted: Boolean, viewer: String?): String = when {
+        !userOn -> "Microphone: not sent (off)"
+        !permission -> "Microphone: allow DexCast to use the microphone"
+        live && muted -> "Microphone muted on this device"
+        live -> "● MIC ON — sending to ${viewer ?: "the Mac"}"
+        viewer == null -> "Microphone ready — opens when the Mac connects and asks for it"
+        else -> "Microphone ready — the Mac hasn't asked for it (tile menu ▸ Use This Device's Microphone)"
+    }
+}

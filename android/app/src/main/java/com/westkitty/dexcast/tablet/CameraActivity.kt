@@ -67,7 +67,9 @@ class CameraActivity : Activity() {
         // swallow a tap that landed between two rebuilds.
         val key = listOf(camOn, ShareService.running, ShareService.cameraLive, ShareService.cameraFacing,
             ShareService.peerViewer, ShareService.viewerName, ShareService.status, ShareService.detail,
-            ShareService.pairCode, note, prefs.getBoolean("keepAwake", true), prefs.getBoolean("dim", false)).joinToString("\u0001")
+            ShareService.pairCode, note, prefs.getBoolean("keepAwake", true), prefs.getBoolean("dim", false),
+            prefs.getBoolean(MicPlan.PREF, false), ShareService.micLive, ShareService.muted, ShareService.micNote,
+            checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED).joinToString("\u0001")
         if (key == lastKey) return
         lastKey = key
         form.removeAllViews()
@@ -113,6 +115,15 @@ class CameraActivity : Activity() {
             startService(Intent(this, ShareService::class.java).setAction(ShareService.ACTION_FLIP_CAMERA))
             main.postDelayed({ render() }, 500)
         }, ui.full())
+        val micOn = prefs.getBoolean(MicPlan.PREF, false)
+        val micPerm = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        form.addView(ui.label(MicPlan.label(micOn, micPerm, ShareService.micLive, ShareService.muted, who), 22f,
+            if (ShareService.micLive && !ShareService.muted) Color.rgb(255, 90, 90) else BigUi.SOFT))
+        if (ShareService.micNote.isNotEmpty()) form.addView(ui.label(ShareService.micNote, 18f, BigUi.SOFT))
+        form.addView(ui.smallButton(if (micOn) "Send microphone to the Mac: On" else "Send microphone to the Mac: Off") { toggleMic(!micOn) }, ui.full())
+        if (ShareService.micLive) form.addView(ui.smallButton(if (ShareService.muted) "Unmute microphone" else "Mute microphone") {
+            startService(Intent(this, ShareService::class.java).setAction(ShareService.ACTION_MUTE)); main.postDelayed({ render() }, 300)
+        }, ui.full())
         val keep = prefs.getBoolean("keepAwake", true)
         val dim = prefs.getBoolean("dim", false)
         form.addView(ui.smallButton(if (keep) "Keep screen awake: On" else "Keep screen awake: Off") {
@@ -125,6 +136,19 @@ class CameraActivity : Activity() {
             "Turning the screen fully off isn't available: Android would need device-admin rights, and some phones stop the camera then." +
             (if (!keep) " With Keep awake off, some phones pause the camera when the screen sleeps." else ""), 18f, BigUi.SOFT))
         form.addView(ui.label("Keep this screen open for the steadiest picture. The camera only turns on while a viewer is connected; then the red \"CAMERA ON\" pill and notification show.", 18f, BigUi.SOFT))
+    }
+
+    /** Off by default; turning it on asks Android for the microphone the first time. */
+    private fun toggleMic(on: Boolean) {
+        prefs.edit().putBoolean(MicPlan.PREF, on).apply()
+        if (on && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_MIC); return
+        }
+        micChanged()
+    }
+    private fun micChanged() {
+        if (ShareService.running) startService(Intent(this, ShareService::class.java).setAction(ShareService.ACTION_MIC))
+        main.postDelayed({ render() }, 400)
     }
 
     private fun stopShare() {
@@ -145,6 +169,13 @@ class CameraActivity : Activity() {
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_MIC) {
+            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                prefs.edit().putBoolean(MicPlan.PREF, false).apply()
+                note = "The microphone stays off: allow it in Settings → Apps → DexCast → Permissions to send it."
+            }
+            micChanged(); return
+        }
         val f = pendingFacing ?: return
         pendingFacing = null
         if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) launch(this, f, forPeer = false)
@@ -154,6 +185,7 @@ class CameraActivity : Activity() {
 
     companion object {
         private const val REQ_PERMS = 81
+        private const val REQ_MIC = 82
         /** Starts the camera share (from an activity in the foreground, as Android requires for camera services). */
         fun launch(a: Activity, facing: String, forPeer: Boolean) {
             a.startForegroundService(Intent(a, ShareService::class.java)

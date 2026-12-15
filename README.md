@@ -169,6 +169,20 @@ device), tile menu **▸ Stream Quality** (Automatic sends less for small or hid
 | Start or stop recording / add marker / named marker | ⌥⌘R / ⌥⌘M / ⌥⇧⌘M |
 | Mute the tablet's sound on this Mac (or hold **Hold to Mute**) | ⌥⌘U |
 
+### Use a phone's or tablet's microphone in a call
+
+1. On the phone/tablet: DexCast → Camera, start the camera, and turn on **Send microphone to the Mac**
+   (off by default; Android asks for the microphone the first time). The screen shows **● MIC ON** while it sends,
+   and the notification has **Mute mic**.
+2. On the Mac, one time: install a free loopback audio device such as **BlackHole 2ch**. DexCast doesn't install
+   audio drivers itself.
+3. In the Webcam Mixer, open that camera's tile menu: **Use This Device's Microphone**, then
+   **Send Microphone To ▸ BlackHole 2ch**.
+4. In Zoom, Brave Talk or Jitsi, choose **BlackHole 2ch** as the microphone.
+
+One device's microphone at a time. Privacy (⇧⌘P) and Rehearsal silence it. Sending it to speakers only lets you hear it
+on the Mac; the call can't use it that way. Mixer recordings stay video only.
+
 Not verified on real hardware yet: see `docs/confidence-release/LEDGER.md` for what is tested and what is not.
 
 ## Fire Stick (legacy)

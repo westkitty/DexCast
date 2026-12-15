@@ -76,6 +76,59 @@ class AudioCapture(private val projection: MediaProjection, private val sink: (B
     }
 }
 
+/**
+ * This device's microphone for the Mac (camera mode, opt-in). Voice-call mode, so Android applies its echo
+ * cancellation and noise suppression where the device offers them. 5 ms mono PCM16 packets at 48 kHz.
+ */
+class MicCapture(private val sink: (ByteArray, Int, Long) -> Unit) {
+    @Volatile private var running = false
+    private var thread: Thread? = null
+    private var record: AudioRecord? = null
+
+    @SuppressLint("MissingPermission")
+    fun start(): Boolean {
+        if (running) return true
+        return try {
+            val min = AudioRecord.getMinBufferSize(RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+            if (min <= 0) return false
+            val r = AudioRecord(android.media.MediaRecorder.AudioSource.VOICE_COMMUNICATION, RATE, AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT, maxOf(min, FRAME_BYTES * 8))
+            if (r.state != AudioRecord.STATE_INITIALIZED) { r.release(); return false }
+            r.startRecording()
+            record = r
+            running = true
+            thread = Thread({ loop(r) }, "share-mic").apply { priority = Thread.MAX_PRIORITY; start() }
+            true
+        } catch (e: Exception) {
+            Log.w(TAG, "microphone unavailable", e); false
+        }
+    }
+
+    private fun loop(r: AudioRecord) {
+        val buf = ByteArray(FRAME_BYTES)
+        while (running) {
+            var n = 0
+            while (n < buf.size && running) { val k = r.read(buf, n, buf.size - n); if (k <= 0) break; n += k }
+            if (n > 0) sink(buf, n, System.nanoTime() / 1000)
+        }
+    }
+
+    fun stop() {
+        running = false
+        try { thread?.join(300) } catch (_: Exception) {}
+        try { record?.stop() } catch (_: Exception) {}
+        try { record?.release() } catch (_: Exception) {}
+        record = null; thread = null
+    }
+
+    companion object {
+        const val RATE = 48000
+        const val CHANNELS = 1
+        const val FRAME_BYTES = RATE / 1000 * AudioPacket.FRAME_MS * CHANNELS * 2   // 480 bytes = 5 ms
+        private const val TAG = "DexShareMic"
+    }
+}
+
 /** v4 (Mac -> tablet): plays PCM16 audio packets from the Mac with a small jitter cushion. */
 class AudioPlayer {
     private var track: AudioTrack? = null

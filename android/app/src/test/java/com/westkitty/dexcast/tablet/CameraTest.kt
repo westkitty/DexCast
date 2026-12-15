@@ -90,6 +90,8 @@ class CameraHomeAndManifestTest {
         assertTrue(xml.contains("android.permission.FOREGROUND_SERVICE_CAMERA"))
         assertTrue("camera must stay optional so the APK installs everywhere",
             Regex("hardware.camera.any\"\\s+android:required=\"false\"").containsMatchIn(xml))
-        assertTrue(xml.contains("foregroundServiceType=\"mediaProjection|camera\""))
+        assertTrue(xml.contains("foregroundServiceType=\"mediaProjection|camera|microphone\""))
+        // Android 14 refuses a microphone service type without this permission.
+        assertTrue(xml.contains("android.permission.FOREGROUND_SERVICE_MICROPHONE"))
     }
 }

@@ -10,7 +10,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-    <!-- v4: AudioPlaybackCapture (what the tablet plays; never the microphone) -->
+    <!-- v4: AudioPlaybackCapture (what the tablet plays). Camera mode may also send the microphone, only when turned on there. -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <!-- v5: floating quick toolbar over other apps while sharing (optional; asked for from the share screen) -->
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
@@ -23,6 +23,8 @@
     <!-- v8: camera as a webcam (asked for only when you start the camera) -->
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
+    <!-- Camera mode can also send this device's microphone, only after the person turns it on there. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-feature android:name="android.hardware.camera.any" android:required="false" />
 
     <!-- v7: see launcher apps' names and icons for the notification mute list (no permission prompt). -->
@@ -152,7 +154,7 @@
         <service
             android:name=".ShareService"
             android:exported="false"
-            android:foregroundServiceType="mediaProjection|camera" />
+            android:foregroundServiceType="mediaProjection|camera|microphone" />
         <service
             android:name=".InputService"
             android:exported="false"
