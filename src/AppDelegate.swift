@@ -1,9 +1,11 @@
 import AppKit
+import Combine
 import Carbon
 import ServiceManagement
 
 class AppDelegate: NSObject, NSApplicationDelegate {
     var statusItem: NSStatusItem?
+    private var statusWatch: AnyCancellable?
     
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -11,6 +13,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             button.image = NSImage(systemSymbolName: "pawprint.fill", accessibilityDescription: "DexCast")
         }
         setupMenu()
+        // Q45: the icon says whether the call is actually receiving the mix (not just whether DexCast is open).
+        statusWatch = WebcamMixerController.shared.objectWillChange
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in DispatchQueue.main.async { self?.updateStatusIcon() } }
+        updateStatusIcon()
         setupGlobalHotkey()
         // v5 menu bar mode: optionally no Dock icon, and Cast to Tablet ready at launch so the
         // tablet can wake-and-connect without anyone touching the Mac.
@@ -50,6 +57,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private func rebuildMenu(_ menu: NSMenu) {
         menu.removeAllItems()
         menu.autoenablesItems = false
+        addMixerSection(menu)
         let t = TabletMirrorController.shared
         let v = TabletViewerController.shared
         let header = NSMenuItem(title: t.running ? (t.clientName.isEmpty ? "Cast to Tablet: waiting for the tablet" : "Casting to \(t.clientName)") : "Cast to Tablet: off", action: nil, keyEquivalent: "")
@@ -84,6 +92,56 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(item("Open DexCast Dashboard", #selector(openDashboard), "o"))
         menu.addItem(item("Quit", #selector(quitApp), "q"))
     }
+
+    // MARK: Q45 confidence summary (read-only: opening the menu never starts capture)
+
+    private func updateStatusIcon() {
+        let m = WebcamMixerController.shared
+        let (symbol, text): (String, String) = m.privacyOn ? ("eye.slash.fill", "DexCast: Privacy on")
+            : m.outputReady ? ("video.fill", "DexCast: camera live")
+            : m.running ? ("video", "DexCast: mixer running, not sending fresh frames")
+            : ("pawprint.fill", "DexCast")
+        statusItem?.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: text)
+        statusItem?.button?.toolTip = text
+    }
+
+    static func elapsed(since d: Date, now: Date = Date()) -> String {
+        let s = max(0, Int(now.timeIntervalSince(d)))
+        return s >= 3600 ? String(format: "%d:%02d:%02d", s / 3600, s / 60 % 60, s % 60) : String(format: "%d:%02d", s / 60, s % 60)
+    }
+
+    private func addMixerSection(_ menu: NSMenu) {
+        let m = WebcamMixerController.shared
+        let (symbol, color): (String, NSColor) = m.privacyOn ? ("eye.slash.fill", .systemRed)
+            : m.outputReady ? ("video.fill", .systemGreen)
+            : m.running ? ("exclamationmark.triangle.fill", .systemOrange) : ("stop.circle", .secondaryLabelColor)
+        var line = m.running ? m.output : "Webcam mixer: off"
+        if let since = m.liveSince, m.outputReady { line += " · live \(Self.elapsed(since: since))" }
+        let head = NSMenuItem(title: line, action: nil, keyEquivalent: "")
+        head.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(paletteColors: [color]))
+        head.attributedTitle = NSAttributedString(string: line, attributes: [.font: NSFont.menuFont(ofSize: 13), .foregroundColor: NSColor.labelColor])
+        head.isEnabled = false
+        menu.addItem(head)
+        if !m.receiving.isEmpty, m.running {
+            let r = NSMenuItem(title: "Call receives: " + m.receiving, action: nil, keyEquivalent: ""); r.isEnabled = false; menu.addItem(r)
+        }
+        let priv = item(m.privacyOn ? "Turn Privacy Off (show cameras)" : "Privacy: Hide All Cameras", #selector(togglePrivacy), state: m.privacyOn, enabled: m.running)
+        priv.toolTip = m.running ? "The call sees a plain card. Mute the call app's microphone too." : "The mixer isn't running"
+        menu.addItem(priv)
+        menu.addItem(item("Open Webcam Mixer", #selector(openMixer)))
+        if m.running, m.mode != "off" { menu.addItem(item("Stop Webcam Output", #selector(stopMixer))) }
+        menu.addItem(NSMenuItem.separator())
+    }
+
+    @objc func togglePrivacy() {
+        let m = WebcamMixerController.shared
+        m.setPrivacy(!m.privacyOn) { ok in
+            if !ok { NSSound.beep() }
+        }
+    }
+    @objc func openMixer() { WebcamMixerController.shared.openWindow() }
+    @objc func stopMixer() { WebcamMixerController.shared.stopAll() }
 
     @objc func updateAndroidDevice() { Task { @MainActor in AndroidUpdater.shared.start() } }
     @objc func toggleViewer() { TabletViewerController.shared.toggle() }

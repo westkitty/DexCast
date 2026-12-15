@@ -23,13 +23,32 @@ enum MixerMain {
                             SIGUSR1 opens the window, closing the window goes back to headless
       --preset single:NAME  headless with just one Android camera full screen (the saved mix is untouched)
       --selftest            headless check: layouts, fade, decode loopback, output discovery (prints DEXSTATUS, exit 0 = pass)
+      --control privacy on|off
+                            ask the running mixer (private local socket) to turn Privacy on or off; prints its state.
+                            Never starts a mixer. Exit 0 = the running mixer confirmed the new state.
     """
     private static var signalSources: [DispatchSourceSignal] = []
+
+    /// Q45 / C14: lets DexCast's menu bar reach the already-running mixer without a second instance.
+    static func control(_ a: [String]) -> Int32 {
+        guard a.count == 2, a[0] == "privacy", a[1] == "on" || a[1] == "off" else { print(usage); return 2 }
+        let want = a[1] == "on"
+        let q = DispatchQueue(label: "mixer-control")
+        let done = DispatchSemaphore(value: 0)
+        var answer: MixerState?
+        MixerBridge.request(MixerCommand(action: "setPrivacy", enabled: want), queue: q) { state in answer = state; done.signal() }
+        _ = done.wait(timeout: .now() + 3)
+        guard let st = answer else { Status.emit(["event": "mixer-control", "ok": false, "error": "no running mixer"]); return 1 }
+        let ok = st.privacy == want
+        Status.emit(["event": "mixer-control", "ok": ok, "privacy": st.privacy ?? false])
+        return ok ? 0 : 1
+    }
 
     static func run(_ args: [String]) {
         setvbuf(stdout, nil, _IOLBF, 0)
         if args.contains("-h") || args.contains("--help") { print(usage); exit(0) }
         if args.contains("--selftest") { exit(MixerSelfTest.run() ? 0 : 1) }
+        if let i = args.firstIndex(of: "--control") { exit(control(Array(args[(i + 1)...]))) }
         let app = NSApplication.shared
         let headless = args.contains("--headless")
         app.setActivationPolicy(headless ? .accessory : .regular)
@@ -3560,10 +3579,18 @@ enum MixerSelfTest {
         o.tallies = [0: .live, 1: .preview]
         let drawn = render()
         // Square guide's left edge sits at x = (1920-1080)/2/1920 of the width.
-        let gx = Int((960.0 * (1 - 1080.0 / 1920) / 2).rounded()), gy = 100
-        let before = plain?.colorAt(x: gx, y: gy)?.alphaComponent ?? 0, after = drawn?.colorAt(x: gx, y: gy)?.alphaComponent ?? 0
+        // Scan a small box around it (the line is dashed and the cache may be 2x), in the rep's own pixels.
+        let k = Double(drawn?.pixelsWide ?? 960) / 960
+        let gx = 960.0 * (1 - 1080.0 / 1920) / 2
+        func maxAlpha(_ rep: NSBitmapImageRep?) -> CGFloat {
+            guard let rep = rep else { return 0 }
+            var a: CGFloat = 0
+            for x in Int((gx - 3) * k)...Int((gx + 3) * k) { for y in Int(100 * k)...Int(112 * k) { a = max(a, rep.colorAt(x: x, y: y)?.alphaComponent ?? 0) } }
+            return a
+        }
+        let before = maxAlpha(plain), after = maxAlpha(drawn)
         out.append(("square guide draws on the preview", after > before, "alpha \(before) → \(after)"))
-        let mask = drawn?.colorAt(x: 20, y: 270)?.alphaComponent ?? 0
+        let mask = drawn?.colorAt(x: Int(20 * k), y: Int(270 * k))?.alphaComponent ?? 0
         out.append(("square guide dims outside the crop", mask > 0.2, "alpha \(mask)"))
         // The output for the same scene is unaffected by preview chrome: same green as without it.
         if let a = outBefore, let b = frame(s) {

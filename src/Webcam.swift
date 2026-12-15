@@ -22,6 +22,8 @@ final class WebcamMixerController: ObservableObject {
     @Published var outputState = "stopped"
     @Published var outputKind = "off"
     @Published var privacyOn = false
+    /// Q45: when fresh frames started going out (nil = not live). Elapsed time in the menu bar comes from this.
+    @Published var liveSince: Date?
     /// C09: one lifecycle for the mixer process (duplicate starts refused, late events ignored, bounded start).
     private(set) var lifecycle = SessionLifecycle(startTimeout: 20)
     private var processGeneration = 0
@@ -90,6 +92,22 @@ final class WebcamMixerController: ObservableObject {
     /// "Stop camera": Zoom gets nothing from DexCast until it's switched on again.
     func stopAll() { setMode("off") }
 
+    /// Q45 / C14: Privacy from the menu bar. Talks to the running mixer only; never starts one. The state shown
+    /// changes when the mixer reports it (mixer-truth), not when the request is sent.
+    func setPrivacy(_ on: Bool, done: ((Bool) -> Void)? = nil) {
+        guard running, let app = TabletMirrorController.shared.viewerAppPath else { done?(false); return }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: app + "/Contents/MacOS/DexCastViewer")
+        p.arguments = ["mixer", "--control", "privacy", on ? "on" : "off"]
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        p.terminationHandler = { proc in
+            let ok = proc.terminationStatus == 0
+            DispatchQueue.main.async { done?(ok) }
+        }
+        do { try p.run() } catch { done?(false) }
+    }
+
     func reconcile() {
         if lifecycle.checkTimeout(now: Date().timeIntervalSince1970) {
             lastError = "The mixer didn't report a picture within 20 seconds. It will try again."
@@ -141,6 +159,7 @@ final class WebcamMixerController: ObservableObject {
                 guard let self = self, self.process === proc else { return }
                 if let stop = self.lifecycle.requestStop() { self.lifecycle.confirmStopped(generation: stop) }
                 self.outputState = "stopped"; self.outputKind = "off"
+                self.liveSince = nil
                 self.process = nil
                 self.processMode = nil
                 self.running = false
@@ -187,6 +206,7 @@ final class WebcamMixerController: ObservableObject {
                 outputKind = o["kind"] as? String ?? "off"
                 privacyOn = o["privacy"] as? Bool ?? false
                 outputReady = state == OutputState.sendingFresh.rawValue
+                if outputReady { if liveSince == nil { liveSince = Date() } } else { liveSince = nil }
                 needsSetup = state == OutputState.noVirtualCamera.rawValue
                 if let text = o["text"] as? String { output = text }
                 lifecycle.confirmRunning(generation: processGeneration)
