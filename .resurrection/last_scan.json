@@ -3,14 +3,14 @@
     "available": true,
     "branch": "main",
     "dirty": true,
-    "head": "7c94c4201f31d3bc2cf838b6eb8af27df2ad633e",
-    "head_subject": "Fix: Launch Sunshine via signed .app bundle so macOS correctly attributes Screen Recording permission.",
+    "head": "bcf10314db875604d4b991d9f4a17d35146e4b13",
+    "head_subject": "Save local work 20260701-195134",
     "is_repo": true,
     "remote_url": "git@github.com:westkitty/DexCast.git",
     "repo_root": "/Users/andrew/DexCast",
-    "staged_count": 0,
-    "tracked_modified_count": 0,
-    "untracked_count": 4
+    "staged_count": 1,
+    "tracked_modified_count": 3,
+    "untracked_count": 0
   },
   "identity": {
     "name": "DexCast",
@@ -29,16 +29,16 @@
     "Read `.resurrection/project_report.md` and make one bounded change at a time.",
     "Review the generated handoff before changing code."
   ],
-  "scan_timestamp": "2026-06-27T20:52:34+00:00",
+  "scan_timestamp": "2026-07-01T23:52:41+00:00",
   "scanner_version": "1.1.0",
   "signature": {
     "git_dirty": {
       "dirty": true,
-      "staged_count": 0,
-      "tracked_modified_count": 0,
-      "untracked_count": 4
+      "staged_count": 1,
+      "tracked_modified_count": 3,
+      "untracked_count": 0
     },
-    "git_head": "7c94c4201f31d3bc2cf838b6eb8af27df2ad633e",
+    "git_head": "bcf10314db875604d4b991d9f4a17d35146e4b13",
     "project_type": "unknown",
     "scanner_version": "1.1.0",
     "watched_files": {

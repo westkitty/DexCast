@@ -2,7 +2,7 @@
 # DexCast Test Suite
 set -euo pipefail
 
-ROOT="/Users/andrew/DexCast"
+ROOT="${DEXCAST_ROOT:-/Users/andrew/DexCast}"
 BIN_ACTION="$ROOT/bin/dexcast-action.zsh"
 BUILD_SCRIPT="$ROOT/scripts/build.zsh"
 DOCTOR_SCRIPT="$ROOT/scripts/doctor.zsh"
@@ -31,6 +31,7 @@ check_zsh_syntax() {
 check_zsh_syntax "$BIN_ACTION"
 check_zsh_syntax "$BUILD_SCRIPT"
 check_zsh_syntax "$DOCTOR_SCRIPT"
+check_zsh_syntax "$ROOT/scripts/ci-sign-macos.zsh"
 
 # 2. Check Swift source structure
 check_swift_file() {

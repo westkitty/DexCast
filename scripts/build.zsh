@@ -2,7 +2,7 @@
 # DexCast Build Automation Script
 set -euo pipefail
 
-ROOT="/Users/andrew/DexCast"
+ROOT="${DEXCAST_ROOT:-/Users/andrew/DexCast}"
 APP="$ROOT/DexCast.app"
 MACOS="$APP/Contents/MacOS"
 RES="$APP/Contents/Resources"
@@ -19,7 +19,66 @@ echo "Compiling Objective-C display helper..."
 clang -c -framework Foundation -framework CoreGraphics "$ROOT/src/dexcast-virtual-display.m" -o "$ROOT/src/dexcast-virtual-display.o"
 
 echo "Compiling Swift source..."
-xcrun swiftc -parse-as-library "$ROOT"/src/*.swift "$ROOT/src/dexcast-virtual-display.o" -o "$MACOS/DexCast" -framework SwiftUI -framework AppKit -framework IOKit -framework Carbon
+# Confidence.swift is shared with the tablet host (unit tested there on Linux): output truth, readiness, lifecycle.
+xcrun swiftc -parse-as-library "$ROOT"/src/*.swift "$ROOT/tablet/host/Sources/DexMirrorProtocol/Confidence.swift" "$ROOT/tablet/host/Sources/DexMirrorProtocol/Routines.swift" "$ROOT/src/dexcast-virtual-display.o" -o "$MACOS/DexCast" -framework SwiftUI -framework AppKit -framework IOKit -framework Carbon -framework ServiceManagement
+
+# 2b. Build the low-latency tablet mirror host (optional: failure doesn't affect Fire Stick casting)
+if [ -f "$ROOT/tablet/host/Package.swift" ]; then
+  echo "Building tablet mirror host..."
+  if (cd "$ROOT/tablet/host" && xcrun swift build -c release --product dexcast-tablet-host); then
+    # Keep a copy next to DexCast for `open .../MacOS/dexcast-tablet-host view …` from Terminal.
+    # The viewer itself must not share DexCast's bundle id: launching a second AppKit binary
+    # from the same .app makes NSApplication.shared attach to the already-running DexCast and
+    # the "View Tablet" window never appears. So also wrap it as DexCastViewer.app.
+    cp "$ROOT/tablet/host/.build/release/dexcast-tablet-host" "$MACOS/dexcast-tablet-host"
+    chmod +x "$MACOS/dexcast-tablet-host"
+    VIEWER_APP="$APP/Contents/Helpers/DexCastViewer.app"
+    mkdir -p "$VIEWER_APP/Contents/MacOS"
+    cp "$MACOS/dexcast-tablet-host" "$VIEWER_APP/Contents/MacOS/DexCastViewer"
+    chmod +x "$VIEWER_APP/Contents/MacOS/DexCastViewer"
+    cat > "$VIEWER_APP/Contents/Info.plist" <<'VPLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key>
+  <string>DexCast Viewer</string>
+  <key>CFBundleDisplayName</key>
+  <string>DexCast Viewer</string>
+  <key>CFBundleIdentifier</key>
+  <string>local.andrew.dexcast.viewer</string>
+  <key>CFBundleVersion</key>
+  <string>15</string>
+  <key>CFBundleShortVersionString</key>
+  <string>0.9.0</string>
+  <key>CFBundleExecutable</key>
+  <string>DexCastViewer</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>13.0</string>
+  <key>LSUIElement</key>
+  <false/>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>DexCast Viewer connects to your tablet over your local network so you can see and control its screen.</string>
+  <key>NSCameraUsageDescription</key>
+  <string>The DexCast Webcam Mixer uses this Mac's camera as one of its inputs and sends the mix to your video calls.</string>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Test Microphone in the Webcam Mixer listens to your microphone only while the test window is open, to show its level and play a short check back to you. Nothing is sent or saved.</string>
+  <key>NSBonjourServices</key>
+  <array>
+    <string>_dexshare._tcp</string>
+  </array>
+</dict>
+</plist>
+VPLIST
+  else
+    echo "⚠️ Tablet mirror host failed to build; the Fire Stick path is unaffected."
+    if [ "${DEXCAST_REQUIRE_TABLET:-0}" = "1" ]; then exit 1; fi
+  fi
+fi
 
 # 3. Copy Asset resources
 echo "Copying asset resources..."
@@ -45,9 +104,9 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleIdentifier</key>
   <string>local.andrew.dexcast</string>
   <key>CFBundleVersion</key>
-  <string>1.0</string>
+  <string>15</string>
   <key>CFBundleShortVersionString</key>
-  <string>1.0</string>
+  <string>0.9.0</string>
   <key>CFBundleExecutable</key>
   <string>DexCast</string>
   <key>CFBundleIconFile</key>
@@ -56,6 +115,15 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <string>13.0</string>
   <key>NSHighResolutionCapable</key>
   <true/>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>DexCast streams screens between this Mac and your tablet over your local network.</string>
+  <key>NSCameraUsageDescription</key>
+  <string>The DexCast Webcam Mixer uses this Mac's camera as one of its inputs and sends the mix to your video calls.</string>
+  <key>NSBonjourServices</key>
+  <array>
+    <string>_dexmirror._tcp</string>
+    <string>_dexshare._tcp</string>
+  </array>
 </dict>
 </plist>
 PLIST
@@ -68,12 +136,18 @@ fi
 
 # 6. Apply Codesign (ad-hoc)
 echo "Signing application bundle..."
+# Sign the nested viewer first (its own bundle id), then the parent with --deep.
+if [ -d "$APP/Contents/Helpers/DexCastViewer.app" ]; then
+  codesign --force --sign - "$APP/Contents/Helpers/DexCastViewer.app"
+fi
 codesign --force --deep --sign - "$APP"
 
-# 7. Copy to Desktop for ease of access
-echo "Deploying to Desktop..."
-rm -rf "$DESKTOP_APP"
-cp -R "$APP" "$DESKTOP_APP"
+# 7. Copy to Desktop for ease of access (skip with DEXCAST_SKIP_DESKTOP=1, e.g. in CI)
+if [ "${DEXCAST_SKIP_DESKTOP:-0}" != "1" ]; then
+  echo "Deploying to Desktop..."
+  rm -rf "$DESKTOP_APP"
+  cp -R "$APP" "$DESKTOP_APP"
+fi
 
 echo "=== Build Completed Successfully! ==="
 echo "App located at: $APP"

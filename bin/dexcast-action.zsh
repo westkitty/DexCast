@@ -195,8 +195,8 @@ echo 'Setting up Sunshine background service...';
     fi
     log "Authorizing Fire Stick at $FIRE_IP (Direct Connection)..."
     
-    # Run ADB connection directly in background
-    "$ADB" kill-server >> "$LOG" 2>&1
+    # C10/C16: no global kill-server here (it would drop every other ADB device and tool on this Mac).
+    # "Reset ADB" stays available as a deliberate action.
     "$ADB" start-server >> "$LOG" 2>&1
     CONN_OUT="$("$ADB" connect "$FIRE_IP:5555" 2>&1)"
     log "Direct ADB connect: $CONN_OUT"
@@ -355,13 +355,14 @@ echo 'Setting up Sunshine background service...';
 
   stop-mirrors)
     log "Stopping mirroring sessions..."
+    # C16: stop only the scrcpy DexCast started (its saved PID, checked to still be scrcpy). Other scrcpy
+    # sessions on this Mac are left alone.
     PID="$(cat "$PROFILES/scrcpy.pid" 2>/dev/null)"
-    if [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null; then
+    if [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null && ps -p "$PID" -o comm= 2>/dev/null | grep -q scrcpy; then
       kill "$PID" 2>/dev/null || true
-      log "Killed managed scrcpy PID $PID"
+      log "Stopped DexCast's scrcpy (PID $PID)"
     else
-      log "No active managed scrcpy PID found, running fallback pkill"
-      pkill -f scrcpy 2>/dev/null || true
+      log "No scrcpy started by DexCast is running; other scrcpy sessions were left alone"
     fi
     rm -f "$PROFILES/scrcpy.pid"
     ;;
@@ -369,7 +370,8 @@ echo 'Setting up Sunshine background service...';
   stop-sunshine)
     log "Stopping Sunshine stream server..."
     route_audio_stop
-    pkill -f sunshine 2>/dev/null || true
+    # Exact process name only (a pattern match could hit unrelated processes mentioning "sunshine").
+    pkill -x sunshine 2>/dev/null || true
     "$BREW" services stop lizardbyte/homebrew/sunshine >/dev/null 2>&1 || true
     log "Sunshine stopped"
     ;;
@@ -389,7 +391,7 @@ CFG
       
       # If Sunshine is currently running, restart it to apply changes!
       if pgrep -x sunshine >/dev/null; then
-        pkill -f sunshine 2>/dev/null || true
+        pkill -x sunshine 2>/dev/null || true
         sleep 1
         
         local disp_id=""
@@ -484,7 +486,7 @@ CFG
 
   uninstall)
     log "Uninstalling DexCast app artifacts..."
-    pkill -f scrcpy 2>/dev/null
+    "$0" stop-mirrors
     rm -rf "$ROOT/profiles" "$ROOT/assets" "$ROOT/src" "$ROOT/bin" "$ROOT/scripts" "$ROOT/README.md"
     rm -rf "$HOME/Desktop/DexCast.app" "$ROOT/DexCast.app"
     log "DexCast uninstalled successfully."
