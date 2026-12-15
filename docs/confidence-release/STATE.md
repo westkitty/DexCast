@@ -44,7 +44,8 @@ Resume by reading this file, `LEDGER.md`, `git log --oneline origin/main..HEAD` 
 | 11 | Recording (manifests, markers, browser, studio recording) | d184fb3, 1759d23 | yes | CI 49470427130: build ok; self-test recorder timeline failed (burst into a real-time writer) → paced in 87781fb |
 | 12 | Main app Home, command bar, routines, destination summary, cleanup, wake recovery | af9df57, e89b5d8 | yes | main app compiled in CI 49470427130 |
 | 13 | Remote deck scenes/markers, device health, Android power, auto framing | 8c629cc, 3c65a79, 8f41bce, e5645f4 | yes | Android 181 tests local; CI Android job hit Maven 429 once (infra) |
-| 14 | Mic test, hold-to-mute, adaptive feed quality, Devices window, scoped reset, screen exposure confirm, recovery Fix | af188bc–89a15fa | see LEDGER | Swift 263/263 local |
+| 14 | Mic test, hold-to-mute, adaptive feed quality, Devices window, scoped reset, screen exposure confirm, recovery Fix, Home setup list | af188bc–2c372fb | yes | CI 49472604894: macOS build failed (stored property in an extension) |
+| 15 | Build fix | 4c800f8 | yes | CI 49472770964 all four jobs green; macOS self-test 206/206, 9.5 ms/frame (shared VM); Swift 264/264 local |
 
 Performance note: the self-test's 2×2 render measured 10.2 ms/frame (ad2057d) and 8.7 ms/frame (2c4138b) on the
 GitHub macOS runner. That is a shared VM, not the MacBook Air M1; it shows no regression, nothing more.
