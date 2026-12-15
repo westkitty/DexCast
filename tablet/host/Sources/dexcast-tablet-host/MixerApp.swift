@@ -8,6 +8,7 @@ import Network
 import UniformTypeIdentifiers
 import QuartzCore
 import VideoToolbox
+import Vision
 import DexMirrorProtocol
 
 // v8 Webcam Mixer window: `DexCastViewer mixer` (launched from DexCast → Webcam).
@@ -119,6 +120,73 @@ final class MixerController {
     /// C23: rehearsal sends the plain card (or nothing), never the practice picture.
     private var rehearsal = false
     func setRehearsal(_ on: Bool) { q.async { self.rehearsal = on; self.lastTruthTime = 0 } }
+
+    // MARK: M03 auto framing (render queue owns `framing`; detection runs on its own queue)
+    private struct Follow { var tracker: FramingTracker; var paused = false; var busy = false; var subject: (x: Double, y: Double, w: Double, h: Double)?; var seenAt: CFTimeInterval = 0 }
+    private var framing: [String: Follow] = [:]
+    private let visionQ = DispatchQueue(label: "dexcast.framing", qos: .utility)
+    private var lastFramingReport: CFTimeInterval = 0
+    /// Status line per source id, for the preview badge (main thread).
+    var onFraming: (([String: String]) -> Void)?
+    /// nil turns it off at once (the tile snaps back to the user's own framing).
+    func setAutoFraming(_ id: String, _ s: FramingTracker.Sensitivity?) {
+        q.async {
+            if let s = s {
+                var f = self.framing[id] ?? Follow(tracker: FramingTracker(sensitivity: s))
+                f.tracker.sensitivity = s; f.paused = false
+                self.framing[id] = f
+            } else { self.framing[id] = nil }
+            self.lastFramingReport = 0
+        }
+    }
+    /// Manual override: keep the current framing and stop following until resumed.
+    func pauseAutoFraming(_ id: String, _ paused: Bool) { q.async { self.framing[id]?.paused = paused; self.lastFramingReport = 0 } }
+
+    private func stepFraming(now: CFTimeInterval, scene s: MixScene) {
+        guard !framing.isEmpty else { engine.autoFraming = [:]; draftEngine?.autoFraming = [:]; return }
+        for (id, var f) in framing {
+            if !f.paused {
+                let fresh = now - f.seenAt < 0.6 ? f.subject : nil
+                f.tracker.update(subject: fresh, now: now)
+            }
+            // Detect about 6 times a second per followed camera, never more than one request at a time.
+            if !f.busy, frameNo % 5 == 0, let g = lastGood[id] {
+                f.busy = true
+                let buffer = g.buffer
+                visionQ.async { [weak self] in
+                    let box = Self.detectPerson(buffer)
+                    self?.q.async {
+                        guard var cur = self?.framing[id] else { return }
+                        cur.busy = false
+                        if let b = box { cur.subject = b; cur.seenAt = CACurrentMediaTime() }
+                        self?.framing[id] = cur
+                    }
+                }
+            }
+            framing[id] = f
+        }
+        var bySlot: [Int: FramingTracker] = [:]
+        for (slot, id) in s.slots.enumerated() { if let id = id, let f = framing[id] { bySlot[slot] = f.tracker } }
+        engine.autoFraming = bySlot
+        draftEngine?.autoFraming = bySlot
+        if now - lastFramingReport > 0.5 {
+            lastFramingReport = now
+            var labels: [String: String] = [:]
+            for (id, f) in framing { labels[id] = f.paused ? "Auto framing · paused (your framing kept)" : f.tracker.label }
+            DispatchQueue.main.async { self.onFraming?(labels) }
+        }
+    }
+
+    /// On-device body detection (Vision). Returns the largest upper body, top-left normalized, or nil.
+    static func detectPerson(_ pb: CVPixelBuffer) -> (x: Double, y: Double, w: Double, h: Double)? {
+        let r = VNDetectHumanRectanglesRequest()
+        r.upperBodyOnly = true
+        let h = VNImageRequestHandler(cvPixelBuffer: pb, options: [:])
+        guard (try? h.perform([r])) != nil, let best = (r.results ?? []).max(by: { $0.boundingBox.width * $0.boundingBox.height < $1.boundingBox.width * $1.boundingBox.height }),
+              best.confidence > 0.3 else { return nil }
+        let b = best.boundingBox
+        return (Double(b.minX), Double(1 - b.maxY), Double(b.width), Double(b.height))
+    }
 
     // MARK: M09 studio recording (render queue owns `recording`)
     private var recording: StudioRecording?
@@ -283,6 +351,7 @@ final class MixerController {
             if health != .live { holding.insert(id) }
             frames[id] = (last.buffer, entry.1)
         }
+        stepFraming(now: now, scene: engine.scene)
         guard let pb = engine.render(engine.compose(now: now, holding: holding) { frames[$0] }) else { return }
         if outputEnabled && !sink.isConnected && Date().timeIntervalSince(lastSinkTry) > 3 {
             lastSinkTry = Date()
@@ -450,6 +519,8 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     private var shortcutEditor: ShortcutEditor?
     private var studioRecording: StudioRecording?
     private var lastDeckAck: String?
+    private var autoFraming: [String: (FramingTracker.Sensitivity, Bool)] = [:]
+    private var framingLabels: [String: String] = [:]
     private var recordingTimer: Timer?
     private var programMonitor: FrameWindow?
     private var inspector: FrameWindow?
@@ -535,6 +606,7 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         mixer.onInspect = { [weak self] pb in self?.inspector?.show(pb) }
         mixer.onOutput = { [weak self] name, err in self?.showOutput(name, err) }
         mixer.onRecordingStopped = { [weak self] msg in self?.recordingEnded(msg) }
+        mixer.onFraming = { [weak self] labels in self?.framingLabels = labels; self?.updateFramingBadges() }
         mixer.onTruth = { [weak self] truth, ages in self?.showTruth(truth, ages: ages) }
         mixer.setPrivacy(privacyOn)
         mixer.start()
@@ -1563,6 +1635,20 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
                         enabled: choices.contains { $0.id == id })
             addMenuItem(menu, "Rename This Camera…", #selector(renameCameraItem(_:)), info: ["id": id])
             addMenuItem(menu, "Favorite Camera (listed first)", #selector(favoriteCameraItem(_:)), info: ["id": id], checked: devices.record(id)?.favorite == true)
+            if id != "screen" && !id.hasPrefix("sim:") {
+                let root = NSMenuItem(title: "Auto Framing (follow a person)", action: nil, keyEquivalent: "")
+                let sub = NSMenu(title: "Auto Framing")
+                let on = autoFraming[id]
+                addMenuItem(sub, "Off", #selector(autoFramingItem(_:)), info: ["id": id], checked: on == nil)
+                for sens in FramingTracker.Sensitivity.allCases {
+                    addMenuItem(sub, sens.label, #selector(autoFramingItem(_:)), info: ["id": id, "s": sens.rawValue], checked: on?.0 == sens)
+                }
+                sub.addItem(.separator())
+                addMenuItem(sub, "Pause (keep current framing)", #selector(pauseFramingItem(_:)), info: ["id": id], checked: on?.1 == true, enabled: on != nil)
+                let note = NSMenuItem(title: "Detects people on this Mac only; no faces are identified or stored.", action: nil, keyEquivalent: "")
+                note.isEnabled = false; sub.addItem(note)
+                root.submenu = sub; menu.addItem(root)
+            }
         }
         if let id = current, id.hasPrefix("android:") {
             addCameraControls(to: menu, slot: slot, id: id)
@@ -3110,6 +3196,27 @@ extension MixerAppDelegate: NSMenuDelegate {
         }
     }
 
+    // MARK: M03 auto framing
+
+    @objc func autoFramingItem(_ item: NSMenuItem) {
+        guard let id = info(item)["id"] as? String else { return }
+        let s = (info(item)["s"] as? String).flatMap(FramingTracker.Sensitivity.init(rawValue:))
+        autoFraming[id] = s.map { ($0, false) }
+        mixer.setAutoFraming(id, s)
+        if s == nil { framingLabels[id] = nil; updateFramingBadges() }
+        Status.emit(["event": "auto-framing", "source": id, "sensitivity": s?.rawValue ?? "off"])
+    }
+    @objc func pauseFramingItem(_ item: NSMenuItem) {
+        guard let id = info(item)["id"] as? String, let cur = autoFraming[id] else { return }
+        autoFraming[id] = (cur.0, !cur.1)
+        mixer.pauseAutoFraming(id, !cur.1)
+    }
+    func updateFramingBadges() {
+        var b: [Int: String] = [:]
+        for (slot, id) in scene.slots.enumerated() { if let id = id, let l = framingLabels[id] { b[slot] = l } }
+        overlay.framingBadges = b
+    }
+
     // MARK: Q18 per-camera recovery
 
     /// Restarts only this camera's input. Other cameras, the output and the call keep running; while it comes back
@@ -4081,6 +4188,8 @@ final class MixerEditOverlay: NSView {
 
     /// Q16: per-tile tally (LIVE / PREVIEW / Frozen / Reconnecting / Hidden / Unavailable). Preview chrome only.
     var tallies: [Int: Tally] = [:] { didSet { if tallies != oldValue { needsDisplay = true } } }
+    /// M03: auto-framing status per slot (preview only).
+    var framingBadges: [Int: String] = [:] { didSet { if framingBadges != oldValue { needsDisplay = true } } }
     /// Q25: composition guides drawn over the preview, never into the output.
     var safeGuides: Set<SafeGuide> = [] { didSet { if safeGuides != oldValue { needsDisplay = true } } }
 
@@ -4103,6 +4212,16 @@ final class MixerEditOverlay: NSView {
             color.withAlphaComponent(0.85).setFill(); NSBezierPath(roundedRect: box, xRadius: 4, yRadius: 4).fill()
             text.draw(at: NSPoint(x: box.minX + 6, y: box.minY + 3))
             // Colour is never the only signal: the word is always drawn.
+        }
+        for ref in TileAssign.tiles(s) {
+            guard let label = framingBadges[ref.slot] else { continue }
+            let text = NSAttributedString(string: "◎ " + label, attributes: [.font: NSFont.systemFont(ofSize: 11, weight: .semibold),
+                                                                            .foregroundColor: NSColor.white])
+            let sz = text.size(), r = viewRect(ref.rect)
+            guard r.width > sz.width + 24, r.height > sz.height + 70 else { continue }
+            let box = NSRect(x: r.minX + 8, y: r.maxY - 2 * sz.height - 26, width: sz.width + 12, height: sz.height + 6)
+            NSColor.systemIndigo.withAlphaComponent(0.85).setFill(); NSBezierPath(roundedRect: box, xRadius: 4, yRadius: 4).fill()
+            text.draw(at: NSPoint(x: box.minX + 6, y: box.minY + 3))
         }
     }
 
@@ -4536,6 +4655,10 @@ enum MixerSelfTest {
         gripOutputChecks(check: check, frame: frame, green: green)
         for (name, ok, detail) in studioChromeChecks(frame: frame) { check(name, ok, detail) }
         for (name, ok, detail) in recordingChecks() { check(name, ok, detail) }
+        // M03: the detector never invents a person in an empty picture (no simulated tracking).
+        if let blank = solidOrNil(640, 360, RGB(r: 40, g: 40, b: 40)) {
+            check("auto framing finds no person in an empty picture", MixerController.detectPerson(blank) == nil)
+        }
         let (undoOK, undoDetail) = undoRouting()
         check("Edit ▸ Undo reaches the mixer's undo manager", undoOK, undoDetail)
 

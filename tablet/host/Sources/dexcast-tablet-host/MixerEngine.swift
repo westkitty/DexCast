@@ -17,6 +17,8 @@ final class MixerEngine {
     private var pool: CVPixelBufferPool?
     private let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
     private(set) var scene = MixScene()
+    /// M03: per-slot framing from the tracker (render queue only).
+    var autoFraming: [Int: FramingTracker] = [:]
     /// The last frame we sent, held while a fade plays (retaining it keeps the pool from reusing it).
     private var lastRendered: CVPixelBuffer?
     private var fadeFrom: CVPixelBuffer?
@@ -64,7 +66,8 @@ final class MixerEngine {
         for (i, slot) in order.enumerated() where i < tiles.count {
             guard let id = scene.slots[slot], let entry = frames(id) else { continue }
             let tile = tiles[i]
-            let look = scene.look(slot)
+            // M03: auto framing (opt-in, on-device) adds zoom/pan on top of the user's own look. Never saved to the scene.
+            let look = autoFraming[slot].map { $0.applied(to: scene.look(slot)) } ?? scene.look(slot)
             if look.hidden { continue }                                   // v8.8: hidden feed = black tile
             var placed = placeLook(CIImage(cvPixelBuffer: entry.0), look: look,
                                    mode: LookGeometry.mode(look, framing: scene.framing[slot], sourcePrefersFill: entry.1), in: tile.rect)
