@@ -592,7 +592,7 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         • Drag the grip to move the tile. Drag the picture to frame it.
         • Drag a tile's edges to resize it. Scroll or pinch to zoom. Double-click to reset.
         • Click a tile for its toolbar. Arrow keys nudge it. Click ⋯ or right-click for its menu.
-        • Keyboard: ⌘1 … ⌘0 pick a layout, ⌘] picks the next tile, ⌘Z undoes.
+        • Keyboard: ⌘1 … ⌘0 pick a layout, ⌘] picks the next tile, ⌘Z undoes, ⇧⌘K finds any command.
         """)
         hint.font = .systemFont(ofSize: 12)
         hint.textColor = .secondaryLabelColor
@@ -2699,7 +2699,10 @@ final class CommandPalette: NSObject, NSTableViewDataSource, NSTableViewDelegate
         panel.contentView = stack
     }
 
+    private weak var owner: NSWindow?
+
     func show(over window: NSWindow, menu: NSMenu?) {
+        owner = window
         all = []
         func walk(_ m: NSMenu, _ prefix: String) {
             m.update()
@@ -2755,7 +2758,10 @@ final class CommandPalette: NSObject, NSTableViewDataSource, NSTableViewDelegate
         let (c, item) = rows[r]
         guard c.enabled, let action = item.action else { NSSound.beep(); return }
         panel.orderOut(nil)
-        NSApp.sendAction(action, to: item.target, from: item)
+        // Commands with no target (Undo, Copy…) follow the responder chain: give the mixer window key status first.
+        owner?.makeKeyAndOrderFront(nil)
+        let target = item.target
+        DispatchQueue.main.async { NSApp.sendAction(action, to: target, from: item) }
     }
 
     func numberOfRows(in tableView: NSTableView) -> Int { rows.count }

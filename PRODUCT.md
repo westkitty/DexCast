@@ -36,3 +36,18 @@ Tag releases require the existing Mac signing secrets and a stable Android distr
 Set the repository secrets `ANDROID_SIGNING_KEYSTORE_BASE64`, `ANDROID_SIGNING_STORE_PASSWORD`,
 `ANDROID_SIGNING_KEY_ALIAS`, and `ANDROID_SIGNING_KEY_PASSWORD` before tagging.
 Use the same Android key for each release to support in-place updates.
+
+## Confidence release controls (Webcam Mixer)
+
+- Drag the six-dot grip at the top of a picture-in-picture window to move it. Drag the picture to frame it. ⌥-drag still moves the window. Hold ⌘ while dragging to turn snapping off.
+- Click a tile to select it. Arrow keys nudge it (Shift for bigger steps). The tile toolbar has Small / Medium / Large, Lock, Hide and Position….
+- Privacy (⇧⌘P) hides all cameras from the call at once, in or out of Studio Mode. It is also in the DexCast menu bar menu and on the tablet's Mixer controls. The mixer sends no audio, so mute the call app's microphone too.
+- Studio ▸ Check Readiness (⇧⌘R) lists only what isn't ready yet. The status line under the title says what the call is actually getting (fresh frames, stale, paused, privacy); it never says "Ready" just because the virtual camera connected.
+- Scenes menu: save, pin (⌃⌘1–9), apply, update, rename, duplicate, delete with restore, export and import. In Studio Mode a scene goes into the draft. If a scene's camera is missing you pick a replacement or leave the tile empty; the saved scene is not changed.
+- Tile menu: Swap Camera With, Arrange (layer order), Align Other Windows, Duplicate Tile, Copy / Paste Look, Look Presets, Inspect, Reconnect This Camera, Rename This Camera, Favorite Camera.
+- Guides menu: action-safe, title-safe and 4:3 / square / 9:16 crop guides. They are simulations drawn on the preview only.
+- Window menu: Command Palette (⇧⌘K), Compact Mode (⌥⌘C), Reset Window Position, Program Monitor (⌃⌘P), Inspect Selected Camera (⌥⌘I).
+- Help ▸ Save / Copy Diagnostic Report makes a local, redacted report. It is never uploaded.
+- Undo / Redo (⌘Z / ⇧⌘Z) cover layout, position, framing, looks and assignments. Studio Mode keeps a separate draft history.
+
+Requirement status and evidence: `docs/confidence-release/LEDGER.md`. Nothing in this release has been tested on real hardware yet.

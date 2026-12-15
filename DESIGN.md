@@ -53,3 +53,12 @@ Disabled controls: Corner only for PiP; Flip diagonal only for Diagonal; empty s
 - The Mac status menu takes a snapshot on click. Choose what to cast opens a separate window selector so status updates can't interrupt selection.
 - Android discovery offers Search again and a manual address on the same screen. The viewing toolbar stays open until you close it.
 - A rejected pairing opens the code entry for that device. A sender keeps its current code visible while the device is waiting to connect, including after one device has forgotten its pairing.
+
+## Confidence release
+
+- Editing chrome (grip, guides, locks, tally badges, composition guides, selection) is drawn in `MixerEditOverlay` only. The self-test compares output pixels with chrome shown and hidden.
+- PiP grip: 56 × 28 pt dark plate with six white dots, top centre below the resize band, left of ⋯; 30 × 20 pt on small windows; none when there is no room. Locked tiles show "Locked" and no grip.
+- Tally: word first, colour second (LIVE red, PREVIEW green, Frozen / No fresh frames orange, Hidden / Unavailable grey), bottom-left of the tile.
+- Notices are one inline line under the status, click to dismiss. No repeated alerts during a call; sheets only for explicit actions (position, readiness, scene naming, replacements).
+- Menus that list live things (sources, scenes) are not rebuilt while they are open; changes are applied when the menu closes.
+- The menu bar icon: pawprint = idle, video = mixer running without fresh frames, filled video = sending fresh frames, eye-slash = Privacy on.
