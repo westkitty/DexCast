@@ -565,3 +565,44 @@ public enum SourceReplacement {
         return out
     }
 }
+
+// MARK: C19 command palette search
+
+public struct PaletteCommand: Equatable {
+    /// "Studio ▸ Go Live"
+    public var path: String
+    public var shortcut: String
+    public var enabled: Bool
+    public init(path: String, shortcut: String = "", enabled: Bool = true) { self.path = path; self.shortcut = shortcut; self.enabled = enabled }
+    public var title: String { path.components(separatedBy: " ▸ ").last ?? path }
+}
+
+public enum CommandSearch {
+    /// Ranks commands for a typed query: title prefix, then word prefix, then substring, then in-order letters.
+    /// Disabled commands are kept (shown dimmed with the reason elsewhere) but sorted after enabled ones.
+    /// Stable: ties keep menu order, so rows don't jump while typing the same query.
+    public static func rank(_ cmds: [PaletteCommand], query: String) -> [PaletteCommand] {
+        let q = query.lowercased().trimmingCharacters(in: .whitespaces)
+        guard !q.isEmpty else { return cmds }
+        func score(_ c: PaletteCommand) -> Int? {
+            let t = c.title.lowercased(), p = c.path.lowercased()
+            if t.hasPrefix(q) { return 0 }
+            let words = p.split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+            if words.contains(where: { $0.hasPrefix(q) }) { return 1 }
+            if p.contains(q) { return 2 }
+            var it = p.makeIterator(), ok = true
+            for ch in q where ch != " " {
+                var found = false
+                while let x = it.next() { if x == ch { found = true; break } }
+                if !found { ok = false; break }
+            }
+            return ok ? 3 : nil
+        }
+        return cmds.enumerated().compactMap { i, c in score(c).map { (i, c, $0) } }
+            .sorted { a, b in
+                if a.1.enabled != b.1.enabled { return a.1.enabled }
+                return a.2 != b.2 ? a.2 < b.2 : a.0 < b.0
+            }
+            .map { $0.1 }
+    }
+}

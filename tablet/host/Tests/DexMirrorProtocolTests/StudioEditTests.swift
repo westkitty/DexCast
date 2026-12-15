@@ -317,3 +317,25 @@ final class StudioEditTests: XCTestCase {
         XCTAssertEqual(s.slots[1], "cam1", "original untouched")
     }
 }
+
+final class CommandSearchTests: XCTestCase {
+    let cmds = [PaletteCommand(path: "Studio ▸ Go Live", shortcut: "⇧⌘↩"), PaletteCommand(path: "Studio ▸ Privacy (hide all cameras)"),
+                PaletteCommand(path: "Tile ▸ Lock or Unlock Tile", enabled: false), PaletteCommand(path: "Layout ▸ Picture in picture"),
+                PaletteCommand(path: "Scenes ▸ Save Current Scene As…")]
+
+    func testEmptyQueryKeepsMenuOrder() { XCTAssertEqual(CommandSearch.rank(cmds, query: " "), cmds) }
+
+    func testPrefixBeatsSubstringAndFuzzy() {
+        XCTAssertEqual(CommandSearch.rank(cmds, query: "go").first?.title, "Go Live")
+        XCTAssertEqual(CommandSearch.rank(cmds, query: "priv").first?.title, "Privacy (hide all cameras)")
+        XCTAssertEqual(CommandSearch.rank(cmds, query: "scene").first?.title, "Save Current Scene As…")
+        XCTAssertTrue(CommandSearch.rank(cmds, query: "pip").contains { $0.title == "Picture in picture" }, "in-order letters")
+        XCTAssertTrue(CommandSearch.rank(cmds, query: "zzz").isEmpty)
+    }
+
+    func testDisabledSortAfterEnabled() {
+        let r = CommandSearch.rank(cmds, query: "l")
+        let firstDisabled = r.firstIndex { !$0.enabled }!
+        XCTAssertTrue(r[firstDisabled...].allSatisfy { !$0.enabled })
+    }
+}

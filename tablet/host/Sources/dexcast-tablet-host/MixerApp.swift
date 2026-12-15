@@ -327,6 +327,14 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     /// Q28: reusable looks.
     private let lookPresetStore = SnapshotStore<LookPresetLibrary>(url: MixerAppDelegate.supportURL("look-presets.json"), schema: 1)
     private lazy var lookPresets: LookPresetLibrary = lookPresetStore.load().value ?? LookPresetLibrary()
+    /// M04 / Q11 / Q12: nicknames and favorites by stable source id (the Bonjour name, never the IP).
+    private let deviceStore = SnapshotStore<DeviceRegistry>(url: MixerAppDelegate.supportURL("devices.json"), schema: 1)
+    private lazy var devices: DeviceRegistry = deviceStore.load().value ?? DeviceRegistry()
+    /// Q13: controls collapsed, preview maximized.
+    private var controlsScroll: NSScrollView?
+    private var scrollConstraints: [NSLayoutConstraint] = []
+    private lazy var compactConstraint: NSLayoutConstraint? = controlsScroll?.heightAnchor.constraint(equalToConstant: 0)
+    private var palette: CommandPalette?
     /// Q10: copied look (this session only).
     private var lookClip: LookClipboard?
     /// Q33: the live scene before the last scene switch.
@@ -705,6 +713,7 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         container.addSubview(preview)
         container.addSubview(sourcesLabel)
         container.addSubview(scroll)
+        controlsScroll = scroll
         let docH = max(root.fittingSize.height, 120)
         let prefer = scroll.heightAnchor.constraint(equalToConstant: min(docH, 330))
         prefer.priority = NSLayoutConstraint.Priority(700)
@@ -736,6 +745,8 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             scroll.bottomAnchor.constraint(equalTo: container.bottomAnchor),
             prefer, minScroll, minPreview, minPreviewW,
         ])
+        scrollConstraints = [prefer, minScroll]
+        if UserDefaults.standard.bool(forKey: "mixerCompact") { setCompact(true) }
         NotificationCenter.default.addObserver(self, selector: #selector(screensChanged), name: NSApplication.didChangeScreenParametersNotification, object: nil)
         fitWindowToScreen(first: true)
         window.makeKeyAndOrderFront(nil)
@@ -1244,6 +1255,7 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
 
     /// "Phone (SM-G996U)" / "Tablet (SM-X910)" / "Mac: …" / "Mac screen".
     private func sourceTitle(_ id: String, _ label: String) -> String {
+        if let nick = devices.record(id)?.nickname { return nick }
         guard id.hasPrefix("android:") else { return label }
         let model = String(id.dropFirst("android:".count)).replacingOccurrences(of: "DexCast ", with: "")
         let kind = model.hasPrefix("SM-X") ? "Tablet" : (model.hasPrefix("SM-G") || model.hasPrefix("SM-S") ? "Phone" : "Android")
@@ -1337,14 +1349,21 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         var list: [(String, String)] = []
         for ch in choices { list.append((ch.id, ch.label)); seen.insert(ch.id) }
         for n in discovered.sorted() where !seen.contains("android:" + n) { list.append(("android:" + n, "Android: " + n)) }
+        let order = devices.sorted(list.map { $0.0 })
+        list.sort { (order.firstIndex(of: $0.0) ?? 0) < (order.firstIndex(of: $1.0) ?? 0) }
         for (id, label) in list {
+            let fav = devices.record(id)?.favorite == true
             let elsewhere = scene.slots.indices.contains { $0 != slot && scene.slots[$0] == id }
-            let title = sourceTitle(id, label) + (elsewhere ? "  (swap with its tile)" : "")
+            let title = (fav ? "★ " : "") + sourceTitle(id, label) + (elsewhere ? "  (swap with its tile)" : "")
             addMenuItem(menu, title, #selector(assignSource(_:)), info: ["slot": slot, "id": id], checked: id == current)
         }
         menu.addItem(.separator())
         addMenuItem(menu, "Add Android camera…", #selector(addAndroidForTile(_:)), info: ["slot": slot])
         addMenuItem(menu, "Empty / remove", #selector(assignSource(_:)), info: ["slot": slot], checked: current == nil, enabled: current != nil)
+        if let id = current {
+            addMenuItem(menu, "Rename This Camera…", #selector(renameCameraItem(_:)), info: ["id": id])
+            addMenuItem(menu, "Favorite Camera (listed first)", #selector(favoriteCameraItem(_:)), info: ["id": id], checked: devices.record(id)?.favorite == true)
+        }
         if let id = current, id.hasPrefix("android:") {
             addCameraControls(to: menu, slot: slot, id: id)
         }
@@ -1459,6 +1478,7 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             rebuildChoices()
         }
         TileAssign.assign(&scene, slot: slot, source: id)
+        if let id = id { devices.used(id); saveDevices() }
         applyScene()
     }
 
@@ -1657,7 +1677,7 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             item("Hide Webcam Mixer", #selector(NSApplication.hide(_:)), "h"),
             .separator(),
             item("Close Window (the mix keeps running)", #selector(NSWindow.performClose(_:)), "w"),
-            item("Quit Mixer (turns the Zoom camera off)", #selector(NSApplication.terminate(_:)), ""),
+            item("Quit Mixer (turns the Zoom camera off)", #selector(quitFromMenu), "", target: self),
         ])
         top("Edit", [
             item("Undo", Selector(("undo:")), "z"), item("Redo", Selector(("redo:")), "z", [.command, .shift]), .separator(),
@@ -1726,6 +1746,12 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         ])
         let win = NSMenu(title: "Window")
         win.addItem(item("Minimize", #selector(NSWindow.performMiniaturize(_:)), "m"))
+        win.addItem(.separator())
+        win.addItem(item("Command Palette…", #selector(showPalette), "k", [.command, .shift], target: self))
+        let compact = item("Compact Mode (preview and live controls only)", #selector(toggleCompact(_:)), "c", [.command, .option], target: self)
+        compact.state = UserDefaults.standard.bool(forKey: "mixerCompact") ? .on : .off
+        win.addItem(compact)
+        win.addItem(item("Reset Window Position", #selector(resetWindowPosition), "", [], target: self))
         let wi = NSMenuItem(title: "Window", action: nil, keyEquivalent: ""); wi.submenu = win; bar.addItem(wi)
         NSApp.windowsMenu = win
         return bar
@@ -2168,7 +2194,7 @@ extension MixerAppDelegate: NSMenuDelegate {
     }
 
     /// One-line text sheet. Calls back only on OK with a non-empty answer.
-    private func askName(title: String, message: String, initial: String, _ done: @escaping (String) -> Void) {
+    private func askName(title: String, message: String, initial: String, allowEmpty: Bool = false, _ done: @escaping (String) -> Void) {
         guard let window = window else { return }
         let a = NSAlert()
         a.messageText = title; a.informativeText = message
@@ -2178,7 +2204,7 @@ extension MixerAppDelegate: NSMenuDelegate {
         a.window.initialFirstResponder = f
         a.beginSheetModal(for: window) { r in
             let t = f.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            if r == .alertFirstButtonReturn, !t.isEmpty { done(t) }
+            if r == .alertFirstButtonReturn, allowEmpty || !t.isEmpty { done(t) }
         }
     }
 
@@ -2303,6 +2329,62 @@ extension MixerAppDelegate: NSMenuDelegate {
         }
     }
 
+    // MARK: Q11 / Q12 nicknames, favorites
+
+    private func saveDevices() {
+        do { try deviceStore.save(devices) } catch { Status.emit(["event": "mixer-devices-save-failed", "error": error.localizedDescription]) }
+    }
+    @objc func renameCameraItem(_ item: NSMenuItem) {
+        guard let id = info(item)["id"] as? String else { return }
+        let current = devices.record(id)?.nickname ?? ""
+        askName(title: "Rename camera", message: "A name only this Mac uses. Leave empty to use the device's own name. It stays if the device's address changes.",
+                initial: current, allowEmpty: true) { [weak self] name in
+            guard let self = self else { return }
+            self.devices.setNickname(id, name); self.saveDevices()
+            self.rebuildChoices(); self.syncControls()
+        }
+    }
+    @objc func favoriteCameraItem(_ item: NSMenuItem) {
+        guard let id = info(item)["id"] as? String else { return }
+        devices.toggleFavorite(id); saveDevices()
+    }
+
+    // MARK: Q13 compact, Q15 window reset, Q32 quit guard, C19 palette
+
+    @objc func toggleCompact(_ item: NSMenuItem) {
+        let on = !UserDefaults.standard.bool(forKey: "mixerCompact")
+        UserDefaults.standard.set(on, forKey: "mixerCompact")
+        item.state = on ? .on : .off
+        setCompact(on)
+    }
+    func setCompact(_ on: Bool) {
+        guard let scroll = controlsScroll, let c = compactConstraint else { return }
+        if on { NSLayoutConstraint.deactivate(scrollConstraints); c.isActive = true } else { c.isActive = false; NSLayoutConstraint.activate(scrollConstraints) }
+        scroll.isHidden = on
+        positionToolbar()
+        showNotice(on ? "Compact mode: layout and camera controls are hidden. ⌥⌘C brings them back." : "All controls are shown.")
+    }
+    @objc func resetWindowPosition() {
+        UserDefaults.standard.removeObject(forKey: Self.frameKey)
+        fitWindowToScreen(first: true)
+        window?.makeKeyAndOrderFront(nil)
+    }
+    /// Quit from the menu asks first when the Studio draft has changes that would be lost. Quit from DexCast
+    /// (SIGTERM / Stop) never waits for this, so Stop always works.
+    @objc func quitFromMenu() {
+        guard studio.enabled, studio.hasPendingChanges, let window = window, window.isVisible else { NSApp.terminate(nil); return }
+        let a = NSAlert()
+        a.messageText = "Quit with unsent draft changes?"
+        a.informativeText = "The call keeps the live scene until the mixer quits. Draft changes:\n• " + draftSummary().joined(separator: "\n• ")
+        a.addButton(withTitle: "Keep Editing"); a.addButton(withTitle: "Quit and Discard Draft")
+        a.beginSheetModal(for: window) { r in if r == .alertSecondButtonReturn { NSApp.terminate(nil) } }
+    }
+    @objc func showPalette() {
+        guard let window = window else { return }
+        if palette == nil { palette = CommandPalette() }
+        palette?.show(over: window, menu: NSApp.mainMenu)
+    }
+
     @objc func recallPrevious() {
         guard let p = recall.previous else { showNotice("No previous scene yet. It appears after you switch scenes or go live."); return }
         switchScene(to: p, name: "Previous scene")
@@ -2386,6 +2468,113 @@ extension MixerAppDelegate: NSMenuDelegate {
                 self.showNotice("Imported \(n) scene\(n == 1 ? "" : "s"). Existing scenes were not changed.")
             } catch { self.showNotice("That file isn't a DexCast scene export. Nothing was changed.") }
         }
+    }
+}
+
+/// C19: searchable list of every menu command, with its shortcut. Runs the same action the menu item runs, so
+/// enabling rules and Studio Mode semantics are identical. Escape closes it; Return runs the selected row.
+final class CommandPalette: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate, NSWindowDelegate {
+    private let panel: NSPanel
+    private let field = NSSearchField()
+    private let table = NSTableView()
+    private var all: [(PaletteCommand, NSMenuItem)] = []
+    private var rows: [(PaletteCommand, NSMenuItem)] = []
+
+    override init() {
+        panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 520, height: 360), styleMask: [.titled, .closable, .fullSizeContentView],
+                        backing: .buffered, defer: true)
+        super.init()
+        panel.title = "Commands"
+        panel.titleVisibility = .hidden
+        panel.isFloatingPanel = true
+        panel.hidesOnDeactivate = true
+        panel.delegate = self
+        field.placeholderString = "Type a command, e.g. Go Live, Privacy, Lock"
+        field.font = .systemFont(ofSize: 15)
+        field.delegate = self
+        field.setAccessibilityLabel("Search commands")
+        let col = NSTableColumn(identifier: .init("c")); col.width = 480
+        table.addTableColumn(col); table.headerView = nil; table.rowHeight = 26
+        table.dataSource = self; table.delegate = self
+        table.target = self; table.doubleAction = #selector(runSelected)
+        table.setAccessibilityLabel("Matching commands")
+        let scroll = NSScrollView(); scroll.documentView = table; scroll.hasVerticalScroller = true
+        let stack = NSStackView(views: [field, scroll]); stack.orientation = .vertical
+        stack.edgeInsets = NSEdgeInsets(top: 28, left: 12, bottom: 12, right: 12)
+        panel.contentView = stack
+    }
+
+    func show(over window: NSWindow, menu: NSMenu?) {
+        all = []
+        func walk(_ m: NSMenu, _ prefix: String) {
+            m.update()
+            for i in m.items where !i.isSeparatorItem && !i.isHidden {
+                let path = prefix.isEmpty ? i.title : prefix + " ▸ " + i.title
+                if let sub = i.submenu { walk(sub, prefix.isEmpty ? i.title : path); continue }
+                guard i.action != nil, !i.title.isEmpty else { continue }
+                var keys = ""
+                if !i.keyEquivalent.isEmpty {
+                    let m = i.keyEquivalentModifierMask
+                    keys = (m.contains(.control) ? "⌃" : "") + (m.contains(.option) ? "⌥" : "") + (m.contains(.shift) ? "⇧" : "") + (m.contains(.command) ? "⌘" : "")
+                    keys += i.keyEquivalent == "\r" ? "↩" : i.keyEquivalent.uppercased()
+                }
+                all.append((PaletteCommand(path: path, shortcut: keys, enabled: i.isEnabled), i))
+            }
+        }
+        if let menu = menu { walk(menu, "") }
+        all.removeAll { $0.0.path.hasPrefix("Window ▸ Command Palette") }
+        field.stringValue = ""
+        filter()
+        let f = window.frame
+        panel.setFrameOrigin(NSPoint(x: f.midX - panel.frame.width / 2, y: f.maxY - panel.frame.height - 80))
+        panel.makeKeyAndOrderFront(nil)
+        panel.makeFirstResponder(field)
+    }
+
+    private func filter() {
+        let ranked = CommandSearch.rank(all.map { $0.0 }, query: field.stringValue)
+        var pool = all
+        rows = ranked.compactMap { c in pool.firstIndex { $0.0 == c }.map { pool.remove(at: $0) } }
+        table.reloadData()
+        if !rows.isEmpty { table.selectRowIndexes([0], byExtendingSelection: false) }
+    }
+
+    func controlTextDidChange(_ obj: Notification) { filter() }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy sel: Selector) -> Bool {
+        switch sel {
+        case #selector(NSResponder.moveDown(_:)), #selector(NSResponder.moveUp(_:)):
+            let d = sel == #selector(NSResponder.moveDown(_:)) ? 1 : -1
+            let r = min(max(table.selectedRow + d, 0), rows.count - 1)
+            if r >= 0 { table.selectRowIndexes([r], byExtendingSelection: false); table.scrollRowToVisible(r) }
+            return true
+        case #selector(NSResponder.insertNewline(_:)): runSelected(); return true
+        case #selector(NSResponder.cancelOperation(_:)): panel.orderOut(nil); return true
+        default: return false
+        }
+    }
+
+    @objc private func runSelected() {
+        let r = table.selectedRow
+        guard rows.indices.contains(r) else { return }
+        let (c, item) = rows[r]
+        guard c.enabled, let action = item.action else { NSSound.beep(); return }
+        panel.orderOut(nil)
+        NSApp.sendAction(action, to: item.target, from: item)
+    }
+
+    func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
+
+    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        let (c, _) = rows[row]
+        let t = NSTextField(labelWithString: "")
+        let s = NSMutableAttributedString(string: c.path, attributes: [.font: NSFont.systemFont(ofSize: 13),
+                                                                        .foregroundColor: c.enabled ? NSColor.labelColor : NSColor.secondaryLabelColor])
+        if !c.shortcut.isEmpty { s.append(NSAttributedString(string: "   " + c.shortcut, attributes: [.font: NSFont.systemFont(ofSize: 12), .foregroundColor: NSColor.secondaryLabelColor])) }
+        if !c.enabled { s.append(NSAttributedString(string: "   (not available now)", attributes: [.font: NSFont.systemFont(ofSize: 12), .foregroundColor: NSColor.secondaryLabelColor])) }
+        t.attributedStringValue = s
+        t.lineBreakMode = .byTruncatingTail
+        return t
     }
 }
 
