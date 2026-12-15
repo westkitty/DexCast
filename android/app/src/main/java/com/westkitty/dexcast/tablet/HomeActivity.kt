@@ -69,7 +69,7 @@ class HomeActivity : Activity() {
                 form.addView(ui.studioAction(item.label, item.hint, item.primary) { act(item.action) }, ui.full())
                 continue
             }
-            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; baselineAligned = false }
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setBaselineAligned(false) }
             form.addView(row, ui.full())
             pair.forEachIndexed { index, item ->
                 row.addView(ui.studioAction(item.label, item.hint, item.primary) { act(item.action) },
