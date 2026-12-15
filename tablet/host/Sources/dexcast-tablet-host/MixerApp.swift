@@ -3371,6 +3371,14 @@ extension MixerAppDelegate: NSMenuDelegate {
         },
         reconnect: { [unowned self] id in
             let m = NSMenuItem(); m.representedObject = ["id": id]; self.reconnectCameraItem(m)
+        },
+        pairAgain: { [unowned self] bonjour in
+            let src = self.androids[bonjour] ?? self.makeAndroid(bonjour)
+            if self.askCode(for: src, name: self.devices.label("android:" + bonjour, fallback: bonjour)) {
+                self.showNotice(self.mixer.sources[src.id] != nil
+                    ? "Pairing with \(bonjour) using the new code. Other devices keep their pairings."
+                    : "Code kept for \(bonjour); it pairs when you put it in a tile. Other devices keep their pairings.")
+            }
         })) }
 
     @objc func showDeviceManager() { deviceManager.show() }

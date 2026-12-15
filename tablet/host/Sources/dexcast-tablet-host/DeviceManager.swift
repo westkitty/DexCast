@@ -12,6 +12,8 @@ final class DeviceManagerWindow: NSObject, NSTableViewDataSource, NSTableViewDel
         var toggleFavorite: (String) -> Void
         var forgetPairing: (String) -> Void
         var reconnect: (String) -> Void
+        /// Targeted re-pair: asks for this device's code; other pairings are untouched.
+        var pairAgain: (String) -> Void
     }
     private var hooks: Hooks
     private var window: NSWindow?
@@ -22,6 +24,7 @@ final class DeviceManagerWindow: NSObject, NSTableViewDataSource, NSTableViewDel
     private let favButton = NSButton(title: "Favorite", target: nil, action: nil)
     private let reconnectButton = NSButton(title: "Reconnect", target: nil, action: nil)
     private let forgetButton = NSButton(title: "Forget Pairing…", target: nil, action: nil)
+    private let pairButton = NSButton(title: "Pair Again…", target: nil, action: nil)
 
     init(hooks: Hooks) { self.hooks = hooks }
 
@@ -43,12 +46,12 @@ final class DeviceManagerWindow: NSObject, NSTableViewDataSource, NSTableViewDel
         table.usesAlternatingRowBackgroundColors = true
         table.setAccessibilityLabel("Devices")
         let scroll = NSScrollView(); scroll.documentView = table; scroll.hasVerticalScroller = true
-        for (b, sel) in [(renameButton, #selector(rename)), (favButton, #selector(favorite)), (reconnectButton, #selector(reconnect)), (forgetButton, #selector(forget))] {
+        for (b, sel) in [(renameButton, #selector(rename)), (favButton, #selector(favorite)), (reconnectButton, #selector(reconnect)), (pairButton, #selector(pairAgain)), (forgetButton, #selector(forget))] {
             b.target = self; b.action = sel; b.bezelStyle = .rounded
         }
         let note = NSTextField(wrappingLabelWithString: "To add an Android camera, open DexCast on it and enter the code it shows (tile menu ▸ Add Android camera…). Roles are listed only once a device has offered them. Screen viewing, input and files are in DexCast Viewer.")
         note.font = .systemFont(ofSize: 12); note.textColor = .secondaryLabelColor
-        let buttons = NSStackView(views: [renameButton, favButton, reconnectButton, NSView(), forgetButton])
+        let buttons = NSStackView(views: [renameButton, favButton, reconnectButton, pairButton, NSView(), forgetButton])
         buttons.orientation = .horizontal
         let col = NSStackView(views: [scroll, buttons, note])
         col.orientation = .vertical; col.alignment = .leading; col.spacing = 8
@@ -78,6 +81,8 @@ final class DeviceManagerWindow: NSObject, NSTableViewDataSource, NSTableViewDel
         favButton.isEnabled = r != nil
         favButton.title = r?.favorite == true ? "Unfavorite" : "Favorite"
         reconnectButton.isEnabled = r?.connected == true
+        pairButton.isEnabled = r?.kind == .android
+        pairButton.title = r?.pairing == .needsPairing ? "Pair Again Now…" : "Pair Again…"
         forgetButton.isEnabled = r?.kind == .android && (r?.pairing == .paired || r?.pairing == .needsPairing)
     }
 
@@ -98,6 +103,7 @@ final class DeviceManagerWindow: NSObject, NSTableViewDataSource, NSTableViewDel
 
     @objc private func rename() { if let r = selected { hooks.rename(r.id) } }
     @objc private func favorite() { if let r = selected { hooks.toggleFavorite(r.id); reload() } }
+    @objc private func pairAgain() { if let r = selected, r.kind == .android { hooks.pairAgain(String(r.id.dropFirst("android:".count))); reload() } }
     @objc private func reconnect() { if let r = selected { hooks.reconnect(r.id) } }
     @objc private func forget() {
         guard let r = selected, r.kind == .android, let w = window else { return }
