@@ -278,9 +278,17 @@ data class MixerState(
     val privacy: Boolean? = null,
     /** What the Mac says the call is actually getting (e.g. "Sending fresh frames…"); null = not reported. */
     val output: String? = null,
+    /** M06: saved scenes the deck can recall (pinned first), the one on air, recording, and the last confirmed command. */
+    val scenes: List<MixerSceneRef> = emptyList(),
+    val liveScene: String? = null,
+    val recording: Boolean? = null,
+    val ack: String? = null,
 )
 
-data class MixerCommand(val action: String, val layout: String? = null, val slot: Int? = null, val enabled: Boolean? = null)
+data class MixerSceneRef(val id: String, val name: String)
+
+data class MixerCommand(val action: String, val layout: String? = null, val slot: Int? = null, val enabled: Boolean? = null,
+                        val scene: String? = null, val name: String? = null, val id: String? = null)
 
 object MixerControl {
     const val FEATURE = "mixer-controls"
@@ -295,18 +303,22 @@ object MixerControl {
     val mainLayouts = setOf("single", "pip", "big-strip", "sidebar", "spotlight")
 
     fun command(value: MixerCommand): JSONObject = JSONObject().put("type", COMMAND).put(COMMAND,
-        JSONObject().put("action", value.action).put("layout", value.layout).put("slot", value.slot).put("enabled", value.enabled))
+        JSONObject().put("action", value.action).put("layout", value.layout).put("slot", value.slot).put("enabled", value.enabled)
+            .put("scene", value.scene).put("name", value.name).put("id", value.id))
 
     fun parseCommand(o: JSONObject): MixerCommand? {
         if (o.optString("type") != COMMAND) return null
         val body = o.optJSONObject(COMMAND) ?: return null
         val action = body.optString("action")
-        return when (action) {
+        val parsed = when (action) {
             "setLayout" -> body.optString("layout").takeIf { it in layouts }?.let { MixerCommand(action, layout = it) }
             "makeMain", "toggleHide" -> (body.opt("slot") as? Int)?.takeIf { it in 0..8 }?.let { MixerCommand(action, slot = it) }
             "setZoomOutput", "setPrivacy" -> (body.opt("enabled") as? Boolean)?.let { MixerCommand(action, enabled = it) }
+            "recallScene" -> body.optString("scene").takeIf { it.isNotBlank() && it.length <= 64 }?.let { MixerCommand(action, scene = it) }
+            "addMarker" -> body.optString("name").takeIf { it.length <= 80 }?.let { MixerCommand(action, name = it.ifBlank { null }) }
             else -> null
         }
+        return parsed?.copy(id = body.optString("id").takeIf { it.isNotBlank() && it.length <= 64 })
     }
 
     fun isState(o: JSONObject) = o.optString("type") == STATE
@@ -321,9 +333,17 @@ object MixerControl {
             val index = (feed.opt("index") as? Int)?.takeIf { it in 0..8 } ?: return@mapNotNull null
             MixerSlot(index, feed.optString("name").take(120), feed.optBoolean("hidden"))
         }.distinctBy { it.index }
+        val sceneArray = body.optJSONArray("scenes")
+        val scenes = (0 until minOf(sceneArray?.length() ?: 0, 12)).mapNotNull { i ->
+            val s = sceneArray?.optJSONObject(i) ?: return@mapNotNull null
+            val id = s.optString("id").takeIf { it.isNotBlank() && it.length <= 64 } ?: return@mapNotNull null
+            MixerSceneRef(id, s.optString("name").ifBlank { "Scene ${i + 1}" }.take(120))
+        }.distinctBy { it.id }
         return MixerState(body.optString("layout").takeIf { it in layouts }, body.opt("program") as? Int,
             feeds, body.opt("zoomOutput") as? Boolean, body.optBoolean("preview"),
-            body.opt("privacy") as? Boolean, body.optString("output").takeIf { it.isNotBlank() }?.take(160))
+            body.opt("privacy") as? Boolean, body.optString("output").takeIf { it.isNotBlank() }?.take(160),
+            scenes, body.optString("liveScene").takeIf { it.isNotBlank() }, body.opt("recording") as? Boolean,
+            body.optString("ack").takeIf { it.isNotBlank() }?.take(64))
     }
 }
 

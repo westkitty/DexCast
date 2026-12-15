@@ -449,6 +449,7 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     private var shortcutDefaults: [String: KeyCombo?] = [:]
     private var shortcutEditor: ShortcutEditor?
     private var studioRecording: StudioRecording?
+    private var lastDeckAck: String?
     private var recordingTimer: Timer?
     private var programMonitor: FrameWindow?
     private var inspector: FrameWindow?
@@ -594,12 +595,29 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             let name = sourceTitle(id, choices.first { $0.id == id }?.label ?? id)
             return MixerState.Slot(index: slot, name: name, hidden: scene.look(slot).hidden)
         }
+        // M06: pinned scenes first, then the rest, so the deck's buttons stay in a stable order.
+        let ordered = library.scenes.filter { $0.pinned == true } + library.scenes.filter { $0.pinned != true }
+        let refs = ordered.prefix(MixerState.maxScenes).map { MixerState.SceneRef(id: $0.id, name: $0.name) }
+        let live = library.scenes.first { $0.scene == studio.liveScene }?.id
         return MixerState(available: true, layout: scene.layout.rawValue, program: scene.program,
                           slots: slots, zoomOutput: zoomOutput, preview: studio.enabled,
-                          privacy: privacyOn, output: lastTruth?.text, outputKind: lastTruth?.kind.rawValue)
+                          privacy: privacyOn, output: lastTruth?.text, outputKind: lastTruth?.kind.rawValue,
+                          scenes: Array(refs), liveScene: live, recording: studioRecording != nil, ack: lastDeckAck)
     }
 
     private func handleMixerCommand(_ command: MixerCommand) {
+        defer { if let id = command.id, id.count <= 64 { lastDeckAck = id } }
+        if command.action == "recallScene", command.isValid, let id = command.scene {
+            guard let sc = library.scenes.first(where: { $0.id == id }) else { return }
+            library.markApplied(id); saveLibrary()
+            switchScene(to: sc.scene, name: sc.name)      // in Studio Mode this changes the draft only
+            Status.emit(["event": "deck-scene", "scene": sc.name])
+            return
+        }
+        if command.action == "addMarker", command.isValid {
+            placeStudioMarker(command.name)
+            return
+        }
         if command.action == "setPrivacy", let enabled = command.enabled {
             setPrivacy(enabled)
             return

@@ -72,6 +72,11 @@ class MainActivity : Activity() {
     private lateinit var mixerHide: Button
     private lateinit var mixerOutput: Button
     private lateinit var mixerPrivacy: Button
+    private lateinit var mixerScenes: Button
+    private lateinit var mixerMarker: Button
+    /** M06: the id of the last command sent; the strip says "Confirmed" when the Mac's state echoes it. */
+    private var pendingAck: String? = null
+    private var ackCounter = 0
     private var mixerState: MixerState? = null
     private var mixerExpanded = false
     private val monitorSwipe by lazy { MonitorSwipe(minTravelPx = dp(140).toFloat()) }
@@ -510,7 +515,11 @@ class MainActivity : Activity() {
                 mixerPrivacy = control("Privacy", "Hide all cameras from the call at once") {
                     mixerState?.privacy?.let { sendMixer(MixerCommand("setPrivacy", enabled = !it)) }
                 }
-                listOf(mixerPrivacy, mixerLayout, mixerMain, mixerHide, mixerOutput).forEach {
+                mixerScenes = control("Scenes", "Switch to a saved scene") { pickMixerScene() }
+                mixerMarker = control("Marker", "Mark this moment in the Mac's recording") {
+                    sendMixer(MixerCommand("addMarker"))
+                }
+                listOf(mixerPrivacy, mixerScenes, mixerLayout, mixerMain, mixerHide, mixerOutput, mixerMarker).forEach {
                     addView(it, spaced(it, 6))
                 }
             })
@@ -533,6 +542,15 @@ class MainActivity : Activity() {
         mixerOutput.isEnabled = state?.zoomOutput != null
         mixerOutput.text = if (state?.zoomOutput == false) "Resume Zoom" else "Pause Zoom"
         mixerOutput.contentDescription = mixerOutput.text
+        mixerScenes.isEnabled = !state?.scenes.isNullOrEmpty()
+        mixerScenes.text = state?.scenes?.firstOrNull { it.id == state.liveScene }?.let { "Scene: ${it.name}" } ?: "Scenes"
+        mixerScenes.contentDescription = if (mixerScenes.isEnabled) mixerScenes.text else "Scenes: none saved on the Mac yet"
+        mixerMarker.isEnabled = state?.recording == true
+        mixerMarker.contentDescription = if (state?.recording == true) "Add a marker to the recording" else "Marker: the Mac isn't recording"
+        if (pendingAck != null && state?.ack == pendingAck) {
+            pendingAck = null
+            mixerPill.text = mixerPill.text.toString() + " · Confirmed"
+        }
         mixerPrivacy.isEnabled = state?.privacy != null
         mixerPrivacy.text = if (state?.privacy == true) "Privacy on · Show cameras" else "Privacy"
         mixerPrivacy.contentDescription = if (state?.privacy == true) "Privacy is on. Tap to show cameras again." else "Privacy: hide all cameras"
@@ -540,7 +558,23 @@ class MainActivity : Activity() {
     }
 
     private fun sendMixer(command: MixerCommand) {
-        conn?.sendIf(MixerControl.FEATURE, MixerControl.command(command))
+        val id = "d${++ackCounter}"
+        pendingAck = id
+        conn?.sendIf(MixerControl.FEATURE, MixerControl.command(command.copy(id = id)))
+    }
+
+    private fun pickMixerScene() {
+        val state = mixerState ?: return
+        val popup = android.widget.PopupMenu(this, mixerScenes)
+        for (s in state.scenes) {
+            popup.menu.add(s.name).apply {
+                isCheckable = true
+                isChecked = s.id == state.liveScene
+                setOnMenuItemClickListener { sendMixer(MixerCommand("recallScene", scene = s.id)); true }
+            }
+        }
+        if (state.preview) popup.menu.add("Studio Mode is on: scenes go to the draft until Go Live on the Mac").isEnabled = false
+        popup.show()
     }
 
     private fun pickMixerLayout() {

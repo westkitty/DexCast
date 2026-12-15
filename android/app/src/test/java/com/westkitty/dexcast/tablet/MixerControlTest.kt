@@ -38,4 +38,21 @@ class MixerControlTest {
         assertNull(old.privacy); assertNull(old.output)
         assertNull(MixerControl.parseCommand(MixerControl.command(MixerCommand("setPrivacy"))))
     }
+
+    @Test fun deckScenesMarkersAndAcks() {
+        for (c in listOf(MixerCommand("recallScene", scene = "abc", id = "d1"), MixerCommand("addMarker", id = "d2"),
+                         MixerCommand("addMarker", name = "Intro"))) {
+            assertEquals(c, MixerControl.parseCommand(MixerControl.command(c)))
+        }
+        assertNull(MixerControl.parseCommand(MixerControl.command(MixerCommand("recallScene"))))
+        assertNull(MixerControl.parseCommand(MixerControl.command(MixerCommand("addMarker", name = "x".repeat(81)))))
+        val state = MixerControl.parseState(JSONObject("""{"type":"mixerState","mixerState":{"available":true,"layout":"pip",
+            "scenes":[{"id":"1","name":"Desk"},{"id":"1","name":"dup"},{"id":"","name":"bad"}],"liveScene":"1","recording":true,"ack":"d1"}}"""))!!
+        assertEquals(listOf(MixerSceneRef("1", "Desk")), state.scenes)
+        assertEquals("1", state.liveScene)
+        assertEquals(true, state.recording)
+        assertEquals("d1", state.ack)
+        val old = MixerControl.parseState(JSONObject("""{"type":"mixerState","mixerState":{"available":true}}"""))!!
+        assertTrue(old.scenes.isEmpty()); assertNull(old.recording)
+    }
 }

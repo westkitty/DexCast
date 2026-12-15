@@ -29,3 +29,24 @@ final class MixerControlTests: XCTestCase {
         XCTAssertFalse(MixerCommand(action: "setZoomOutput").isValid)
     }
 }
+
+final class MixerDeckTests: XCTestCase {
+    func testSceneRecallAndMarkerCommandsValidate() {
+        XCTAssertTrue(MixerCommand(action: "recallScene", scene: "abc").isValid)
+        XCTAssertFalse(MixerCommand(action: "recallScene").isValid)
+        XCTAssertFalse(MixerCommand(action: "recallScene", scene: String(repeating: "x", count: 65)).isValid)
+        XCTAssertTrue(MixerCommand(action: "addMarker").isValid)
+        XCTAssertTrue(MixerCommand(action: "addMarker", name: "Intro").isValid)
+        XCTAssertFalse(MixerCommand(action: "addMarker", name: String(repeating: "x", count: 81)).isValid)
+        var scene = MixScene()
+        XCTAssertFalse(MixerCommand(action: "recallScene", scene: "abc").apply(to: &scene), "handled by the app, not the scene model")
+    }
+
+    func testStateCarriesScenesRecordingAndAck() throws {
+        let s = MixerState(available: true, scenes: [.init(id: "1", name: "Desk")], liveScene: "1", recording: true, ack: "c-7")
+        let back = try JSONDecoder().decode(MixerState.self, from: JSONEncoder().encode(s))
+        XCTAssertEqual(back, s)
+        let old = try JSONDecoder().decode(MixerState.self, from: Data(#"{"available":true}"#.utf8))
+        XCTAssertNil(old.scenes, "older mixers simply omit the new fields")
+    }
+}
