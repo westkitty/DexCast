@@ -111,6 +111,11 @@ public struct TransferQueue {
         public var state: State = .queued
         public var source: URL?          // a local file to send again on Retry
         public var destination: URL?     // where a received file was saved
+        public init(id: String, name: String, direction: Direction, size: Int64, done: Int64 = 0, state: State = .queued,
+                    source: URL? = nil, destination: URL? = nil) {
+            self.id = id; self.name = name; self.direction = direction; self.size = size; self.done = done
+            self.state = state; self.source = source; self.destination = destination
+        }
         public var progress: Double { size <= 0 ? (state == .done ? 1 : 0) : min(1, Double(done) / Double(size)) }
     }
     public private(set) var items: [Item] = []
