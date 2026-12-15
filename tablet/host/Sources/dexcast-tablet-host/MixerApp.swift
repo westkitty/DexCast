@@ -1809,6 +1809,8 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
 
     /// C14: putting the Mac screen straight into the live call (not a Studio draft) asks first.
     private var screenAskSuppressed = false
+    /// M04: created on first use.
+    private var deviceManagerWindow: DeviceManagerWindow?
     private func needsExposureConfirm(_ id: String?) -> Bool {
         id == "screen" && !studio.enabled && !screenAskSuppressed && !privacyOn && window != nil
             && !studio.liveScene.usedSources.contains("screen")
@@ -3337,11 +3339,15 @@ extension MixerAppDelegate: NSMenuDelegate {
 
     // MARK: Q18 per-camera recovery
 
-    /// Restarts only this camera's input. Other cameras, the output and the call keep running; while it comes back
-    /// its tile holds the last good frame (shown as "No fresh frames"), never another person's camera.
     // MARK: M04 device manager
 
-    private lazy var deviceManager = DeviceManagerWindow(hooks: .init(
+    private var deviceManager: DeviceManagerWindow {
+        if let d = deviceManagerWindow { return d }
+        let d = makeDeviceManager()
+        deviceManagerWindow = d
+        return d
+    }
+    private func makeDeviceManager() -> DeviceManagerWindow { DeviceManagerWindow(hooks: .init(
         rows: { [unowned self] in
             let local = self.choices.filter { !$0.id.hasPrefix("android:") }.map { ($0.id, $0.label) }
             let store = DeviceTrustStore()
@@ -3365,9 +3371,12 @@ extension MixerAppDelegate: NSMenuDelegate {
         },
         reconnect: { [unowned self] id in
             let m = NSMenuItem(); m.representedObject = ["id": id]; self.reconnectCameraItem(m)
-        }))
+        })) }
 
     @objc func showDeviceManager() { deviceManager.show() }
+
+    /// Restarts only this camera's input. Other cameras, the output and the call keep running; while it comes back
+    /// its tile holds the last good frame (shown as "No fresh frames"), never another person's camera.
 
     @objc func reconnectCameraItem(_ item: NSMenuItem) {
         guard let id = info(item)["id"] as? String, let ch = choices.first(where: { $0.id == id }) else { NSSound.beep(); return }
