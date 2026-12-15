@@ -65,6 +65,8 @@ if [ -f "$ROOT/tablet/host/Package.swift" ]; then
   <string>DexCast Viewer connects to your tablet over your local network so you can see and control its screen.</string>
   <key>NSCameraUsageDescription</key>
   <string>The DexCast Webcam Mixer uses this Mac's camera as one of its inputs and sends the mix to your video calls.</string>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Test Microphone in the Webcam Mixer listens to your microphone only while the test window is open, to show its level and play a short check back to you. Nothing is sent or saved.</string>
   <key>NSBonjourServices</key>
   <array>
     <string>_dexshare._tcp</string>

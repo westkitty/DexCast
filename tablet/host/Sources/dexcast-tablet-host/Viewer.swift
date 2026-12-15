@@ -818,6 +818,16 @@ final class ViewerSession {
     }
 }
 
+/// Q36: mutes while the mouse button is held on it, and unmutes on release (even if released outside).
+final class HoldButton: NSButton {
+    var onHold: ((Bool) -> Void)?
+    override func mouseDown(with event: NSEvent) {
+        onHold?(true)
+        super.mouseDown(with: event)   // tracks until the mouse button goes up
+        onHold?(false)
+    }
+}
+
 /// v4: plays the tablet's PCM16 audio (5 ms packets) through AVAudioEngine with a ~40 ms cushion.
 final class ViewerAudio {
     private let engine = AVAudioEngine()
@@ -825,6 +835,8 @@ final class ViewerAudio {
     private var format: AVAudioFormat?
     private var policy = AudioJitterPolicy()
     private var attached = false
+    /// Q36: silences this Mac's playback only. Recording still gets the tablet's sound.
+    var muted = false { didSet { let m = muted; DispatchQueue.main.async { self.node.volume = m ? 0 : 1 } } }
     /// Guards play/setup/stop. Never taken by AVAudio callbacks.
     private let lock = NSLock()
     /// Guards only queuedMs (taken by buffer-completion callbacks, never while calling AVAudio).
@@ -872,6 +884,7 @@ final class ViewerAudio {
         if !attached { engine.attach(node); attached = true }
         engine.disconnectNodeOutput(node)
         engine.connect(node, to: engine.mainMixerNode, format: fmt)
+        node.volume = muted ? 0 : 1
         do { try engine.start() } catch { Status.log("viewer: audio output failed: \(error)"); format = nil; return false }
         format = fmt
         policy = AudioJitterPolicy()
@@ -1178,6 +1191,9 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     private var controlItem: NSMenuItem?
     // Q42
     private var navButtons: [NSButton] = []
+    private let holdMute = HoldButton(title: "Hold to Mute", target: nil, action: nil)
+    private var muteItem: NSMenuItem?
+    private var latchedMute = false
     // Q40
     private var transfers = TransferQueue()
     private var transferWindow: TransferWindow?
@@ -1335,8 +1351,12 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             b.setAccessibilityLabel(label)
             navButtons.append(b)
         }
+        holdMute.bezelStyle = .rounded; holdMute.controlSize = .small
+        holdMute.toolTip = "Hold to silence the tablet's sound on this Mac; release to hear it again. Recording still keeps the sound."
+        holdMute.setAccessibilityLabel("Hold to mute tablet audio")
+        holdMute.onHold = { [weak self] down in self?.applyMute(held: down) }
         updateModeUI()
-        let stack = NSStackView(views: [light, statsLabel] + navButtons + [modeButton, autoBox, small("Sharper"), slider, small("Faster"), recButton])
+        let stack = NSStackView(views: [light, statsLabel] + navButtons + [modeButton, holdMute, autoBox, small("Sharper"), slider, small("Faster"), recButton])
         stack.orientation = .horizontal
         stack.spacing = 6
         stack.edgeInsets = NSEdgeInsets(top: 0, left: 8, bottom: 0, right: 10)
@@ -1380,6 +1400,14 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     @objc private func pickQuality(_ item: NSMenuItem) {
         if let p = QualityPreset(rawValue: item.representedObject as? String ?? "") { applyQuality(p) }
     }
+
+    private func applyMute(held: Bool) {
+        let m = held || latchedMute
+        session.audio.muted = m
+        holdMute.title = m ? "Muted" : "Hold to Mute"
+        muteItem?.state = latchedMute ? .on : .off
+    }
+    @objc private func toggleMute() { latchedMute.toggle(); applyMute(held: false) }
 
     @objc private func toggleAudio() { session.setAudio(!session.audioOn); DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { self.syncMenuState() } }
 
@@ -1663,6 +1691,8 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         t.addItem(.separator())
         let a = NSMenuItem(title: "Play Tablet Audio", action: #selector(toggleAudio), keyEquivalent: "")
         a.target = self; audioItem = a; t.addItem(a)
+        let mu = NSMenuItem(title: "Mute Tablet Audio on This Mac", action: #selector(toggleMute), keyEquivalent: "u")
+        mu.keyEquivalentModifierMask = [.command, .option]; mu.target = self; muteItem = mu; t.addItem(mu)
         let clipRoot = NSMenuItem(title: "Share Clipboard", action: nil, keyEquivalent: "")
         let cm = NSMenu(title: "Share Clipboard")
         for p in ClipboardPolicy.allCases {

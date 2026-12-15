@@ -2061,6 +2061,8 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         win.addItem(item("Program Monitor (what the call sees)", #selector(toggleProgramMonitor), "p", [.command, .control], target: self))
         win.addItem(item("Inspect Selected Camera", #selector(inspectSelected), "i", [.command, .option], target: self))
         let help = NSMenu(title: "Help")
+        help.addItem(item("Test Microphone…", #selector(testMicrophone), "", [], target: self))
+        help.addItem(.separator())
         help.addItem(item("Save Diagnostic Report…", #selector(saveDiagnostics), "", [], target: self))
         help.addItem(item("Copy Diagnostic Report", #selector(copyDiagnostics), "", [], target: self))
         let hi = NSMenuItem(title: "Help", action: nil, keyEquivalent: ""); hi.submenu = help; bar.addItem(hi)
@@ -3282,6 +3284,8 @@ extension MixerAppDelegate: NSMenuDelegate {
         NSPasteboard.general.setString(diagnosticText(), forType: .string)
         showNotice("Diagnostic report copied. It stays on this Mac unless you paste it somewhere.")
     }
+    @objc func testMicrophone() { AudioTestWindow.shared.show() }
+
     @objc func saveDiagnostics() {
         guard let window = window else { return }
         let p = NSSavePanel()
