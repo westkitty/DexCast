@@ -66,6 +66,25 @@ final class MixerController {
     private var lastGood: [String: (buffer: CVPixelBuffer, time: CFTimeInterval)] = [:]
     var onPreview: ((CVPixelBuffer, Set<String>) -> Void)?
     var onOutput: ((String?, String) -> Void)?                      // device name or nil, error
+    /// Confidence release (Q19): privacy card. While on, the virtual camera gets only a plain neutral card — no
+    /// camera pixels at all — from the next frame (≤ 1/30 s). If the card can't be made, output stops (fails closed).
+    private var privacy = false
+    private lazy var privacyCard: CVPixelBuffer? = MixerSelfTest.solidOrNil(MixGeometry.outputWidth, MixGeometry.outputHeight,
+                                                                           .init(r: 38, g: 40, b: 46))
+    /// C04: what the output is really doing, re-evaluated twice a second on the render queue.
+    private var liveIDs: [String] = []
+    private var liveBRB = false
+    private var lastSentTime: CFTimeInterval?
+    private var lastTruthTime: CFTimeInterval = 0
+    private var lastTruth: OutputTruth?
+    var onTruth: ((OutputTruth, [String: Double]) -> Void)?
+
+    func setPrivacy(_ on: Bool) {
+        q.async {
+            self.privacy = on
+            self.lastTruthTime = 0                                   // report the change at once
+        }
+    }
 
     func start() {
         let t = DispatchSource.makeTimerSource(queue: q)
@@ -112,6 +131,11 @@ final class MixerController {
     func setStudio(_ state: StudioModeState, take: Bool = false) {
         q.async {
             let now = CACurrentMediaTime()
+            self.liveIDs = state.liveScene.visibleSlots().compactMap { slot in
+                state.liveScene.look(slot).hidden ? nil : state.liveScene.slots[slot]
+            }
+            self.liveBRB = state.liveScene.overlays?.brbCard?.enabled == true
+            self.lastTruthTime = 0
             self.engine.setScene(state.liveScene, now: now, take: take)
             if state.enabled {
                 let draftEngine = self.draftEngine ?? MixerEngine()
@@ -141,6 +165,36 @@ final class MixerController {
         }
     }
 
+    private func reportTruth(now: CFTimeInterval) {
+        lastTruthTime = now
+        var i = OutputInputs()
+        i.outputEnabled = outputEnabled
+        i.sinkConnected = sink.isConnected
+        i.sinkError = sink.lastError
+        i.deviceName = sink.deviceName
+        i.privacy = privacy
+        i.breakCard = liveBRB
+        i.liveSources = liveIDs
+        i.needsCameraPermission = liveIDs.contains { $0.hasPrefix("mac-cam:") }
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        case .authorized: i.cameraPermission = .granted
+        case .denied, .restricted: i.cameraPermission = .denied
+        case .notDetermined: i.cameraPermission = .notDetermined
+        @unknown default: i.cameraPermission = .unknown
+        }
+        var ages: [String: Double] = [:]
+        for (id, g) in lastGood { ages[id] = max(0, now - g.time) }
+        i.sourceAges = ages
+        i.lastSentAge = lastSentTime.map { now - $0 }
+        let truth = OutputTruth.evaluate(i)
+        if truth != lastTruth {
+            lastTruth = truth
+            Status.emit(["event": "mixer-truth", "state": truth.state.rawValue, "kind": truth.kind.rawValue, "text": truth.text,
+                         "stale": truth.staleSources, "privacy": privacy])
+        }
+        DispatchQueue.main.async { self.onTruth?(truth, ages) }
+    }
+
     private func tick() {
         let now = CACurrentMediaTime()
         var holding: Set<String> = []
@@ -166,7 +220,16 @@ final class MixerController {
             Status.emit(["event": "mixer-output", "connected": ok, "device": name ?? "", "error": err])
             DispatchQueue.main.async { self.onOutput?(name, err) }
         }
-        if outputEnabled { sink.send(pb) }
+        if outputEnabled {
+            let sentBefore = sink.framesSent
+            if privacy {
+                if let card = privacyCard { sink.send(card) } else if sink.isConnected { sink.disconnect() }   // fail closed
+            } else {
+                sink.send(pb)
+            }
+            if sink.framesSent != sentBefore { lastSentTime = now }
+        }
+        if now - lastTruthTime >= 0.5 { reportTruth(now: now) }
         frameNo += 1
         if frameNo % 2 == 0 {
             let preview: CVPixelBuffer
@@ -245,11 +308,50 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     private let positionButton = NSButton(title: "Position…", target: nil, action: nil)
     private let moreButton = NSButton(title: "More…", target: nil, action: nil)
 
+    /// Q19: privacy card on air. Survives a relaunch (no surprise resume); only an explicit action turns it off.
+    private var privacyOn = UserDefaults.standard.bool(forKey: "mixerPrivacy")
+    private let privacyButton = NSButton(title: "Privacy", target: nil, action: nil)
+    private var privacyItem: NSMenuItem?
+    /// C04: what the call can actually receive right now (fresh frames, stale, paused…).
+    private let truthLabel = NSTextField(wrappingLabelWithString: "Checking the output…")
+    private var lastTruth: OutputTruth?
+    private var lastAges: [String: Double] = [:]
+    private let readinessButton = NSButton(title: "Check readiness", target: nil, action: nil)
+    /// C15: atomic, versioned scene snapshot with the previous good copy kept; UserDefaults stays as a legacy copy.
+    private let sceneStore = SnapshotStore<MixScene>(url: MixerAppDelegate.supportURL("mixer-scene.json"), schema: 1)
+    private let runMarker = RunMarker(url: MixerAppDelegate.supportURL("mixer-running"))
+    private var wasInterrupted = false
+    private let noticeLabel = NSTextField(wrappingLabelWithString: "")
+
+    static func supportURL(_ name: String) -> URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return base.appendingPathComponent("DexCast", isDirectory: true).appendingPathComponent(name)
+    }
+
+    /// The last committed scene: the snapshot file first, then the previous good copy, then the 0.9 UserDefaults copy.
+    private func loadSavedScene() -> MixScene? {
+        let r = sceneStore.load()
+        if let v = r.value {
+            if r.source == .previous { Status.emit(["event": "mixer-scene-recovered", "from": "previous", "moved": r.movedCorrupt?.lastPathComponent ?? ""]) }
+            return v
+        }
+        if let d = UserDefaults.standard.data(forKey: Self.sceneKey), let s = try? JSONDecoder().decode(MixScene.self, from: d) { return s }
+        return nil
+    }
+
+    private func saveScene(_ s: MixScene) {
+        do { try sceneStore.save(s) } catch { Status.emit(["event": "mixer-scene-save-failed", "error": error.localizedDescription]) }
+        if let d = try? JSONEncoder().encode(s) { UserDefaults.standard.set(d, forKey: Self.sceneKey) }   // older builds still read it
+    }
+
     private static let sceneKey = "mixerScene"
     private static let androidKey = "mixerAndroidCameras"
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        if let d = UserDefaults.standard.data(forKey: Self.sceneKey), let s = try? JSONDecoder().decode(MixScene.self, from: d) { scene = s }
+        wasInterrupted = runMarker.wasInterrupted
+        runMarker.started()
+        if let s = loadSavedScene() { scene = s }
         if let p = preset, p.hasPrefix("single:") {
             let name = String(p.dropFirst("single:".count))
             var list = savedAndroid()
@@ -280,7 +382,14 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             self.overlay.holdingSources = holding
         }
         mixer.onOutput = { [weak self] name, err in self?.showOutput(name, err) }
+        mixer.onTruth = { [weak self] truth, ages in self?.showTruth(truth, ages: ages) }
+        mixer.setPrivacy(privacyOn)
         mixer.start()
+        if wasInterrupted {
+            Status.emit(["event": "mixer-recovered-after-interruption"])
+            showNotice("The mixer stopped unexpectedly last time. Your last saved scene is back.")
+        }
+        if privacyOn { showNotice("Privacy is still on from last time. The call sees a plain card until you turn it off.") }
         bridge = try? MixerBridge { [weak self] command in
             guard let self else { return MixerState(available: false) }
             if let command { self.handleMixerCommand(command) }
@@ -309,7 +418,7 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         if presetActive {
             presetActive = false
             scene = MixScene()
-            if let d = UserDefaults.standard.data(forKey: Self.sceneKey), let s = try? JSONDecoder().decode(MixScene.self, from: d) { scene = s }
+            if let s = loadSavedScene() { scene = s }
             if scene.usedSources.isEmpty { defaultScene() }
         }
         NSApp.setActivationPolicy(.regular)
@@ -324,6 +433,7 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         bridge = nil
         mixer.stop()
         browser?.cancel()
+        runMarker.stoppedCleanly()
     }
 
     private func currentMixerState() -> MixerState {
@@ -333,10 +443,15 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             return MixerState.Slot(index: slot, name: name, hidden: scene.look(slot).hidden)
         }
         return MixerState(available: true, layout: scene.layout.rawValue, program: scene.program,
-                          slots: slots, zoomOutput: zoomOutput, preview: studio.enabled)
+                          slots: slots, zoomOutput: zoomOutput, preview: studio.enabled,
+                          privacy: privacyOn, output: lastTruth?.text, outputKind: lastTruth?.kind.rawValue)
     }
 
     private func handleMixerCommand(_ command: MixerCommand) {
+        if command.action == "setPrivacy", let enabled = command.enabled {
+            setPrivacy(enabled)
+            return
+        }
         if command.action == "setZoomOutput", let enabled = command.enabled {
             setZoomOutput(enabled)
             return
@@ -552,11 +667,27 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         }
         goLiveButton.bezelColor = .controlAccentColor
         studioBadge.font = .systemFont(ofSize: 12, weight: .semibold)
-        let studioBar = NSStackView(views: [studioBadge, studioToggle, goLiveButton, discardButton])
+        privacyButton.target = self; privacyButton.action = #selector(togglePrivacy)
+        privacyButton.font = .systemFont(ofSize: 12, weight: .semibold)
+        privacyButton.toolTip = "Hide all cameras from the call at once (⇧⌘P). Shows a plain card."
+        readinessButton.target = self; readinessButton.action = #selector(checkReadiness)
+        readinessButton.font = .systemFont(ofSize: 12)
+        readinessButton.toolTip = "Check permissions, the virtual camera and fresh camera frames"
+        updatePrivacyControls()
+        let studioBar = NSStackView(views: [studioBadge, studioToggle, goLiveButton, discardButton, privacyButton, readinessButton])
         studioBar.spacing = 12
         studioBar.translatesAutoresizingMaskIntoConstraints = false
         container.addSubview(studioBar)
         container.addSubview(receivingLabel)
+        truthLabel.translatesAutoresizingMaskIntoConstraints = false
+        truthLabel.setAccessibilityLabel("Output status")
+        truthLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        noticeLabel.translatesAutoresizingMaskIntoConstraints = false
+        noticeLabel.isHidden = noticeLabel.stringValue.isEmpty
+        noticeLabel.addGestureRecognizer(NSClickGestureRecognizer(target: self, action: #selector(dismissNotice)))
+        noticeLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        container.addSubview(truthLabel)
+        container.addSubview(noticeLabel)
         container.addSubview(preview)
         container.addSubview(sourcesLabel)
         container.addSubview(scroll)
@@ -570,7 +701,13 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             receivingLabel.topAnchor.constraint(equalTo: container.topAnchor, constant: 8),
             receivingLabel.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 14),
             receivingLabel.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor, constant: -14),
-            studioBar.topAnchor.constraint(equalTo: receivingLabel.bottomAnchor, constant: 6),
+            truthLabel.topAnchor.constraint(equalTo: receivingLabel.bottomAnchor, constant: 3),
+            truthLabel.leadingAnchor.constraint(equalTo: receivingLabel.leadingAnchor),
+            truthLabel.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor, constant: -14),
+            noticeLabel.topAnchor.constraint(equalTo: truthLabel.bottomAnchor, constant: 3),
+            noticeLabel.leadingAnchor.constraint(equalTo: receivingLabel.leadingAnchor),
+            noticeLabel.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor, constant: -14),
+            studioBar.topAnchor.constraint(equalTo: noticeLabel.bottomAnchor, constant: 6),
             studioBar.leadingAnchor.constraint(equalTo: receivingLabel.leadingAnchor),
             studioBar.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor, constant: -14),
             preview.topAnchor.constraint(equalTo: studioBar.bottomAnchor, constant: 6),
@@ -589,6 +726,106 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         fitWindowToScreen(first: true)
         window.makeKeyAndOrderFront(nil)
     }
+
+    // MARK: Confidence release — privacy, output truth, readiness, notices (Q19, Q20, C04, C13, C15)
+
+    @objc private func togglePrivacy() { setPrivacy(!privacyOn) }
+
+    /// Acts on the live output at once, in or out of Studio Mode (privacy never waits for Go Live).
+    private func setPrivacy(_ on: Bool) {
+        guard UIGuard.check("setPrivacy") else { return }
+        privacyOn = on
+        UserDefaults.standard.set(on, forKey: "mixerPrivacy")
+        mixer.setPrivacy(on)
+        overlay.cancelGesture()
+        updatePrivacyControls()
+        Status.emit(["event": "mixer-privacy", "on": on])
+        let text = on ? "Privacy on. The call sees a plain card. Audio isn't sent by the mixer; mute your call app's microphone too."
+                      : "Privacy off. Cameras are back on air."
+        NSAccessibility.post(element: privacyButton, notification: .announcementRequested,
+                             userInfo: [.announcement: text, .priority: NSAccessibilityPriorityLevel.high.rawValue])
+        if on { showNotice(text) } else { noticeLabel.isHidden = true }
+    }
+
+    private func updatePrivacyControls() {
+        privacyButton.title = privacyOn ? "Privacy on — click to show cameras" : "Privacy"
+        privacyButton.state = privacyOn ? .on : .off
+        privacyButton.contentTintColor = privacyOn ? .white : nil
+        privacyButton.bezelColor = privacyOn ? .systemRed : nil
+        privacyButton.setAccessibilityLabel(privacyOn ? "Privacy is on. Show cameras" : "Privacy: hide all cameras")
+        privacyItem?.state = privacyOn ? .on : .off
+    }
+
+    private func showTruth(_ truth: OutputTruth, ages: [String: Double]) {
+        lastAges = ages
+        guard truth != lastTruth else { return }
+        lastTruth = truth
+        let (symbol, color): (String, NSColor) = {
+            switch truth.kind {
+            case .live: return ("checkmark.circle.fill", .systemGreen)
+            case .waiting: return ("clock.fill", .systemYellow)
+            case .paused: return ("pause.circle.fill", .systemOrange)
+            case .problem: return ("exclamationmark.triangle.fill", .systemOrange)
+            case .off: return ("stop.circle.fill", .secondaryLabelColor)
+            }
+        }()
+        let label = truth.staleSources.reduce(truth.text) { text, id in
+            text.replacingOccurrences(of: id, with: sourceTitle(id, choices.first { $0.id == id }?.label ?? id))
+        }
+        truthLabel.attributedStringValue = Symbols.line(symbol, color, label, font: .systemFont(ofSize: 13, weight: .semibold))
+        truthLabel.setAccessibilityValue(label)
+    }
+
+    /// Q20 / C13: only what is unresolved, each with its next step. Unknown is shown as unknown, never as ready.
+    @objc private func checkReadiness() {
+        guard let window = window else { return }
+        var i = ReadinessInputs()
+        let live = studio.liveScene
+        let ids = live.visibleSlots().compactMap { live.look($0).hidden ? nil : live.slots[$0] }
+        i.needsCamera = ids.contains { $0.hasPrefix("mac-cam:") }
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        case .authorized: i.cameraPermission = .granted
+        case .denied, .restricted: i.cameraPermission = .denied
+        case .notDetermined: i.cameraPermission = .notDetermined
+        @unknown default: i.cameraPermission = .unknown
+        }
+        i.virtualCameraNames = VirtualCameraSink.deviceNames()
+        i.outputEnabled = zoomOutput
+        i.sinkConnected = mixer.sink.isConnected
+        i.privacy = privacyOn
+        i.sceneName = receiving()
+        i.sources = ids.map { id in .init(id: id, label: sourceTitle(id, choices.first { $0.id == id }?.label ?? id), age: lastAges[id]) }
+        let items = Readiness.evaluate(i)
+        let open = Readiness.unresolved(items)
+        Status.emit(["event": "mixer-readiness", "ready": open.isEmpty, "open": open.map(\.id)])
+        let alert = NSAlert()
+        if open.isEmpty {
+            alert.messageText = "Ready"
+            alert.informativeText = "Fresh frames are going to the virtual camera.\nPick it as the camera in your call."
+        } else {
+            alert.messageText = open.count == 1 ? "1 thing to fix" : "\(open.count) things to fix"
+            alert.informativeText = open.map { item in
+                "• \(item.title): \(item.detail)" + (item.fix.map { "\n   \($0)" } ?? "")
+            }.joined(separator: "\n")
+            if open.contains(where: { $0.id == "camera-permission" }) { alert.addButton(withTitle: "Open Camera Settings") }
+        }
+        alert.addButton(withTitle: "OK")
+        alert.beginSheetModal(for: window) { response in
+            if response == .alertFirstButtonReturn, open.contains(where: { $0.id == "camera-permission" }),
+               let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera") {
+                NSWorkspace.shared.open(url)
+            }
+        }
+    }
+
+    /// One inline, dismissible notice (no modal alerts during a call).
+    private func showNotice(_ text: String) {
+        noticeLabel.attributedStringValue = Symbols.line("info.circle.fill", .controlAccentColor, text, font: .systemFont(ofSize: 12, weight: .medium))
+        noticeLabel.isHidden = false
+        noticeLabel.toolTip = "Click to dismiss"
+    }
+
+    @objc private func dismissNotice() { noticeLabel.isHidden = true }
 
     // MARK: Confidence release — undo, nudge, tile toolbar, exact position (Q03–Q08)
 
@@ -935,7 +1172,7 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         mixer.setStudio(studio, take: take)
         for id in Array(mixer.sources.keys) where !needed.contains(id) { mixer.drop(id) }
         syncControls()
-        if save, !presetActive, let d = try? JSONEncoder().encode(studio.liveScene) { UserDefaults.standard.set(d, forKey: Self.sceneKey) }
+        if save, !presetActive { saveScene(studio.liveScene) }
         let live = studio.liveScene
         Status.emit(["event": "mixer-scene", "layout": live.layout.rawValue, "program": live.program])
         Status.emit(["event": "mixer-receiving", "text": receiving(), "preset": presetActive,
@@ -1401,7 +1638,13 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         let brb = item("Be Right Back", #selector(toggleBRB), "b", [.command, .option], target: self)
         brb.toolTip = "Cover or restore the live picture while cameras stay connected"
         brbItem = brb
+        let privacy = item("Privacy (hide all cameras)", #selector(togglePrivacy), "p", [.command, .shift], target: self)
+        privacy.toolTip = "The call sees a plain card until you turn this off"
+        privacyItem = privacy
         top("Studio", [
+            privacy,
+            item("Check Readiness…", #selector(checkReadiness), "r", [.command, .shift], target: self),
+            .separator(),
             item("Studio Mode", #selector(toggleStudio), "s", [.command, .shift], target: self),
             item("Go Live", #selector(goLive), "\r", [.command, .shift], target: self),
             item("Discard Draft", #selector(discardDraft), target: self),
@@ -2233,6 +2476,29 @@ final class GripAccessibilityElement: NSAccessibilityElement {
 /// (Annex B → ViewerDecoder → VideoToolbox → pixels) and output discovery. No camera or window needed.
 enum MixerSelfTest {
     struct RGB { let r: Int, g: Int, b: Int }
+
+    /// A plain colour frame, or nil if the buffer can't be made (the privacy card fails closed on nil).
+    static func solidOrNil(_ w: Int, _ h: Int, _ c: RGB) -> CVPixelBuffer? {
+        var pb: CVPixelBuffer?
+        let attrs: [CFString: Any] = [kCVPixelBufferIOSurfacePropertiesKey: [CFString: Any]() as CFDictionary]
+        guard CVPixelBufferCreate(kCFAllocatorDefault, w, h, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &pb) == kCVReturnSuccess,
+              let p = pb else { return nil }
+        return solidFill(p, w, h, c)
+    }
+
+    static func solidFill(_ p: CVPixelBuffer, _ w: Int, _ h: Int, _ c: RGB) -> CVPixelBuffer {
+        CVPixelBufferLockBaseAddress(p, [])
+        let base = CVPixelBufferGetBaseAddress(p)!.assumingMemoryBound(to: UInt8.self)
+        let stride = CVPixelBufferGetBytesPerRow(p)
+        for y in 0..<h {
+            let row = base + y * stride
+            for x in 0..<w {
+                row[x * 4] = UInt8(c.b); row[x * 4 + 1] = UInt8(c.g); row[x * 4 + 2] = UInt8(c.r); row[x * 4 + 3] = 255
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(p, [])
+        return p
+    }
 
     static func solid(_ w: Int, _ h: Int, _ c: RGB) -> CVPixelBuffer {
         var pb: CVPixelBuffer?

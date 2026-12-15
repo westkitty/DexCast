@@ -17,15 +17,23 @@ public struct MixerState: Codable, Equatable {
     public var slots: [Slot]?
     public var zoomOutput: Bool?
     public var preview: Bool?
+    /// Confidence release: privacy card on air (Q19), and the output truth (C04) for remote displays.
+    public var privacy: Bool?
+    public var output: String?
+    public var outputKind: String?
 
     public init(available: Bool? = nil, layout: String? = nil, program: Int? = nil,
-                slots: [Slot]? = nil, zoomOutput: Bool? = nil, preview: Bool? = nil) {
+                slots: [Slot]? = nil, zoomOutput: Bool? = nil, preview: Bool? = nil,
+                privacy: Bool? = nil, output: String? = nil, outputKind: String? = nil) {
         self.available = available
         self.layout = layout
         self.program = program
         self.slots = slots
         self.zoomOutput = zoomOutput
         self.preview = preview
+        self.privacy = privacy
+        self.output = output
+        self.outputKind = outputKind
     }
 }
 
@@ -47,7 +55,7 @@ public struct MixerCommand: Codable, Equatable {
         switch action {
         case "setLayout": return layout.flatMap(MixLayout.init(rawValue:)) != nil
         case "makeMain", "toggleHide": return slot.map { (0..<MixScene.slotCount).contains($0) } ?? false
-        case "setZoomOutput": return enabled != nil
+        case "setZoomOutput", "setPrivacy": return enabled != nil
         default: return false
         }
     }

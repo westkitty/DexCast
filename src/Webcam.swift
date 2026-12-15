@@ -18,6 +18,13 @@ final class WebcamMixerController: ObservableObject {
     @Published var lastError = ""
     /// Plain words for what Zoom gets, e.g. "Picture-in-picture — SM-G996U, SM-X910".
     @Published var receiving = ""
+    /// Confidence release (C04): the mixer's own verdict (state + kind), not a guess from the process launching.
+    @Published var outputState = "stopped"
+    @Published var outputKind = "off"
+    @Published var privacyOn = false
+    /// C09: one lifecycle for the mixer process (duplicate starts refused, late events ignored, bounded start).
+    private(set) var lifecycle = SessionLifecycle(startTimeout: 20)
+    private var processGeneration = 0
     private var usedNow: [String]?
     private var process: Process?
     private var processMode: String?
@@ -84,6 +91,10 @@ final class WebcamMixerController: ObservableObject {
     func stopAll() { setMode("off") }
 
     func reconcile() {
+        if lifecycle.checkTimeout(now: Date().timeIntervalSince1970) {
+            lastError = "The mixer didn't report a picture within 20 seconds. It will try again."
+            process?.terminate()
+        }
         if mode == "off" {
             process?.terminate()
             if process == nil { output = "Off: DexCast isn't sending a camera"; receiving = "" }
@@ -98,7 +109,8 @@ final class WebcamMixerController: ObservableObject {
     }
 
     private func launch(window: Bool) {
-        guard process == nil else { return }
+        guard process == nil, let generation = lifecycle.requestStart(now: Date().timeIntervalSince1970) else { return }
+        processGeneration = generation
         guard let app = TabletMirrorController.shared.viewerAppPath else {
             lastError = "The mixer isn't in this copy of DexCast. Install the CI-built DexCast.app."
             return
@@ -127,6 +139,8 @@ final class WebcamMixerController: ObservableObject {
             DispatchQueue.main.async {
                 out.fileHandleForReading.readabilityHandler = nil
                 guard let self = self, self.process === proc else { return }
+                if let stop = self.lifecycle.requestStop() { self.lifecycle.confirmStopped(generation: stop) }
+                self.outputState = "stopped"; self.outputKind = "off"
                 self.process = nil
                 self.processMode = nil
                 self.running = false
@@ -148,6 +162,7 @@ final class WebcamMixerController: ObservableObject {
             lastError = ""
             output = "Starting…"
         } catch {
+            lifecycle.fail(generation: generation, error.localizedDescription)
             lastError = "Couldn't open the mixer: \(error.localizedDescription)"
             retryAfter = Date().addingTimeInterval(10)
         }
@@ -160,11 +175,21 @@ final class WebcamMixerController: ObservableObject {
             switch o["event"] as? String {
             case "mixer-output":
                 let ok = o["connected"] as? Bool ?? false
-                outputReady = ok
                 needsSetup = !ok && (o["error"] as? String) == "no-virtual-camera"
-                output = ok ? "Ready: choose “\(o["device"] as? String ?? "")” as the camera in your call"
+                // Connected is not live: "Ready" waits for the mixer-truth event (fresh frames actually going out).
+                outputReady = false
+                output = ok ? "Connected to “\(o["device"] as? String ?? "")”. Checking for fresh frames…"
                             : (needsSetup ? "No virtual camera yet (one-time setup below)"
                                : (o["error"] as? String ?? "error").replacingOccurrences(of: "busy: ", with: ""))
+            case "mixer-truth":
+                let state = o["state"] as? String ?? "stopped"
+                outputState = state
+                outputKind = o["kind"] as? String ?? "off"
+                privacyOn = o["privacy"] as? Bool ?? false
+                outputReady = state == OutputState.sendingFresh.rawValue
+                needsSetup = state == OutputState.noVirtualCamera.rawValue
+                if let text = o["text"] as? String { output = text }
+                lifecycle.confirmRunning(generation: processGeneration)
             case "mixer-receiving":
                 receiving = o["text"] as? String ?? ""
                 usedNow = (o["activeSources"] ?? o["sources"]) as? [String]
