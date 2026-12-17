@@ -981,20 +981,45 @@ final class TabletViewers: ObservableObject {
     }
 
     init() {
-        migrate()
-        refresh()
-        DispatchQueue.main.async { self.browse() }
+        // Startup-crash fix (0.9.1): init must not run migrate()/refresh() itself. migrate() waits for the
+        // `DexCastViewer devices` helper with waitUntilExit(), which spins the main run loop; SwiftUI can then
+        // build CommandBar while `static let shared` is still initializing, and CommandBar's
+        // `@ObservedObject var devices = TabletViewers.shared` re-enters the once-token
+        // ("BUG IN CLIENT OF LIBDISPATCH: trying to lock recursively", SIGTRAP at launch).
+        // Everything below runs only after initialization has finished.
+        DispatchQueue.main.async { [weak self] in self?.startUp() }
+    }
+
+    private var startedUp = false
+
+    private func startUp() {
+        guard !startedUp else { return }
+        startedUp = true
+        migrateInBackground { [weak self] in
+            guard let self else { return }
+            self.refresh()
+            self.browse()
+        }
+    }
+
+    /// Views ask for the device list; if startup has not run yet it is queued, never done inline.
+    private func ensureStarted() {
+        if !startedUp { DispatchQueue.main.async { [weak self] in self?.startUp() } }
     }
 
     /// Old single-device files -> per-device files, once (the helper owns that logic; nothing deleted).
-    private func migrate() {
-        guard let app = TabletMirrorController.shared.viewerAppPath else { return }
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: app + "/Contents/MacOS/DexCastViewer")
-        p.arguments = ["devices"]
-        p.standardOutput = FileHandle.nullDevice
-        p.standardError = FileHandle.nullDevice
-        do { try p.run(); p.waitUntilExit() } catch {}
+    /// Runs the helper off the main thread and calls `done` on the main queue, so the UI never blocks or re-enters.
+    private func migrateInBackground(done: @escaping () -> Void) {
+        guard let app = TabletMirrorController.shared.viewerAppPath else { done(); return }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: app + "/Contents/MacOS/DexCastViewer")
+            p.arguments = ["devices"]
+            p.standardOutput = FileHandle.nullDevice
+            p.standardError = FileHandle.nullDevice
+            do { try p.run(); p.waitUntilExit() } catch {}
+            DispatchQueue.main.async { done() }
+        }
     }
 
     func refresh() {
@@ -1015,7 +1040,10 @@ final class TabletViewers: ObservableObject {
         return c
     }
 
-    var current: TabletViewerController { controller(selected) }
+    var current: TabletViewerController {
+        ensureStarted()
+        return controller(selected)
+    }
 
     /// v8.3.2: models of the devices open in a View window right now.
     var viewingModels: [String] { controllers.filter { $0.value.running }.map { $0.key } }
