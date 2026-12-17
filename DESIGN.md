@@ -69,3 +69,6 @@ Disabled controls: Corner only for PiP; Flip diagonal only for Diagonal; empty s
 - Camera ready/off, active sharing, pairing, and reconnecting are represented separately. Stop controls stay next to their own activity. Updating session status must not recreate the action buttons.
 - The mixer deck shows the Mac's reported output while collapsed as well as expanded; draft, privacy, pause, and recording are text states. A command acknowledgment is separate from output status. A timeout says the Mac did not confirm, not that output changed. The Mac remains the source of truth.
 - Remote setup separates discovery and connection from the touchpad surface. It does not change pairing, permissions, or capture protocols.
+- Every Android screen uses the same Studio buttons (BigUi.studioAction): primary actions in the accent outline, Stop/Turn off in the red outline, secondary actions plain. No screen keeps its own button style.
+- Notifications use the launcher's words (StudioPresentation): "Viewing", "Connecting to", "Pairing with", "Lost connection to", "Casting screen to", and the Stop actions are "Stop casting", "Stop viewing", "Stop camera". A lost connection (retries exhausted) is never shown as "Reconnecting".
+- A live camera keeps its red cue everywhere (Camera screen, launcher card, notification).

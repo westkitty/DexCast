@@ -4,7 +4,7 @@ package com.westkitty.dexcast.tablet
 internal object StudioPresentation {
     fun twoColumns(widthDp: Int, fontScale: Float) = widthDp >= 680 && fontScale <= 1.25f
 
-    enum class Watch { OFF, PAIRING, CONNECTING, VIEWING, RECONNECTING }
+    enum class Watch { OFF, PAIRING, CONNECTING, VIEWING, RECONNECTING, LOST }
 
     fun casting(sharing: Boolean, camera: Boolean, live: Boolean, destination: String?): String {
         val name = destination?.trim()?.takeIf { it.isNotEmpty() }
@@ -25,8 +25,25 @@ internal object StudioPresentation {
             Watch.CONNECTING -> "Connecting to $name"
             Watch.VIEWING -> "Viewing $name"
             Watch.RECONNECTING -> "Reconnecting to $name"
+            Watch.LOST -> "Lost connection to $name"
         }
     }
+
+    /** Title and detail for the receive notification; same words as the launcher's Current activity card. */
+    fun viewingNotice(state: Watch, source: String?): Pair<String, String> = when (state) {
+        Watch.OFF -> "DexCast is ready to receive" to "Your phone or tablet can cast here"
+        Watch.PAIRING -> viewing(state, source) to "Tap to type the code"
+        Watch.CONNECTING, Watch.VIEWING, Watch.RECONNECTING -> viewing(state, source) to "Tap to open"
+        Watch.LOST -> viewing(state, source) to "Tap to reconnect"
+    }
+
+    /** Title for the screen-sharing notification. Never claims a viewer it doesn't know about. */
+    fun castingNotice(viewer: String?): String =
+        viewer?.trim()?.takeIf { it.isNotEmpty() }?.let { "Casting screen to $it" } ?: "Casting this screen"
+
+    const val STOP_CASTING = "Stop casting"
+    const val STOP_VIEWING = "Stop viewing"
+    const val STOP_CAMERA = "Stop camera"
 
     fun output(privacy: Boolean?, enabled: Boolean?, preview: Boolean, reported: String?, recording: Boolean?): String {
         val destination = when {

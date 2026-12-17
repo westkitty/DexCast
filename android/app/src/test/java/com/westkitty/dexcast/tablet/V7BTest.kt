@@ -273,8 +273,10 @@ class RemoteLoopbackTest {
             val c = RemoteClient(loop.hostAddress!!, srv.boundPort, "SM-G996U", "abcdef0123", "246810", null, ph).apply { start() }
             assertTrue(ph.welcome.await(5, TimeUnit.SECONDS))
             assertEquals("SM-X910", ph.target)
-            assertNotNull(ph.token); assertEquals(ph.token, tab.token)
+            // The server's callbacks run on its own thread and onConnected comes after onTrusted, so wait for it
+            // before reading the server-side token instead of racing the welcome.
             assertEquals("SM-G996U", tab.connected.poll(3, TimeUnit.SECONDS))
+            assertNotNull(ph.token); assertEquals(ph.token, tab.token)
             c.send(RemoteControl.pad(4.0, -3.0))
             c.send(RemoteControl.click("left"))
             c.send(RemoteControl.wheel(0.0, 0.2))

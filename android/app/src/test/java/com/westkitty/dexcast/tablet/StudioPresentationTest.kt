@@ -22,6 +22,18 @@ class StudioPresentationTest {
         assertEquals("Pairing with Air", StudioPresentation.viewing(StudioPresentation.Watch.PAIRING, "Air"))
         assertEquals("Reconnecting to Air", StudioPresentation.viewing(StudioPresentation.Watch.RECONNECTING, "Air"))
         assertEquals("Viewing Air", StudioPresentation.viewing(StudioPresentation.Watch.VIEWING, "Air"))
+        assertEquals("Lost connection to Air", StudioPresentation.viewing(StudioPresentation.Watch.LOST, "Air"))
+    }
+
+    @Test fun notificationsUseTheLauncherWords() {
+        for (w in StudioPresentation.Watch.values()) if (w != StudioPresentation.Watch.OFF)
+            assertEquals(StudioPresentation.viewing(w, "Air"), StudioPresentation.viewingNotice(w, "Air").first)
+        assertEquals("Tap to reconnect", StudioPresentation.viewingNotice(StudioPresentation.Watch.LOST, "Air").second)
+        assertEquals("Tap to type the code", StudioPresentation.viewingNotice(StudioPresentation.Watch.PAIRING, null).second)
+        assertEquals("DexCast is ready to receive", StudioPresentation.viewingNotice(StudioPresentation.Watch.OFF, null).first)
+        assertEquals("Casting screen to Air", StudioPresentation.castingNotice(" Air "))
+        assertEquals("Casting this screen", StudioPresentation.castingNotice(null))
+        assertEquals("Casting this screen", StudioPresentation.castingNotice("  "))
     }
 
     @Test fun outputIsIndependentOfDraftOrRecordingState() {

@@ -131,24 +131,28 @@ class PeerReceiverService : Service() {
         val open = PendingIntent.getActivity(this, 12, Intent(this, PeerActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP), PendingIntent.FLAG_IMMUTABLE)
         val s = PeerReceiver.state
-        val who = PeerReceiver.source?.name ?: "the other device"
         val b = Notification.Builder(this, CH_READY)
             .setSmallIcon(android.R.drawable.ic_menu_view)
             .setOngoing(true)
             .setContentIntent(open)
+        val watch = when (s) {
+            PeerReceiver.State.IDLE -> StudioPresentation.Watch.OFF
+            PeerReceiver.State.NEED_CODE -> StudioPresentation.Watch.PAIRING
+            PeerReceiver.State.CONNECTING -> StudioPresentation.Watch.CONNECTING
+            PeerReceiver.State.VIEWING -> StudioPresentation.Watch.VIEWING
+            PeerReceiver.State.LOST -> StudioPresentation.Watch.LOST
+        }
+        // Same words as the launcher's Current activity card.
+        val (title, detail) = StudioPresentation.viewingNotice(watch, PeerReceiver.source?.name)
+        b.setContentTitle(title).setContentText(detail)
+        val stop = Notification.Action.Builder(null, StudioPresentation.STOP_VIEWING, service(ACTION_STOP_SESSION, 13)).build()
         when (s) {
-            PeerReceiver.State.VIEWING -> b.setContentTitle("Showing $who").setContentText("Tap to see it")
-                .addAction(Notification.Action.Builder(null, "Stop", service(ACTION_STOP_SESSION, 13)).build())
+            PeerReceiver.State.VIEWING -> b.addAction(stop)
                 .addAction(PeerExtras.sendClipboardAction(this))   // v7 B extras over the same peer link
-            PeerReceiver.State.CONNECTING -> b.setContentTitle("Connecting to $who…")
-                .addAction(Notification.Action.Builder(null, "Stop", service(ACTION_STOP_SESSION, 13)).build())
-            PeerReceiver.State.NEED_CODE -> b.setContentTitle("$who wants to cast").setContentText("Tap to type the code")
-            PeerReceiver.State.LOST -> b.setContentTitle("Lost $who").setContentText("Tap to reconnect")
-                .addAction(Notification.Action.Builder(null, "Stop", service(ACTION_STOP_SESSION, 13)).build())
-            PeerReceiver.State.IDLE -> {
-                b.setContentTitle("DexCast is ready to receive").setContentText("Your phone or tablet can cast here")
+            PeerReceiver.State.CONNECTING, PeerReceiver.State.LOST -> b.addAction(stop)
+            PeerReceiver.State.NEED_CODE -> {}
+            PeerReceiver.State.IDLE ->
                 if (alwaysReady(this)) b.addAction(Notification.Action.Builder(null, "Turn off", service(ACTION_TURN_OFF, 14)).build())
-            }
         }
         return b.build()
     }

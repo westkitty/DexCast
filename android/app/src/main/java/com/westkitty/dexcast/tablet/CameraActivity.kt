@@ -73,12 +73,12 @@ class CameraActivity : Activity() {
         if (key == lastKey) return
         lastKey = key
         form.removeAllViews()
-        form.addView(ui.title("Camera"))
+        form.addView(ui.title("Use as a webcam").apply { isAccessibilityHeading = true })
         when {
             camOn -> renderOn()
             ShareService.running -> {
                 form.addView(ui.label("This screen is being shared right now. Stop that first to use the camera.", 22f, BigUi.NOTE))
-                form.addView(ui.bigButton("■ Stop screen sharing", BigUi.DANGER) { stopShare() }, ui.full())
+                form.addView(ui.bigButton(StudioPresentation.STOP_CASTING, BigUi.DANGER) { stopShare() }, ui.full())
             }
             else -> renderOff()
         }
@@ -100,7 +100,7 @@ class CameraActivity : Activity() {
         // The indicator: big, red, impossible to miss.
         val which = CameraPlan.label(ShareService.cameraFacing.ifEmpty { CameraPlan.BACK })
         if (ShareService.cameraLive)
-            form.addView(ui.label("● CAMERA ON — $which", 30f, Color.rgb(255, 90, 90)).apply { typeface = Typeface.DEFAULT_BOLD })
+            form.addView(ui.label("● CAMERA ON — $which", 30f, BigUi.LIVE).apply { typeface = Typeface.DEFAULT_BOLD })
         else
             form.addView(ui.label("○ Camera ready (off) — $which", 30f, BigUi.SOFT).apply { typeface = Typeface.DEFAULT_BOLD })
         val who = ShareService.peerViewer ?: ShareService.viewerName
@@ -110,7 +110,7 @@ class CameraActivity : Activity() {
             form.addView(ui.label("First time on the Mac? Type this code in the Webcam Mixer:", 20f, BigUi.SOFT))
             form.addView(ui.label(ShareService.pairCode, 64f, BigUi.CODE_COLOR).apply { typeface = Typeface.MONOSPACE })
         }
-        form.addView(ui.bigButton("■ Stop camera", BigUi.DANGER) { stopShare() }, ui.full())
+        form.addView(ui.bigButton(StudioPresentation.STOP_CAMERA, BigUi.DANGER) { stopShare() }, ui.full())
         form.addView(ui.smallButton("Flip camera (front ↔ back)") {
             startService(Intent(this, ShareService::class.java).setAction(ShareService.ACTION_FLIP_CAMERA))
             main.postDelayed({ render() }, 500)

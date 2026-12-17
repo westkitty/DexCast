@@ -157,7 +157,7 @@ class RemoteActivity : Activity() {
 
     private fun renderCode() {
         val t = target ?: return show(Screen.HOME)
-        form.addView(ui.title("Type the code for ${t.name}"))
+        form.addView(ui.title("Type the code for ${t.name}").apply { isAccessibilityHeading = true })
         form.addView(ui.label(codeNote.ifEmpty {
             if (t.isMac) "It's the 6-digit code DexCast shows on the Mac for Cast to Tablet. You only do this once."
             else "It's on ${t.name}: Remote → Let a phone control this tablet. You only do this once."

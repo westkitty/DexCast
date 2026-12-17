@@ -13,7 +13,7 @@ import android.widget.ScrollView
 
 /**
  * v7.2: the one DexCast icon. Pick what to do here (it used to be three separate launcher icons).
- * When something is running, the first button stops it.
+ * The Current activity card on top says what is running, with its own Stop button next to it.
  */
 class HomeActivity : Activity() {
     private val ui by lazy { BigUi(this) }
@@ -52,8 +52,8 @@ class HomeActivity : Activity() {
         activity.addView(ui.label("Current activity", 20f).apply { isAccessibilityHeading = true })
         casting = ui.label("", 18f, BigUi.STUDIO_MUTED).apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
         viewing = ui.label("", 18f, BigUi.STUDIO_MUTED).apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
-        stopShare = ui.studioAction("Stop casting") { act(HomeMenu.Action.STOP_SHARING) }
-        stopWatch = ui.studioAction("Stop viewing") { act(HomeMenu.Action.STOP_WATCHING) }
+        stopShare = ui.studioAction(StudioPresentation.STOP_CASTING, danger = true) { act(HomeMenu.Action.STOP_SHARING) }
+        stopWatch = ui.studioAction(StudioPresentation.STOP_VIEWING, danger = true) { act(HomeMenu.Action.STOP_WATCHING) }
         activity.addView(casting)
         activity.addView(stopShare, ui.full())
         activity.addView(viewing)
@@ -98,10 +98,12 @@ class HomeActivity : Activity() {
                 PeerReceiver.State.NEED_CODE -> StudioPresentation.Watch.PAIRING
                 PeerReceiver.State.CONNECTING -> StudioPresentation.Watch.CONNECTING
                 PeerReceiver.State.VIEWING -> StudioPresentation.Watch.VIEWING
-                PeerReceiver.State.LOST -> StudioPresentation.Watch.RECONNECTING
+                PeerReceiver.State.LOST -> StudioPresentation.Watch.LOST
             }, source,
         )
         if (casting.text.toString() != shareLabel) casting.text = shareLabel
+        // Same privacy cue as the Camera screen: a live camera is never shown in muted grey.
+        casting.setTextColor(if (sharing && camera && liveCamera) BigUi.LIVE else BigUi.STUDIO_MUTED)
         if (viewing.text.toString() != watchLabel) viewing.text = watchLabel
         stopShare.visibility = if (sharing) View.VISIBLE else View.GONE
         stopWatch.visibility = if (PeerReceiver.active) View.VISIBLE else View.GONE

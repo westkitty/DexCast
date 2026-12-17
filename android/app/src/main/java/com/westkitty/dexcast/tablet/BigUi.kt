@@ -23,24 +23,18 @@ class BigUi(private val c: Context) {
         text = t; setTextSize(TypedValue.COMPLEX_UNIT_SP, sp); setTextColor(color); setPadding(0, dp(8), 0, dp(8))
         setLineSpacing(0f, 1.25f); letterSpacing = 0.02f
     }
-    fun bigButton(t: String, color: Int = ACCENT, onClick: () -> Unit) = Button(c).apply {
-        text = t; isAllCaps = false; setTextColor(Color.WHITE); setTextSize(TypedValue.COMPLEX_UNIT_SP, 26f)
-        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-        background = rounded(color); minHeight = dp(96); setPadding(dp(20), dp(16), dp(20), dp(16))
-        setOnClickListener { onClick() }
-    }
-    fun smallButton(t: String, onClick: () -> Unit) = Button(c).apply {
-        text = t; isAllCaps = false; setTextColor(Color.WHITE); setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
-        background = rounded(BUTTON); minHeight = dp(64); setPadding(dp(16), dp(8), dp(16), dp(8))
-        setOnClickListener { onClick() }
-    }
+    /** A screen's main action, in the same Studio style as the launcher. DANGER means a Stop / Turn off action. */
+    fun bigButton(t: String, color: Int = ACCENT, onClick: () -> Unit) =
+        studioAction(t, primary = color != DANGER, danger = color == DANGER, onClick = onClick)
+    /** A secondary action in the same Studio style. */
+    fun smallButton(t: String, onClick: () -> Unit) = studioAction(t, onClick = onClick)
     fun studioSurface(color: Int = STUDIO_SURFACE, stroke: Int = STUDIO_LINE) = GradientDrawable().apply {
         cornerRadius = dp(12).toFloat()
         setColor(color)
         setStroke(dp(1), stroke)
     }
 
-    fun studioAction(title: String, detail: String = "", primary: Boolean = false, onClick: () -> Unit) = Button(c).apply {
+    fun studioAction(title: String, detail: String = "", primary: Boolean = false, danger: Boolean = false, onClick: () -> Unit) = Button(c).apply {
         text = if (detail.isBlank()) title else "$title\n$detail"
         if (detail.isNotBlank()) {
             val span = android.text.SpannableString(text)
@@ -54,12 +48,16 @@ class BigUi(private val c: Context) {
         setTextColor(Color.WHITE)
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
         letterSpacing = 0f
-        minimumHeight = dp(if (detail.isBlank()) 48 else 84)
+        minimumHeight = dp(if (detail.isBlank()) 56 else 84)
         minHeight = minimumHeight
         setPadding(dp(14), dp(12), dp(14), dp(12))
         background = RippleDrawable(
             ColorStateList.valueOf(0x2AFFFFFF),
-            studioSurface(if (primary) STUDIO_ACCENT_SURFACE else STUDIO_SURFACE, if (primary) STUDIO_ACCENT else STUDIO_LINE),
+            when {
+                danger -> studioSurface(STUDIO_DANGER_SURFACE, STUDIO_DANGER)
+                primary -> studioSurface(STUDIO_ACCENT_SURFACE, STUDIO_ACCENT)
+                else -> studioSurface()
+            },
             null,
         )
         setOnClickListener { onClick() }
@@ -89,6 +87,10 @@ class BigUi(private val c: Context) {
         val STUDIO_ACCENT = Color.rgb(135, 178, 255)
         val STUDIO_ACCENT_SURFACE = Color.rgb(36, 57, 88)
         val STUDIO_MUTED = Color.rgb(205, 217, 235)
+        val STUDIO_DANGER = Color.rgb(255, 120, 120)
+        val STUDIO_DANGER_SURFACE = Color.rgb(74, 30, 36)
+        /** Live-camera indicator colour (Camera screen and launcher card). */
+        val LIVE = Color.rgb(255, 90, 90)
         val BG = Color.rgb(16, 18, 24)
         val ACCENT = Color.rgb(37, 99, 235)
         val DANGER = Color.rgb(200, 50, 50)
