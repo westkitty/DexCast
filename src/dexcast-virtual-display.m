@@ -5,6 +5,9 @@
 - (void)setQueue:(dispatch_queue_t)queue;
 - (void)setName:(NSString *)name;
 - (void)setSizeInMillimeters:(CGSize)size;
+- (void)setVendorID:(unsigned int)vendorID;
+- (void)setProductID:(unsigned int)productID;
+- (void)setSerialNum:(unsigned int)serialNum;
 - (void)setMaxPixelsWide:(unsigned int)w;
 - (void)setMaxPixelsHigh:(unsigned int)h;
 - (id)initWithDescriptor:(id)descriptor;
@@ -36,6 +39,10 @@ unsigned int create_virtual_display(void) {
     [descriptor setSizeInMillimeters:CGSizeMake(320, 200)];
     [descriptor setMaxPixelsWide:1920];
     [descriptor setMaxPixelsHigh:1080];
+    // 0.9.3: macOS 27 refuses virtual displays with vendor/product ID 0.
+    if ([descriptor respondsToSelector:@selector(setVendorID:)]) [descriptor setVendorID:0xEEEE];
+    if ([descriptor respondsToSelector:@selector(setProductID:)]) [descriptor setProductID:0xDC02];
+    if ([descriptor respondsToSelector:@selector(setSerialNum:)]) [descriptor setSerialNum:2];
     
     id display = [[displayClass alloc] initWithDescriptor:descriptor];
     if (!display) {

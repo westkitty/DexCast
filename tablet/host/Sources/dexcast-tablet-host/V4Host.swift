@@ -30,6 +30,11 @@ enum VirtualTabletDisplay {
         desc.setValue(NSValue(size: NSSize(width: 285, height: 178)), forKey: "sizeInMillimeters")   // 14.6" Tab S9 Ultra
         desc.setValue(NSNumber(value: UInt32(width)), forKey: "maxPixelsWide")
         desc.setValue(NSNumber(value: UInt32(height)), forKey: "maxPixelsHigh")
+        // 0.9.3: macOS 27 refuses a virtual display whose vendor/product ID is 0
+        // (WindowServer: "Invalid arguments, vendorID = 0x0, productId = 0x0"), so Extend silently mirrored.
+        if desc.responds(to: NSSelectorFromString("setVendorID:")) { desc.setValue(NSNumber(value: UInt32(0xEEEE)), forKey: "vendorID") }
+        if desc.responds(to: NSSelectorFromString("setProductID:")) { desc.setValue(NSNumber(value: UInt32(0xDC01)), forKey: "productID") }
+        if desc.responds(to: NSSelectorFromString("setSerialNum:")) { desc.setValue(NSNumber(value: UInt32(1)), forKey: "serialNum") }
 
         let initDesc = NSSelectorFromString("initWithDescriptor:")
         guard displayClass.instancesRespond(to: initDesc),
@@ -53,8 +58,23 @@ enum VirtualTabletDisplay {
         settings.setValue(modes, forKey: "modes")
         let apply = NSSelectorFromString("applySettings:")
         guard vd.responds(to: apply) else { return nil }
-        _ = vd.perform(apply, with: settings)
-        guard let idNum = vd.value(forKey: "displayID") as? NSNumber, idNum.uint32Value != 0 else { return nil }
+        // 0.9.3: applySettings: returns BOOL; only report Extend if macOS really brought the display online.
+        typealias ApplySettings = @convention(c) (AnyObject, Selector, AnyObject?) -> Bool
+        let applied = unsafeBitCast(vd.method(for: apply), to: ApplySettings.self)(vd, apply, settings)
+        guard applied,
+              let idNum = vd.value(forKey: "displayID") as? NSNumber, idNum.uint32Value != 0 else { return nil }
+        // The display can take a moment to come online; wait up to ~2 s.
+        var online = CGDisplayIsOnline(idNum.uint32Value) != 0
+        var tries = 0
+        while !online && tries < 20 {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+            online = CGDisplayIsOnline(idNum.uint32Value) != 0
+            tries += 1
+        }
+        guard online else {
+            Status.log("extend mode: virtual display \(idNum.uint32Value) never came online")
+            return nil
+        }
         display = vd
         displayID = idNum.uint32Value
         Status.emit(["event": "virtual-display", "id": Int(idNum.uint32Value), "width": width, "height": height])

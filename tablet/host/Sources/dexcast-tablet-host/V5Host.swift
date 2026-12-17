@@ -620,7 +620,7 @@ enum HostCommands {
                 DisplayCatalog.preferredID = id
                 Status.emit(["event": "mode", "mode": "extend"])
             } else {
-                Status.emit(["event": "error", "message": "Extend isn't available on this macOS (CGVirtualDisplay missing); mirroring instead."])
+                Status.emit(["event": "error", "message": "Extend couldn't create a second display on this Mac; mirroring instead."])
                 Status.emit(["event": "mode", "mode": "mirror"])
             }
         } else {
