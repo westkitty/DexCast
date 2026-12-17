@@ -253,17 +253,11 @@ class PeerActivity : Activity() {
         text = t; setTextSize(TypedValue.COMPLEX_UNIT_SP, sp); setTextColor(color); setPadding(0, dp(8), 0, dp(8))
         setLineSpacing(0f, 1.2f); letterSpacing = 0.02f
     }
-    private fun bigButton(t: String, color: Int = ACCENT, onClick: () -> Unit) = Button(this).apply {
-        text = t; isAllCaps = false; setTextColor(Color.WHITE); setTextSize(TypedValue.COMPLEX_UNIT_SP, 26f)
-        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-        background = rounded(color); minHeight = dp(96); setPadding(dp(20), dp(16), dp(20), dp(16))
-        setOnClickListener { onClick() }
-    }
-    private fun smallButton(t: String, onClick: () -> Unit) = Button(this).apply {
-        text = t; isAllCaps = false; setTextColor(Color.WHITE); setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
-        background = rounded(BUTTON); minHeight = dp(64); setPadding(dp(16), dp(8), dp(16), dp(8))
-        setOnClickListener { onClick() }
-    }
+    private val studio by lazy { BigUi(this) }
+    // Same Studio buttons as the launcher and every other screen.
+    private fun bigButton(t: String, color: Int = ACCENT, onClick: () -> Unit) =
+        studio.bigButton(t, if (color == DANGER) BigUi.DANGER else BigUi.ACCENT, onClick)
+    private fun smallButton(t: String, onClick: () -> Unit) = studio.smallButton(t, onClick)
     private fun full() = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(14) }
 
     private fun target(): PeerDevice? = peers.firstOrNull { it.id == targetId } ?: manualPeer?.takeIf { it.id == targetId }
@@ -334,7 +328,7 @@ class PeerActivity : Activity() {
 
         // The one primary action.
         val primary = when {
-            casting -> bigButton("Stop casting", DANGER) {
+            casting -> bigButton(StudioPresentation.STOP_CASTING, DANGER) {
                 startService(Intent(this, ShareService::class.java).setAction(ShareService.ACTION_STOP))
                 lastReply = null; senderNote = ""
                 main.postDelayed({ render() }, 300)

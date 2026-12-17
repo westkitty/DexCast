@@ -32,7 +32,7 @@ class NotifySettingsActivity : Activity() {
         val on = NotifForwarder.isOn(this)
         val access = NotifForwarder.hasAccess(this)
         val other = PeerExtras.connectedTo
-        form.addView(ui.title("Phone notifications"))
+        form.addView(ui.title("Phone notifications").apply { isAccessibilityHeading = true })
         val status = when {
             on && access && other != null -> "On. Your notifications show on $other."
             on && access -> "On. They show on your other device while the two are connected (casting either way)."

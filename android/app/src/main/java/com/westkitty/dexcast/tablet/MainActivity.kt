@@ -66,6 +66,8 @@ class MainActivity : Activity() {
     private lateinit var videoGestures: GestureDetector
     private lateinit var mixerStrip: LinearLayout
     private lateinit var mixerPill: Button
+    private lateinit var mixerOutputStatus: TextView
+    private lateinit var mixerCommandStatus: TextView
     private lateinit var mixerButtons: android.widget.HorizontalScrollView
     private lateinit var mixerLayout: Button
     private lateinit var mixerMain: Button
@@ -77,6 +79,7 @@ class MainActivity : Activity() {
     /** M06: the id of the last command sent; the strip says "Confirmed" when the Mac's state echoes it. */
     private var pendingAck: String? = null
     private var ackCounter = 0
+    private var mixerReceipt = ""
     private var mixerState: MixerState? = null
     private var mixerExpanded = false
     private val monitorSwipe by lazy { MonitorSwipe(minTravelPx = dp(140).toFloat()) }
@@ -500,7 +503,24 @@ class MainActivity : Activity() {
             mixerExpanded = !mixerExpanded
             renderMixerStrip()
         }
+        mixerOutputStatus = TextView(this).apply {
+            textSize = 18f
+            setTextColor(BigUi.STUDIO_MUTED)
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            maxWidth = dp(320)
+            background = BigUi(this@MainActivity).studioSurface()
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        mixerCommandStatus = TextView(this).apply {
+            textSize = 16f
+            setTextColor(BigUi.STUDIO_MUTED)
+            setPadding(dp(12), dp(2), dp(12), dp(4))
+            maxWidth = dp(320)
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        mixerStrip.addView(mixerOutputStatus)
         mixerStrip.addView(mixerPill)
+        mixerStrip.addView(mixerCommandStatus)
         mixerButtons = android.widget.HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
             addView(LinearLayout(this@MainActivity).apply {
@@ -533,10 +553,17 @@ class MainActivity : Activity() {
         val state = mixerState
         mixerStrip.visibility = if (state != null) View.VISIBLE else View.GONE
         mixerButtons.visibility = if (state != null && mixerExpanded) View.VISIBLE else View.GONE
-        mixerPill.text = if (mixerExpanded) {
-            if (state?.preview == true) "Mixer preview · Close" else "Close mixer controls"
-        } else "Mixer controls"
+        mixerPill.text = if (mixerExpanded) "Close mixer controls" else "Mixer controls"
         mixerPill.contentDescription = mixerPill.text
+        val status = state?.let { StudioPresentation.output(it.privacy, it.zoomOutput, it.preview, it.output, it.recording) }.orEmpty()
+        if (mixerOutputStatus.text.toString() != status) mixerOutputStatus.text = status
+        if (state == null) { pendingAck = null; mixerReceipt = "" }
+        else if (pendingAck != null && state.ack == pendingAck) {
+            pendingAck = null
+            mixerReceipt = "Confirmed by the Mac"
+        }
+        if (mixerCommandStatus.text.toString() != mixerReceipt) mixerCommandStatus.text = mixerReceipt
+        mixerCommandStatus.visibility = if (mixerExpanded && mixerReceipt.isNotEmpty()) View.VISIBLE else View.GONE
         mixerMain.isEnabled = state?.layout in MixerControl.mainLayouts && !state?.slots.isNullOrEmpty()
         mixerHide.isEnabled = !state?.slots.isNullOrEmpty()
         mixerOutput.isEnabled = state?.zoomOutput != null
@@ -547,10 +574,6 @@ class MainActivity : Activity() {
         mixerScenes.contentDescription = if (mixerScenes.isEnabled) mixerScenes.text else "Scenes: none saved on the Mac yet"
         mixerMarker.isEnabled = state?.recording == true
         mixerMarker.contentDescription = if (state?.recording == true) "Add a marker to the recording" else "Marker: the Mac isn't recording"
-        if (pendingAck != null && state?.ack == pendingAck) {
-            pendingAck = null
-            mixerPill.text = mixerPill.text.toString() + " · Confirmed"
-        }
         mixerPrivacy.isEnabled = state?.privacy != null
         mixerPrivacy.text = if (state?.privacy == true) "Privacy on · Show cameras" else "Privacy"
         mixerPrivacy.contentDescription = if (state?.privacy == true) "Privacy is on. Tap to show cameras again." else "Privacy: hide all cameras"
@@ -558,9 +581,20 @@ class MainActivity : Activity() {
     }
 
     private fun sendMixer(command: MixerCommand) {
+        val connection = conn ?: return
+        if (!connection.has(MixerControl.FEATURE)) return
         val id = "d${++ackCounter}"
         pendingAck = id
-        conn?.sendIf(MixerControl.FEATURE, MixerControl.command(command.copy(id = id)))
+        mixerReceipt = "Waiting for the Mac"
+        renderMixerStrip()
+        connection.sendIf(MixerControl.FEATURE, MixerControl.command(command.copy(id = id)))
+        main.postDelayed({
+            if (pendingAck == id && conn === connection) {
+                pendingAck = null
+                mixerReceipt = "Mac didn’t confirm. Check the output before retrying."
+                renderMixerStrip()
+            }
+        }, 3_000L)
     }
 
     private fun pickMixerScene() {

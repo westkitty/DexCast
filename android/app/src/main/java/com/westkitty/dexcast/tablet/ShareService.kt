@@ -586,7 +586,7 @@ class ShareService : Service() {
                 .setContentText((if (who != null) "Streaming to $who" else "Turns on when a viewer connects · tap to see the code") +
                                 (if (micLive) (if (muted) " · mic muted" else " · ● MIC ON") else ""))
                 .setContentIntent(open)
-                .addAction(Notification.Action.Builder(null, "Stop camera", stop).build())
+                .addAction(Notification.Action.Builder(null, StudioPresentation.STOP_CAMERA, stop).build())
                 .addAction(Notification.Action.Builder(null, "Flip", flip).build())
                 .apply {
                     if (micLive) {
@@ -600,10 +600,10 @@ class ShareService : Service() {
         }
         return Notification.Builder(this, CHANNEL)
             .setSmallIcon(android.R.drawable.ic_menu_share)
-            .setContentTitle(if (peerViewer != null) "DexCast: showing this screen on $peerViewer" else "DexCast is sharing this screen")
-            .setContentText(if (forPeer) "Press Stop to end casting" else "Tap to see the pairing code")
+            .setContentTitle(StudioPresentation.castingNotice(peerViewer))
+            .setContentText(if (forPeer) "Press Stop casting to end" else "Tap to see the pairing code")
             .setContentIntent(open)
-            .addAction(Notification.Action.Builder(null, "Stop", stop).build())
+            .addAction(Notification.Action.Builder(null, StudioPresentation.STOP_CASTING, stop).build())
             .addAction(Notification.Action.Builder(null, if (muted) "Unmute" else "Mute",
                 PendingIntent.getService(this, 3, Intent(this, ShareService::class.java).setAction(ACTION_MUTE), PendingIntent.FLAG_IMMUTABLE)).build())
             // v7: while a phone/tablet watches, the third slot is "Send clipboard" (a focused window must read it on Android 10+).

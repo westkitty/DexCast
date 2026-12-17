@@ -91,8 +91,10 @@ class RemoteServer(
                                     client = s; me = true
                                     if (old != null && old !== s) try { old.close() } catch (_: Exception) {}
                                     val (name, w, h2) = listener.screen()
-                                    send(out, ShareControl.welcome(0, 0, "none", 0, name, w, h2, r.token, listOf(ProtoB.REMOTE)))
+                                    // Record trust before the phone can see (and keep) the token, so a fast reconnect
+                                    // never presents a token this side hasn't stored yet.
                                     listener.onTrusted(r.token, r.issuedNew)
+                                    send(out, ShareControl.welcome(0, 0, "none", 0, name, w, h2, r.token, listOf(ProtoB.REMOTE)))
                                     listener.onConnected(cleanPeerName(h.optString("name")) ?: "Phone")
                                 }
                                 DeviceTrust.Result.Rejected -> { listener.onPairingRejected(); send(out, ShareControl.reject("wrong pairing code")); return }
