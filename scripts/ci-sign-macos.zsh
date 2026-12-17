@@ -128,8 +128,12 @@ if [ -d "$VIEWER" ]; then
   verify "$VIEWER" "local.andrew.dexcast.viewer"
 fi
 for b in "$APP" "$VIEWER"; do
-  if ! codesign -d --entitlements - --xml "$b" 2>/dev/null | grep -q "com.apple.security.device.camera"; then
+  ents="$(codesign -d --entitlements - --xml "$b" 2>/dev/null || true)"
+  if ! echo "$ents" | grep -q "com.apple.security.device.camera"; then
     echo "ERROR: $b lacks the camera entitlement" >&2; exit 1
+  fi
+  if ! echo "$ents" | grep -q "com.apple.security.device.audio-input"; then
+    echo "ERROR: $b lacks the microphone entitlement" >&2; exit 1
   fi
 done
 echo "Signed with a stable $IDENTITY identity."

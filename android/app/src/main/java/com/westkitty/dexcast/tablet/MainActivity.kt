@@ -210,7 +210,7 @@ class MainActivity : Activity() {
             resumeTarget = null
             reconnect.onConnected()   // we had a session: keep retrying until it comes back
             statusText.text = "Reconnecting to ${t.host}…"
-            startConnection(t)
+            startPreferred(t)
         }
     }
 
@@ -725,7 +725,36 @@ class MainActivity : Activity() {
         legacyProto = false
         both = false; primary = 0       // a fresh connect starts on the MacBook screen
         statusText.text = "Connecting…"
-        startConnection(Target(parsed.first, parsed.second, code, usb))
+        startPreferred(Target(parsed.first, parsed.second, code, usb))
+    }
+
+    private var probeGen = 0
+
+    /**
+     * USB first when it is ticked; if the cable or adb reverse isn't there, Wi-Fi instead (the typed address or
+     * the one Mac found), so nobody has to untick USB by hand. Wi-Fi targets connect straight away.
+     */
+    private fun startPreferred(t: Target) {
+        if (!t.usb) { startConnection(t); return }
+        val gen = ++probeGen
+        statusText.text = ConnectRoute.CHECKING_USB
+        connectButton.isEnabled = false
+        val typed = HostAddress.parse(ipField.text.toString())
+        val found = discoveredHosts.orEmpty().mapNotNull { HostAddress.parse(it.second) }
+        Thread {
+            val ok = ConnectRoute.reachable(ConnectRoute.USB_HOST, t.port)
+            main.post {
+                if (gen != probeGen || isFinishing || isDestroyed) return@post
+                val plan = ConnectRoute.plan(ok, t.port, typed, found)
+                if (plan == null) {
+                    connectButton.isEnabled = true
+                    statusText.text = ConnectRoute.NO_ROUTE
+                    return@post
+                }
+                statusText.text = plan.status
+                startConnection(t.copy(host = plan.host, port = plan.port, usb = plan.usb))
+            }
+        }.apply { isDaemon = true }.start()
     }
 
     private fun hostToken() = prefs.getString("hostToken", null)?.takeIf { it.isNotEmpty() }
@@ -757,6 +786,7 @@ class MainActivity : Activity() {
 
     /** Closes the current connection without triggering a reconnect. */
     private fun stopConnection(reason: String) {
+        probeGen++                     // a USB check still running must not connect afterwards
         cancelReconnect()
         val c = conn
         conn = null
@@ -774,7 +804,7 @@ class MainActivity : Activity() {
 
     private val reconnectRunnable = Runnable {
         reconnectPending = false
-        lastTarget?.let { startConnection(it) }
+        lastTarget?.let { startPreferred(it) }   // a pulled USB cable falls back to Wi-Fi here too
     }
 
     private fun cancelReconnect() {

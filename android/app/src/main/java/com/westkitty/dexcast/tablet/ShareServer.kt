@@ -85,7 +85,7 @@ class ShareServer(
     }
 
     /** v7 B: the share server's end of a phone<->tablet link. */
-    private inner class ServerLink(private val v: Viewer, override val peerFeatures: Set<String>) : PeerLink {
+    private inner class ServerLink(private val v: Viewer, override val peerFeatures: Set<String>, override val isMac: Boolean = false) : PeerLink {
         override val peerName get() = v.name
         override fun send(o: JSONObject): Boolean = if (viewer !== v) false else try { this@ShareServer.send(v.out, o); true } catch (_: Exception) { false }
         override fun sendFile(name: String, size: Long, open: () -> InputStream): Boolean = viewer === v && this@ShareServer.sendFile(name, size, open)
@@ -203,7 +203,7 @@ class ShareServer(
                 }
             }
             "file-result" -> {
-                v.link?.let { PeerBus.incoming(o, it) }   // v7 B: tell the phone/tablet UI how the send went
+                if (v.isPeer) v.link?.let { PeerBus.incoming(o, it) }   // v7 B: tell the phone/tablet UI how the send went
                 listener.onFileSent(o.optString("name", id), o.optBoolean("ok"), o.optString("reason").ifEmpty { null })
             }
         }
@@ -306,13 +306,18 @@ class ShareServer(
                                         try { send(old.out, ShareControl.reject(ShareControl.replacedReason(v.name))) } catch (_: Exception) {}
                                         try { old.socket.close() } catch (_: Exception) {}
                                     }
+                                    // A Mac viewer that asked for phone notifications gets them (older Macs never see notif-*).
+                                    val macLink = if (isPeer) emptySet() else ProtoB.macLinkFeatures(ProtoB.features(features))
                                     val supported = Proto14.SHARE_FEATURES + when {
                                         isPeer -> ProtoB.PEER_FEATURES
                                         canControlCamera -> listOf(CameraControl.FEATURE)
                                         else -> emptyList()
-                                    }
+                                    } + macLink.toList()
                                     send(out, ShareControl.welcome(v.token, boundUdpPort, codec, fps, screenName, width, height, r.token, supported))
-                                    if (isPeer) ServerLink(v, ProtoB.features(h.optJSONArray(ProtoB.HELLO_PEER_FEATURES))).let { l -> v.link = l; PeerBus.attach(l) }
+                                    // The viewer rides the peer bus so "Send clipboard", files and (when negotiated) notifications reach it.
+                                    // A Mac link only carries what the Mac asked for; its clipboard and files keep their own 1.3 paths below.
+                                    val linkFeatures = if (isPeer) ProtoB.features(h.optJSONArray(ProtoB.HELLO_PEER_FEATURES)) else macLink
+                                    ServerLink(v, linkFeatures, isMac = !isPeer).let { l -> v.link = l; PeerBus.attach(l) }
                                     if (isPeer) listener.onPeerTrusted(r.token, r.issuedNew) else listener.onTrusted(r.token, r.issuedNew)
                                     listener.onViewerChanged(v.name)
                                     listener.onAudioWanted(v.wantsAudio)
@@ -355,10 +360,13 @@ class ShareServer(
                         "clipboard" -> if (me != null && viewer === me) {
                             // v7 B: a phone/tablet's clipboard goes through the peer bus (echo-free sync); the Mac's as before.
                             val l = me!!.link
-                            if (l == null || !PeerBus.incoming(o, l))
+                            if (l == null || !me!!.isPeer || !PeerBus.incoming(o, l))
                                 o.optString("text").takeIf { o.has("text") }?.let { listener.onClipboard(it.take(Control13.MAX_CLIPBOARD)) }
                         }
-                        "notif-post", "notif-remove", "notif-reply", "notif-dismiss" -> if (me != null && viewer === me) me!!.link?.let { PeerBus.incoming(o, it) }
+                        "notif-post", "notif-remove", "notif-reply", "notif-dismiss" -> if (me != null && viewer === me) me!!.link?.let { l ->
+                            // A Mac only answers (reply/dismiss), and only after it negotiated notifications.
+                            if (me!!.isPeer || ProtoB.macMayAnswer(l.peerFeatures, o.optString("type"))) PeerBus.incoming(o, l)
+                        }
                         "stats" -> if (me != null && viewer === me) listener.onViewerStats(Control13.parseStats(o))
                         "audio" -> if (me != null && viewer === me) { me!!.wantsAudio = o.optBoolean("on", true); listener.onAudioWanted(me!!.wantsAudio) }
                         "file-begin", "file-chunk", "file-end", "file-result" -> if (me != null && viewer === me) handleFile(me!!, o)

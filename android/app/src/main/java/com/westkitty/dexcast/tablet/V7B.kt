@@ -25,6 +25,12 @@ object ProtoB {
     /** Messages the peer bus consumes on an Android <-> Android link (the viewer side; the share server handles files itself). */
     val PEER_BUS_TYPES = NOTIF_TYPES + setOf("clipboard", "file-begin", "file-chunk", "file-end", "file-result")
 
+    /** What a Mac viewer's peer-bus link offers: notifications only when its hello asked for them. */
+    fun macLinkFeatures(helloFeatures: Set<String>): Set<String> = if (NOTIFY in helloFeatures) setOf(NOTIFY) else emptySet()
+    /** A Mac may only send the answers (reply/dismiss), and only once notifications were negotiated. */
+    fun macMayAnswer(linkFeatures: Set<String>, type: String): Boolean =
+        NOTIFY in linkFeatures && (type == "notif-reply" || type == "notif-dismiss")
+
     fun features(a: JSONArray?): Set<String> = a?.let { (0 until it.length()).mapNotNull { i -> it.optString(i).ifEmpty { null } }.toSet() } ?: emptySet()
 }
 
@@ -162,6 +168,15 @@ class NotifInbox(private val max: Int = 50, private val firstId: Int = 7000) {
  * Clipboard sync without echo: text that just arrived from the other device is not sent back,
  * and the same text is not sent twice unless the user asks ([force]).
  */
+/**
+ * A deliberate "Send clipboard" (notification button, share sheet, drag and drop). "push": true tells a Mac viewer
+ * to take it even when its automatic clipboard sharing is off; phones and tablets ignore the flag.
+ */
+object ClipPush {
+    fun message(text: String): JSONObject = Control13.clipboard(text).put("push", true)
+    fun isPush(o: JSONObject): Boolean = o.optString("type") == "clipboard" && o.optBoolean("push", false)
+}
+
 class ClipSync(private val max: Int = Control13.MAX_CLIPBOARD) {
     private var lastSent: String? = null
     private var lastReceived: String? = null
@@ -275,6 +290,8 @@ class FileInbox(
 interface PeerLink {
     val peerName: String
     val peerFeatures: Set<String>
+    /** The Mac viewer (not a phone/tablet): it has no echo-free clipboard sync, so only deliberate sends reach it. */
+    val isMac: Boolean get() = false
     /** Queue or write one control message. False when the link is gone. Call off the main thread. */
     fun send(o: JSONObject): Boolean
     /** Blocking file send (1.3 framing). Call off the main thread. */

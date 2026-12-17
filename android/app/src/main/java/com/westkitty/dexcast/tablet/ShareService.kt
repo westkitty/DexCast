@@ -87,6 +87,8 @@ class ShareService : Service() {
         if (intent?.action == ACTION_FLIP_CAMERA) { setCamera(CameraPlan.FLIP); return START_NOT_STICKY }
         if (intent?.action == ACTION_CAMERA) { intent.getStringExtra(EXTRA_FACING)?.let(::setCamera); return START_NOT_STICKY }
         if (projection != null || camera != null) return START_NOT_STICKY
+        // Notification replies/dismissals and "Send clipboard" from the viewer (Mac or phone/tablet) need the handler.
+        PeerExtras.install(this)
         val resultCode = intent?.getIntExtra(EXTRA_RESULT_CODE, 0) ?: 0
         forPeer = intent?.getBooleanExtra(EXTRA_FOR_PEER, false) == true
         val facing = if (intent?.getStringExtra(EXTRA_SOURCE) == SOURCE_CAMERA)
@@ -600,14 +602,16 @@ class ShareService : Service() {
         }
         return Notification.Builder(this, CHANNEL)
             .setSmallIcon(android.R.drawable.ic_menu_share)
-            .setContentTitle(StudioPresentation.castingNotice(peerViewer))
+            .setContentTitle(StudioPresentation.castingNotice(peerViewer ?: viewerName.takeIf { server?.viewerConnected == true }))
             .setContentText(if (forPeer) "Press Stop casting to end" else "Tap to see the pairing code")
             .setContentIntent(open)
             .addAction(Notification.Action.Builder(null, StudioPresentation.STOP_CASTING, stop).build())
             .addAction(Notification.Action.Builder(null, if (muted) "Unmute" else "Mute",
                 PendingIntent.getService(this, 3, Intent(this, ShareService::class.java).setAction(ACTION_MUTE), PendingIntent.FLAG_IMMUTABLE)).build())
-            // v7: while a phone/tablet watches, the third slot is "Send clipboard" (a focused window must read it on Android 10+).
-            .addAction(if (peerViewer != null) PeerExtras.sendClipboardAction(this) else Notification.Action.Builder(null, "Record",
+            // While anyone watches (the Mac viewer or a phone/tablet) the third slot is "Send clipboard"
+            // (a focused window must read it on Android 10+); otherwise it is "Record".
+            .addAction(if (StudioPresentation.shareThirdAction(peerViewer ?: viewerName.takeIf { server?.viewerConnected == true }) == StudioPresentation.SEND_CLIPBOARD)
+                PeerExtras.sendClipboardAction(this) else Notification.Action.Builder(null, StudioPresentation.RECORD,
                 PendingIntent.getService(this, 4, Intent(this, ShareService::class.java).setAction(ACTION_RECORD), PendingIntent.FLAG_IMMUTABLE)).build())
             .setOngoing(true)
             .build()

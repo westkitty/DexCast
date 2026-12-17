@@ -44,6 +44,18 @@ internal object StudioPresentation {
     const val STOP_CASTING = "Stop casting"
     const val STOP_VIEWING = "Stop viewing"
     const val STOP_CAMERA = "Stop camera"
+    const val SEND_CLIPBOARD = "Send clipboard"
+    const val RECORD = "Record"
+
+    /** The home card's stop button: the same words as the Camera screen and its notification. */
+    fun stopShareLabel(camera: Boolean): String = if (camera) STOP_CAMERA else STOP_CASTING
+
+    /**
+     * Third action on the screen-sharing notification. While anyone watches (the Mac viewer or a phone/tablet)
+     * it is "Send clipboard"; with nobody watching there is nowhere to send it, so it stays "Record".
+     */
+    fun shareThirdAction(viewer: String?): String =
+        if (viewer?.trim().isNullOrEmpty()) RECORD else SEND_CLIPBOARD
 
     fun output(privacy: Boolean?, enabled: Boolean?, preview: Boolean, reported: String?, recording: Boolean?): String {
         val destination = when {

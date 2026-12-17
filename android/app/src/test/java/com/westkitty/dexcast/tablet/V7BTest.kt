@@ -434,7 +434,7 @@ class PeerExtrasEndToEndTest {
         } finally { conn.close(); srv.stop() }
     }
 
-    @Test fun theMacViewerNeverBecomesAPeerLink() {
+    @Test fun aMacViewerWithoutNotifyOnlyGetsDeliberateSends() {
         val bus = Bus(); PeerBus.handler = bus
         val sender = Sender()
         val srv = ShareServer(PairingGate("135790"), sender, controlPort = 0, udpPort = 0, bindAddress = loop, silenceTimeoutMs = 3000).apply { start() }
@@ -445,12 +445,62 @@ class PeerExtrasEndToEndTest {
                 val d = DataInputStream(c.getInputStream()); val b = ByteArray(d.readInt()); d.readFully(b)
                 val w = JSONObject(String(b)).getJSONObject("welcome")
                 assertFalse(w.getJSONArray("features").toString().contains(ProtoB.NOTIFY))
+                // The Mac rides the bus (so "Send clipboard" and files reach it) but carries no phone features.
+                val link = bus.attached.poll(3, TimeUnit.SECONDS)!!
+                assertEquals("MacBook", link.peerName)
+                assertTrue(link.peerFeatures.isEmpty())
+                assertFalse(PeerBus.has(ProtoB.NOTIFY))
+                assertFalse(PeerBus.has(ProtoB.CLIP))
+                // Its clipboard keeps the 1.3 path (InputService), not the phone<->tablet sync.
                 c.getOutputStream().write(Control.frame(Control13.clipboard("mac text")))
                 assertEquals("mac text", sender.clipboards.poll(3, TimeUnit.SECONDS))
+                // Not negotiated: a Mac's notification answers are dropped.
                 c.getOutputStream().write(Control.frame(NotifControl.dismiss("k")))
+                // A deliberate send from this device reaches the Mac with the push flag.
+                assertTrue(PeerBus.send(ClipPush.message("phone text")))
+                var m: JSONObject
+                do { m = JSONObject(String(ByteArray(d.readInt()).also { d.readFully(it) })) } while (m.optString("type") != "clipboard")
+                assertEquals("phone text", m.getString("text")); assertTrue(ClipPush.isPush(m))
             }
-            assertNull(bus.attached.poll(300, TimeUnit.MILLISECONDS))
             assertTrue(bus.msgs.isEmpty())
+        } finally { srv.stop() }
+    }
+
+    @Test fun aMacThatAsksForNotificationsGetsThemAndMayAnswer() {
+        val bus = Bus(); PeerBus.handler = bus
+        val srv = ShareServer(PairingGate("135790"), Sender(), controlPort = 0, udpPort = 0, bindAddress = loop, silenceTimeoutMs = 3000).apply { start() }
+        try {
+            Socket(loop, srv.boundControlPort).use { c ->
+                c.soTimeout = 3000
+                c.getOutputStream().write(Control.frame(ShareControl.hello(pairCode = "135790", name = "MacBook").also {
+                    it.getJSONObject("hello").put("features", org.json.JSONArray(listOf("audio", ProtoB.NOTIFY)))
+                }))
+                val d = DataInputStream(c.getInputStream())
+                fun next(): JSONObject { val b = ByteArray(d.readInt()); d.readFully(b); return JSONObject(String(b)) }
+                val w = next().getJSONObject("welcome")
+                assertTrue(ProtoB.features(w.getJSONArray("features")).contains(ProtoB.NOTIFY))
+                val link = bus.attached.poll(3, TimeUnit.SECONDS)!!
+                assertEquals(setOf(ProtoB.NOTIFY), link.peerFeatures)
+                assertTrue(PeerBus.has(ProtoB.NOTIFY))
+                assertFalse("no automatic clipboard sync to a Mac", PeerBus.has(ProtoB.CLIP))
+
+                val n = PhoneNotification.of("k1", "com.whatsapp", "WhatsApp", "Sam", "On my way", null, true, 5)!!
+                assertTrue(PeerBus.send(n.encode()))
+                var posted: JSONObject
+                do { posted = next() } while (posted.optString("type") != "notif-post")
+                assertEquals(NotifControl.Event.Post(n), NotifControl.parse(posted))
+
+                // A Mac may answer; it may not post notifications of its own.
+                c.getOutputStream().write(Control.frame(PhoneNotification.of("x", "com.a", "A", "t", "", null, false, 0)!!.encode()))
+                c.getOutputStream().write(Control.frame(NotifControl.reply("k1", "thanks")))
+                c.getOutputStream().write(Control.frame(NotifControl.dismiss("k1")))
+                val (from, reply) = bus.msgs.poll(3, TimeUnit.SECONDS)!!
+                assertEquals("MacBook", from)
+                assertEquals(NotifControl.Event.Reply("k1", "thanks"), NotifControl.parse(reply))
+                assertEquals(NotifControl.Event.Dismiss("k1"), NotifControl.parse(bus.msgs.poll(3, TimeUnit.SECONDS)!!.second))
+                assertNull(bus.msgs.poll(200, TimeUnit.MILLISECONDS))
+            }
+            assertNotNull(bus.detached.poll(3, TimeUnit.SECONDS))
         } finally { srv.stop() }
     }
 }

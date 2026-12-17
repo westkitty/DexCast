@@ -71,6 +71,7 @@ Without a cable: copy `app-debug.apk` to the tablet (Quick Share, Google Drive�
 1. Plug the tablet into the Mac with USB debugging on.
 2. In DexCast on the Mac, click **Use USB cable (adb reverse)**. (Same as running `adb reverse tcp:47100 tcp:47100` and `adb reverse tcp:47101 tcp:47101`.)
 3. In the tablet app, tick **USB cable** and tap **Connect**.
+4. If the cable isn't plugged in (or adb reverse isn't on), the tablet says **USB not found, trying Wi-Fi…** after about 1.5 seconds and connects over Wi-Fi instead (the typed address, or the one Mac it found). You can leave **USB cable** ticked.
 
 ### Run the engine without the app (for testing)
 ```
@@ -122,11 +123,26 @@ In DexCast's **Tablet** tab, switch the toggle at the top to **Tablet → Mac**.
 2. On the Mac, press **View Tablet**. Nothing else.
 3. In the window: **click = tap**, **drag = swipe** (shows on the tablet when you release), **scroll/two-finger trackpad = scroll**, **typing** goes into the focused text field, **Backspace/Enter** work, **Esc or right-click = Back**, **⌘⇧H = Home**, **⌘⇧R = Recent apps**. The title bar shows fps, Mbps and round-trip time.
 4. Stop from the tablet (**Stop sharing**, or the notification's **Stop**) or by closing the Mac window. **Forget this tablet** / **Forget this Mac** clears the stored pairing on that side.
+5. **Send clipboard to the Mac:** while the Mac is viewing, the phone's DexCast notification has **Send clipboard**. Copy something in any app on the phone, tap it, and it lands on the Mac clipboard (a deliberate send, so it works even with automatic clipboard sharing off).
+6. **Phone notifications on the Mac:** turn on **Phone and tablet → Phone notifications** in DexCast on the phone (and Android's Notification access). While the Mac is viewing the phone, a bell with a count appears in the View window's title bar. Click it to read them, **Dismiss** them (they clear on the phone too) or **Reply…** to messages that allow it. Muted apps stay on the phone.
 
 From Terminal instead of the app:
 ```
 ~/DexCast/DexCast.app/Contents/MacOS/dexcast-tablet-host view --pair-code 123456 --host 192.168.1.50
 ```
+
+---
+
+## One-tap routines (Shortcuts, desktop buttons)
+
+DexCast opens `dexcast://routine/<name>` links and runs that routine, the same as pressing **Run** on the Home tab:
+
+- `dexcast://routine/sit-with-dexter`: cast this Mac's screen to the trusted tablet
+- `dexcast://routine/prepare-my-call`: start the webcam mix, open the mixer, check the call gets a live picture
+- `dexcast://routine/tablet-remote-deck`: start the webcam mix and check it is live
+- `dexcast://routine/phone-demonstration`: only while a phone is found
+
+Saved routines work too: **Copy Link** next to a routine copies its link. Try one from Terminal with `open dexcast://routine/sit-with-dexter`, or add an **Open URLs** action in Apple Shortcuts. Unknown or malformed links are ignored and noted in `~/Library/Logs/dexcast.log`. Routines never record or share anything by themselves.
 
 ---
 
