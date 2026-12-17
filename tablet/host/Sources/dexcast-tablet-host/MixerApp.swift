@@ -430,7 +430,7 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     private let studioToggle = NSButton(checkboxWithTitle: "Studio Mode", target: nil, action: nil)
     private let goLiveButton = NSButton(title: "Go Live", target: nil, action: nil)
     private let discardButton = NSButton(title: "Discard Draft", target: nil, action: nil)
-    private let preview = NSView()
+    private let preview = MixerPreviewView()
     private let pictureClip = CALayer()
     private let pictureLayer = CALayer()
     /// C05 / Q30: sources under the preview.
@@ -605,7 +605,9 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         applyScene(save: false)
         mixer.onPreview = { [weak self] pb, holding in
             guard let self = self, let surface = CVPixelBufferGetIOSurface(pb)?.takeUnretainedValue() else { return }
+            CATransaction.begin(); CATransaction.setDisableActions(true)
             self.pictureLayer.contents = surface
+            CATransaction.commit()
             self.overlay.holdingSources = holding
         }
         mixer.onProgram = { [weak self] pb in
@@ -662,6 +664,8 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         applyScene(save: false)
         fitWindowToScreen()
         window?.makeKeyAndOrderFront(nil)
+        layoutPicture()
+        DispatchQueue.main.async { [weak self] in self?.layoutPicture() }
         NSApp.activate(ignoringOtherApps: true)
         Status.emit(["event": "mixer-window", "open": true])
     }
@@ -753,7 +757,8 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
                               styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         self.window = window
         window.isReleasedWhenClosed = false
-        window.title = "DexCast Webcam Mixer 0.8.11"
+        let ver = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+        window.title = ver.map { "DexCast Webcam Mixer \($0)" } ?? "DexCast Webcam Mixer"
         window.delegate = self
         window.minSize = NSSize(width: MixWindowFit.minW, height: MixWindowFit.minH)
         window.collectionBehavior.insert(.moveToActiveSpace)
@@ -873,10 +878,19 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         // Q21: the picture sits in a clipped sublayer so the editor can magnify it; geometry follows MixViewMap.
         pictureClip.masksToBounds = true
         pictureLayer.contentsGravity = .resize
+        // 0.9.2: these are plain CALayers (not view-backing layers), so Core Animation animates every change by
+        // default: each new frame cross-faded for 0.25 s and the first real layout swooped out of a 1-point box.
+        pictureClip.actions = MixerPreviewView.noAnimations
+        pictureLayer.actions = MixerPreviewView.noAnimations
         pictureClip.addSublayer(pictureLayer)
         preview.layer?.addSublayer(pictureClip)
+        // 0.9.2: lay the picture out after the preview AND its subviews have their final size (layout()), not from
+        // the frame-change notification alone, which fires before Auto Layout sizes the overlay.
+        preview.onLayout = { [weak self] in self?.layoutPictureLayers() }   // layers only: no view frames inside layout()
         preview.postsFrameChangedNotifications = true
-        NotificationCenter.default.addObserver(self, selector: #selector(layoutPicture), name: NSView.frameDidChangeNotification, object: preview)
+        NotificationCenter.default.addObserver(forName: NSView.frameDidChangeNotification, object: preview, queue: .main) { [weak self] _ in
+            DispatchQueue.main.async { self?.layoutPicture() }
+        }
         overlay.onEditorZoom = { [weak self] _ in self?.layoutPicture() }
         preview.translatesAutoresizingMaskIntoConstraints = false
         overlay.translatesAutoresizingMaskIntoConstraints = false
@@ -1044,6 +1058,7 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         fitWindowToScreen(first: true)
         if UserDefaults.standard.bool(forKey: "mixerDirector") { directorOn = true; applyDirector() }
         window.makeKeyAndOrderFront(nil)
+        DispatchQueue.main.async { [weak self] in self?.layoutPicture() }
     }
 
     // MARK: Confidence release — privacy, output truth, readiness, notices (Q19, Q20, C04, C13, C15)
@@ -3348,14 +3363,22 @@ extension MixerAppDelegate: NSMenuDelegate {
     // MARK: Q21 editor magnifier
 
     /// Places the picture layer exactly where MixViewMap says the picture is (the overlay uses the same map).
+    /// 0.9.2: measures the preview itself. The overlay (whose map the editor uses) is pinned to the preview's edges, but
+    /// it is sized after the preview, so reading it here left the picture at about 1 x 0.6 points (a black preview).
     @objc func layoutPicture() {
-        let m = overlay.map, F = m.frame, P = m.fitted
-        let H = Double(preview.bounds.height)
-        CATransaction.begin(); CATransaction.setDisableActions(true)
-        pictureClip.frame = CGRect(x: F.x, y: H - (F.y + F.h), width: F.w, height: F.h)   // layer y is bottom-up
-        pictureLayer.frame = CGRect(x: P.x - F.x, y: F.y + F.h - P.y - P.h, width: P.w, height: P.h)
-        CATransaction.commit()
+        layoutPictureLayers()
         positionToolbar()
+    }
+
+    private func layoutPictureLayers() {
+        let size = preview.bounds.size
+        guard size.width >= 2, size.height >= 2 else { return }      // not laid out yet: layout() calls again
+        let m = MixViewMap(width: Double(size.width), height: Double(size.height), zoom: overlay.editorZoom)
+        let f = m.layerFrames(flipped: preview.isFlipped)
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        pictureClip.frame = CGRect(x: f.clip.x, y: f.clip.y, width: f.clip.w, height: f.clip.h)
+        pictureLayer.frame = CGRect(x: f.picture.x, y: f.picture.y, width: f.picture.w, height: f.picture.h)
+        CATransaction.commit()
     }
     @objc func editorZoomIn() { overlay.editorZoom = overlay.editorZoom.stepped(1, around: zoomFocus()) }
     @objc func editorZoomOut() { overlay.editorZoom = overlay.editorZoom.stepped(-1) }
@@ -3507,7 +3530,7 @@ extension MixerAppDelegate: NSMenuDelegate {
         case .notDetermined: perm = "not asked yet"; @unknown default: perm = "unknown"
         }
         let info = Bundle.main.infoDictionary ?? [:]
-        let build = "\(info["CFBundleShortVersionString"] as? String ?? "?") (\(info["CFBundleVersion"] as? String ?? "?")) mixer 0.8.11"
+        let build = "\(info["CFBundleShortVersionString"] as? String ?? "?") (\(info["CFBundleVersion"] as? String ?? "?"))"
         return DiagnosticReport.make(build: build, os: ProcessInfo.processInfo.operatingSystemVersionString,
                                      sections: [("Mixer", mixerKV),
                                                 ("Permissions", ["camera": perm]),
@@ -4061,6 +4084,20 @@ final class CommandPalette: NSObject, NSTableViewDataSource, NSTableViewDelegate
 }
 
 final class FlippedClipView: NSClipView { override var isFlipped: Bool { true } }
+
+/// 0.9.2: the mixer preview. onLayout runs after Auto Layout has sized it and its subviews (the edit overlay).
+final class MixerPreviewView: NSView {
+    var onLayout: (() -> Void)?
+    override func layout() {
+        super.layout()
+        onLayout?()
+    }
+    /// For the manual picture layers: no implicit Core Animation (no cross-fade per frame, no swoop on resize).
+    static let noAnimations: [String: CAAction] = [
+        "contents": NSNull(), "bounds": NSNull(), "position": NSNull(), "frame": NSNull(),
+        "hidden": NSNull(), "sublayers": NSNull(), "onOrderIn": NSNull(), "onOrderOut": NSNull(),
+    ]
+}
 
 /// v8.6: transparent layer over the mixer preview. Mouse positions go through MixViewMap (the picture is drawn
 /// aspect-fit inside the view, so there can be bars) and then MixEdit. Nothing is drawn until the mouse is over

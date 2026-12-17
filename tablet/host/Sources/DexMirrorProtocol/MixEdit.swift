@@ -45,6 +45,18 @@ public struct MixViewMap: Equatable {
         let w = f.w * z, h = f.h * z
         return MixRect(x: f.x + f.w / 2 - c.x * w, y: f.y + f.h / 2 - c.y * h, w: w, h: h)
     }
+    /// 0.9.2: Core Animation frames for the preview picture. clip is the visible frame in the preview layer's
+    /// coordinates; picture is the whole picture inside the clip (clip-local, larger than it while magnified).
+    /// flipped = the preview layer has a top-left origin (a flipped NSView); otherwise y grows upwards.
+    public func layerFrames(flipped: Bool) -> (clip: MixRect, picture: MixRect) {
+        let f = frame, p = fitted
+        if flipped {
+            return (f, MixRect(x: p.x - f.x, y: p.y - f.y, w: p.w, h: p.h))
+        }
+        return (MixRect(x: f.x, y: viewH - (f.y + f.h), w: f.w, h: f.h),
+                MixRect(x: p.x - f.x, y: (f.y + f.h) - (p.y + p.h), w: p.w, h: p.h))
+    }
+
     /// View point (top-left origin) -> fraction of the output frame. Outside the picture gives <0 or >1.
     public func normalized(x: Double, y: Double) -> (x: Double, y: Double) {
         let f = fitted

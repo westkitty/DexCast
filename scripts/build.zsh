@@ -37,6 +37,11 @@ if [ -f "$ROOT/tablet/host/Package.swift" ]; then
     mkdir -p "$VIEWER_APP/Contents/MacOS"
     cp "$MACOS/dexcast-tablet-host" "$VIEWER_APP/Contents/MacOS/DexCastViewer"
     chmod +x "$VIEWER_APP/Contents/MacOS/DexCastViewer"
+    # 0.9.2: the Viewer / Webcam Mixer shows the same Studio Lens icon as DexCast in the Dock.
+    if [ -f "$ROOT/assets/AppIcon.icns" ]; then
+      mkdir -p "$VIEWER_APP/Contents/Resources"
+      cp "$ROOT/assets/AppIcon.icns" "$VIEWER_APP/Contents/Resources/AppIcon.icns"
+    fi
     cat > "$VIEWER_APP/Contents/Info.plist" <<'VPLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -49,11 +54,13 @@ if [ -f "$ROOT/tablet/host/Package.swift" ]; then
   <key>CFBundleIdentifier</key>
   <string>local.andrew.dexcast.viewer</string>
   <key>CFBundleVersion</key>
-  <string>16</string>
+  <string>17</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.9.1</string>
+  <string>0.9.2</string>
   <key>CFBundleExecutable</key>
   <string>DexCastViewer</string>
+  <key>CFBundleIconFile</key>
+  <string>AppIcon</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>LSMinimumSystemVersion</key>
@@ -106,9 +113,9 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleIdentifier</key>
   <string>local.andrew.dexcast</string>
   <key>CFBundleVersion</key>
-  <string>16</string>
+  <string>17</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.9.1</string>
+  <string>0.9.2</string>
   <key>CFBundleExecutable</key>
   <string>DexCast</string>
   <key>CFBundleIconFile</key>
