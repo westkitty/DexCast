@@ -112,6 +112,10 @@ final class ViewerSession {
     var onStats: ((StatusLight, String) -> Void)?
     var onNotice: ((String) -> Void)?
     var onClipboard: ((String) -> Void)?
+    /// Phone notifications and deliberate clipboard pushes (protocol 1.5 B on the Mac, main thread).
+    var onPhoneEvent: ((PhoneEvent) -> Void)?
+    /// A new connection (or none): drop the old list. True when the device agreed to send notifications.
+    var onPhoneReset: ((Bool) -> Void)?
     /// v8.2: the sharing device's display name from its welcome (main thread).
     var onCameraState: ((CameraSettings) -> Void)?
     var onCameraCapabilities: ((CameraCapabilities?) -> Void)?
@@ -333,7 +337,7 @@ final class ViewerSession {
                           name: opts.viewerLabel ?? (Host.current().localizedName ?? "Mac"),
                           maxWidth: Int(screen.width * scale), maxHeight: Int(screen.height * scale),
                           maxFps: 120, transport: .udp,
-                          audio: audioOn, quality: preset.rawValue, features: Proto14.features + [DeviceHealth.feature] + (opts.cameraControls ? ["camera-control"] : []))))
+                          audio: audioOn, quality: preset.rawValue, features: Proto14.features + [DeviceHealth.feature, PhoneNotify.feature] + (opts.cameraControls ? ["camera-control"] : []))))
         receiveControl(c)
         title("pairing…")
     }
@@ -346,6 +350,7 @@ final class ViewerSession {
                 self.lastControlRx = Date()
                 do {
                     for body in try self.deframer.push(d) {
+                        if let e = PhoneEvent.parse(body) { self.handlePhone(e); continue }
                         if let m = try? ControlMessage.parse(body) { self.handle(m, host: self.remoteHost(c)) }
                     }
                 } catch { self.lost("bad data from tablet"); return }
@@ -388,6 +393,8 @@ final class ViewerSession {
                 store.remember(bonjour: key, token: opts.trust, host: lastKnownIP, name: tabletName)
             }
             tabletFeatures = w.features ?? []
+            let notify = tabletFeatures.contains(PhoneNotify.feature)
+            DispatchQueue.main.async { self.onPhoneReset?(notify) }   // the phone resends what is in its shade
             // v5: auto-tune runs on the tablet (it knows its encoder); old tablets keep the fixed preset.
             if autoQuality && tabletFeatures.contains("autotune") { send(.autoQuality(fallback: preset)) }
             Status.emit(["event": "viewer-connected", "name": tabletName, "codec": w.codec])
@@ -750,6 +757,18 @@ final class ViewerSession {
     /// Input from the window (any thread).
     func sendInput(_ m: ControlMessage) { queue.async { self.send(m) } }
 
+    /// Notifications only once the device agreed to the "notify" feature; a deliberate clipboard push always.
+    private func handlePhone(_ e: PhoneEvent) {
+        if case .clipboardPush = e {} else if !tabletFeatures.contains(PhoneNotify.feature) { return }
+        DispatchQueue.main.async { self.onPhoneEvent?(e) }
+    }
+
+    /// Reply to or dismiss a phone notification (PhoneAnswer builds the framed message).
+    func sendPhoneAnswer(_ framed: Data?) {
+        guard let f = framed else { return }
+        queue.async { guard self.connected else { return }; self.control?.send(content: f, completion: .contentProcessed { _ in }) }
+    }
+
     func sendCameraSettings(_ settings: CameraSettings) {
         queue.async {
             guard self.connected, self.tabletFeatures.contains("camera-control") else { return }
@@ -802,6 +821,7 @@ final class ViewerSession {
         guard !stopped else { return }
         Status.emit(["event": "viewer-disconnected", "reason": why])
         teardown()
+        DispatchQueue.main.async { self.onPhoneReset?(false) }   // the phone's list is no longer current
         switch ViewerPolicy.afterDisconnect(pairingRejected: noRetry, bonjourEndpoint: false, lastKnownIP: lastKnownIP) {
         case .stop:
             title(why)
@@ -832,6 +852,16 @@ final class ViewerSession {
 }
 
 /// Q36: mutes while the mouse button is held on it, and unmutes on release (even if released outside).
+/// A notification's Reply/Dismiss button remembers which notification it belongs to.
+final class PhoneNoteButton: NSButton {
+    var noteKey = ""
+}
+
+/// Top-down document view for the notification list.
+final class PhoneListView: NSView {
+    override var isFlipped: Bool { true }
+}
+
 final class HoldButton: NSButton {
     var onHold: ((Bool) -> Void)?
     override func mouseDown(with event: NSEvent) {
@@ -1240,6 +1270,11 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     private let recButton = NSButton(title: "● Rec", target: nil, action: nil)
     private var autoItem: NSMenuItem?
     private var recItem: NSMenuItem?
+    // Phone notifications (protocol 1.5 B): a bell with a count in the title bar, the list in a popover.
+    private var phoneInbox = PhoneInbox()
+    private var phoneFeature = false
+    private let bellButton = NSButton(title: "", target: nil, action: nil)
+    private var bellPopover: NSPopover?
 
     @objc private func autoToggled(_ b: NSButton) { setAuto(b.state == .on) }
     @objc private func toggleAutoMenu() { setAuto(!session.autoQuality) }
@@ -1302,6 +1337,8 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         session.onStats = { [weak self] l, text in self?.showStats(l, text) }
         session.onNotice = { [weak self] text in self?.statsLabel.stringValue = text }
         session.onClipboard = { [weak self] text in self?.receiveClipboard(text) }
+        session.onPhoneEvent = { [weak self] e in self?.receivePhone(e) }
+        session.onPhoneReset = { [weak self] on in self?.resetPhone(on) }
         session.onRecording = { [weak self] on, msg in self?.showRecording(on, msg) }
         // v8.5: View windows never write to the virtual camera any more; only the Webcam Mixer does
         // (one owner, so Zoom can't be switched to a single camera behind the mixer's back).
@@ -1384,7 +1421,13 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         holdMute.setAccessibilityLabel("Hold to mute tablet audio")
         holdMute.onHold = { [weak self] down in self?.applyMute(held: down) }
         updateModeUI()
-        let stack = NSStackView(views: [light, statsLabel] + navButtons + [modeButton, holdMute, autoBox, small("Sharper"), slider, small("Faster"), recButton])
+        bellButton.image = NSImage(systemSymbolName: "bell", accessibilityDescription: "Phone notifications")
+        bellButton.imagePosition = .imageLeading
+        bellButton.bezelStyle = .texturedRounded; bellButton.controlSize = .small
+        bellButton.target = self; bellButton.action = #selector(toggleNotifications(_:))
+        bellButton.toolTip = "Notifications from the phone: read, reply or dismiss them here"
+        bellButton.isHidden = true
+        let stack = NSStackView(views: [light, statsLabel] + navButtons + [modeButton, holdMute, autoBox, small("Sharper"), slider, small("Faster"), recButton, bellButton])
         stack.orientation = .horizontal
         stack.spacing = 6
         stack.edgeInsets = NSEdgeInsets(top: 0, left: 8, bottom: 0, right: 10)
@@ -1667,6 +1710,183 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         pb.setString(text, forType: .string)
         lastPasteboardCount = pb.changeCount   // don't echo it back
         statsLabel.stringValue = "Copied from the tablet"
+    }
+
+    /// The phone pressed "Send clipboard": a deliberate send, so it applies whatever the sharing setting.
+    private func receivePushedClipboard(_ text: String) {
+        guard UIGuard.check("receivePushedClipboard") else { return }
+        _ = echo.shouldApply(text)
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(text, forType: .string)
+        lastPasteboardCount = pb.changeCount   // don't echo it back
+        statsLabel.stringValue = "Copied from \(deviceName ?? "the device")"
+    }
+
+    // MARK: phone notifications
+
+    private func receivePhone(_ e: PhoneEvent) {
+        guard UIGuard.check("receivePhone") else { return }
+        if case .clipboardPush(let text) = e { receivePushedClipboard(text); return }
+        guard phoneInbox.apply(e) else { return }
+        if case .post(let n) = e, !(bellPopover?.isShown ?? false) {
+            statsLabel.stringValue = "\(n.app): \(n.headline)"
+        }
+        updateBell()
+    }
+
+    private func resetPhone(_ on: Bool) {
+        guard UIGuard.check("resetPhone") else { return }
+        phoneFeature = on
+        phoneInbox.clear()
+        updateBell()
+    }
+
+    private func updateBell() {
+        let n = phoneInbox.count
+        bellButton.title = n > 0 ? "\(n)" : ""
+        bellButton.isHidden = !phoneFeature && n == 0
+        bellButton.contentTintColor = n > 0 ? .controlAccentColor : nil
+        bellButton.setAccessibilityLabel(n == 1 ? "1 phone notification" : "\(n) phone notifications")
+        if let p = bellPopover, p.isShown { p.contentViewController = notificationsController() }
+    }
+
+    @objc private func toggleNotifications(_ sender: NSButton) {
+        if let p = bellPopover, p.isShown { p.performClose(nil); return }
+        let p = NSPopover()
+        p.behavior = .transient
+        p.contentViewController = notificationsController()
+        bellPopover = p
+        p.show(relativeTo: sender.bounds, of: sender, preferredEdge: .maxY)
+    }
+
+    private func notificationsController() -> NSViewController {
+        let width: CGFloat = 360
+        let list = NSStackView()
+        list.orientation = .vertical
+        list.alignment = .leading
+        list.spacing = 12
+        list.edgeInsets = NSEdgeInsets(top: 12, left: 12, bottom: 12, right: 12)
+        list.translatesAutoresizingMaskIntoConstraints = false
+        let who = deviceName ?? "the phone"
+        let header = NSTextField(labelWithString: phoneInbox.isEmpty ? "No notifications from \(who)" : "Notifications from \(who)")
+        header.font = .boldSystemFont(ofSize: 13)
+        list.addArrangedSubview(header)
+        if phoneInbox.isEmpty {
+            let hint = NSTextField(wrappingLabelWithString: "New ones appear here while \(who) shares its screen. Turn this on in DexCast on the phone: Phone and tablet → Phone notifications.")
+            hint.font = .systemFont(ofSize: 12); hint.textColor = .secondaryLabelColor
+            hint.preferredMaxLayoutWidth = width - 24
+            list.addArrangedSubview(hint)
+        }
+        for n in phoneInbox.items { list.addArrangedSubview(phoneRow(n, width: width - 24)) }
+        let doc = PhoneListView()
+        doc.addSubview(list)
+        NSLayoutConstraint.activate([
+            list.topAnchor.constraint(equalTo: doc.topAnchor),
+            list.leadingAnchor.constraint(equalTo: doc.leadingAnchor),
+            list.widthAnchor.constraint(equalToConstant: width),
+        ])
+        let height = ceil(list.fittingSize.height)
+        doc.frame = NSRect(x: 0, y: 0, width: width, height: height)
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: width, height: min(height, 460)))
+        scroll.hasVerticalScroller = height > 460
+        scroll.drawsBackground = false
+        scroll.documentView = doc
+        let vc = NSViewController()
+        vc.view = scroll
+        vc.preferredContentSize = scroll.frame.size
+        return vc
+    }
+
+    private func phoneRow(_ n: PhoneNotification, width: CGFloat) -> NSView {
+        let textWidth = width - 40
+        let title = NSTextField(labelWithString: n.headline)
+        title.font = .boldSystemFont(ofSize: 13)
+        title.lineBreakMode = .byTruncatingTail
+        title.widthAnchor.constraint(lessThanOrEqualToConstant: textWidth).isActive = true
+        var meta = n.app
+        if n.whenMs > 0 {
+            let f = DateFormatter(); f.timeStyle = .short; f.dateStyle = .none
+            meta += " · " + f.string(from: Date(timeIntervalSince1970: Double(n.whenMs) / 1000))
+        }
+        let metaLabel = NSTextField(labelWithString: meta)
+        metaLabel.font = .systemFont(ofSize: 11)
+        metaLabel.textColor = .secondaryLabelColor
+        var parts: [NSView] = [title, metaLabel]
+        if !n.text.isEmpty {
+            let body = NSTextField(wrappingLabelWithString: n.text)
+            body.font = .systemFont(ofSize: 12)
+            body.preferredMaxLayoutWidth = textWidth
+            body.maximumNumberOfLines = 6
+            parts.append(body)
+        }
+        var buttons: [NSView] = []
+        if n.canReply { buttons.append(phoneButton("Reply…", key: n.key, action: #selector(replyToPhone(_:)))) }
+        buttons.append(phoneButton("Dismiss", key: n.key, action: #selector(dismissOnPhone(_:))))
+        let actions = NSStackView(views: buttons)
+        actions.orientation = .horizontal
+        actions.spacing = 6
+        parts.append(actions)
+        let text = NSStackView(views: parts)
+        text.orientation = .vertical
+        text.alignment = .leading
+        text.spacing = 3
+        var rowViews: [NSView] = []
+        if let s = n.icon, let d = Data(base64Encoded: s), let img = NSImage(data: d) {
+            let iv = NSImageView(image: img)
+            iv.imageScaling = .scaleProportionallyUpOrDown
+            iv.translatesAutoresizingMaskIntoConstraints = false
+            iv.widthAnchor.constraint(equalToConstant: 28).isActive = true
+            iv.heightAnchor.constraint(equalToConstant: 28).isActive = true
+            rowViews.append(iv)
+        } else {
+            let spacer = NSView()
+            spacer.translatesAutoresizingMaskIntoConstraints = false
+            spacer.widthAnchor.constraint(equalToConstant: 28).isActive = true
+            spacer.heightAnchor.constraint(equalToConstant: 1).isActive = true
+            rowViews.append(spacer)
+        }
+        rowViews.append(text)
+        let row = NSStackView(views: rowViews)
+        row.orientation = .horizontal
+        row.alignment = .top
+        row.spacing = 8
+        return row
+    }
+
+    private func phoneButton(_ title: String, key: String, action: Selector) -> NSButton {
+        let b = PhoneNoteButton(title: title, target: self, action: action)
+        b.noteKey = key
+        b.bezelStyle = .rounded
+        b.controlSize = .small
+        return b
+    }
+
+    @objc private func dismissOnPhone(_ sender: NSButton) {
+        guard let key = (sender as? PhoneNoteButton)?.noteKey else { return }
+        session.sendPhoneAnswer(PhoneAnswer.dismiss(key: key))
+        phoneInbox.remove(key)
+        updateBell()
+    }
+
+    @objc private func replyToPhone(_ sender: NSButton) {
+        guard let key = (sender as? PhoneNoteButton)?.noteKey, let n = phoneInbox.item(key) else { return }
+        bellPopover?.performClose(nil)
+        let a = NSAlert()
+        a.messageText = "Reply to \(n.headline)"
+        a.informativeText = n.text.isEmpty ? "Sent from \(deviceName ?? "the phone") with \(n.app)." : n.text
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
+        field.placeholderString = "Your reply"
+        a.accessoryView = field
+        a.addButton(withTitle: "Send")
+        a.addButton(withTitle: "Cancel")
+        a.window.initialFirstResponder = field
+        a.beginSheetModal(for: window) { [weak self] response in
+            guard let self = self, response == .alertFirstButtonReturn else { return }
+            guard let msg = PhoneAnswer.reply(key: key, text: field.stringValue) else { NSSound.beep(); return }
+            self.session.sendPhoneAnswer(msg)
+            self.statsLabel.stringValue = "Replied to \(n.headline)"
+        }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ app: NSApplication) -> Bool { true }

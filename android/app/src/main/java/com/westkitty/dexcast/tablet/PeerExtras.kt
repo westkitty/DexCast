@@ -172,7 +172,8 @@ object PeerExtras : PeerBus.Handler {
 
     /** Automatic sync: call when a DexCast window gains focus. Quiet; sends only new text. */
     fun syncOnFocus(c: Context) {
-        if (PeerBus.link == null) return
+        // Automatic sync is a phone<->tablet feature; the Mac only gets deliberate sends ("Send clipboard").
+        if (!PeerBus.has(ProtoB.CLIP)) return
         clip.outgoing(readClipboard(c))?.let { post(Control13.clipboard(it)) }
     }
 
@@ -180,13 +181,13 @@ object PeerExtras : PeerBus.Handler {
     fun sendClipboardNow(c: Context): String {
         val link = PeerBus.link ?: return "Connect your phone and tablet first (start casting)."
         val t = clip.outgoing(readClipboard(c), force = true) ?: return "The clipboard is empty."
-        post(Control13.clipboard(t))
+        post(ClipPush.message(t))
         return "Clipboard sent to ${link.peerName}."
     }
 
     fun sendText(text: String): String {
         val link = PeerBus.link ?: return "Connect your phone and tablet first (start casting)."
-        clip.outgoing(text, force = true)?.let { post(Control13.clipboard(it)) }
+        clip.outgoing(text, force = true)?.let { post(ClipPush.message(it)) }
         return "Text is on ${link.peerName}'s clipboard."
     }
 

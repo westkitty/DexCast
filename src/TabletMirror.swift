@@ -1105,7 +1105,7 @@ final class ChildStderrLog {
         for line in lines { write(line) }
     }
 
-    private func write(_ raw: String) {
+    func write(_ raw: String) {
         let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !line.isEmpty else { return }
         let stamp = ISO8601DateFormatter().string(from: Date())

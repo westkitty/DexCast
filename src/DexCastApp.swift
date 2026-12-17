@@ -10,6 +10,8 @@ struct DexCastApp: App {
                 .preferredColorScheme(.dark)
         }
         .windowStyle(.hiddenTitleBar)
+        // dexcast:// links go to AppDelegate.application(_:open:) and run a routine; they never open another window.
+        .handlesExternalEvents(matching: [])
         .commands {
             CommandGroup(after: .appInfo) {
                 Button("Update Android device…") { AndroidUpdater.shared.start() }

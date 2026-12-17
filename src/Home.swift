@@ -138,6 +138,11 @@ struct HomeView: View {
                                 Text("Changes: " + r.affects.joined(separator: "; ")).font(.system(size: 12)).foregroundColor(.secondary)
                             }
                             Spacer()
+                            Button("Copy Link") {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(RoutineLink.link(for: r), forType: .string)
+                            }
+                            .help("Copy \(RoutineLink.link(for: r)) for Apple Shortcuts or a desktop button")
                             Button("Run") { runner.start(r) }.disabled(runner.busy)
                         }
                     }

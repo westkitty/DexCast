@@ -323,6 +323,19 @@ onto the viewer. Saved to Downloads/DexCast.
   1.3 `key {key}` (adds `escape`, `space`, `undo`), `ping`, `revoke`. Anything else is ignored.
 - One remote at a time; a new one replaces the old.
 
+### 0.9.0 phone notifications and clipboard push to the Mac viewer
+
+The Mac viewer lists `notify` in `hello.features`. A sharing Android device that supports it echoes `notify` in that
+viewer's `welcome.features` and then sends the same `notif-post` / `notif-remove` messages as on the peer link
+(only when the phone owner turned on Phone notifications). The Mac may answer with `notif-reply` and `notif-dismiss`;
+the phone ignores those from a Mac that did not negotiate `notify`, and never accepts `notif-post` from a Mac.
+Older Macs never list `notify`, so they never receive these messages.
+
+A deliberate "Send clipboard" from Android adds `"push": true` to the 1.3 `clipboard` message. The Mac viewer applies
+a pushed clipboard even when its automatic clipboard sharing for that device is off; phones and tablets ignore the
+flag, and older viewers treat it as a normal `clipboard` message. Automatic clipboard sync (`clip-sync`) stays
+phone ↔ tablet only.
+
 ### Host stdin commands (DexCast.app → dexcast-tablet-host)
 
 One per line: `window <CGWindowID>`, `display`, `extend on|off`, `record on|off`, `forget`.

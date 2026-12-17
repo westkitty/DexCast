@@ -7,6 +7,7 @@ import android.os.Handler
 import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
+import android.widget.Button
 import android.widget.TextView
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -21,7 +22,7 @@ class HomeActivity : Activity() {
     private lateinit var form: LinearLayout
     private lateinit var casting: TextView
     private lateinit var viewing: TextView
-    private lateinit var stopShare: View
+    private lateinit var stopShare: Button
     private lateinit var stopWatch: View
     private lateinit var deviceDetails: TextView
     private var lastAddresses: List<String>? = null
@@ -105,6 +106,8 @@ class HomeActivity : Activity() {
         // Same privacy cue as the Camera screen: a live camera is never shown in muted grey.
         casting.setTextColor(if (sharing && camera && liveCamera) BigUi.LIVE else BigUi.STUDIO_MUTED)
         if (viewing.text.toString() != watchLabel) viewing.text = watchLabel
+        val stopLabel = StudioPresentation.stopShareLabel(camera)
+        if (stopShare.text.toString() != stopLabel) stopShare.text = stopLabel
         stopShare.visibility = if (sharing) View.VISIBLE else View.GONE
         stopWatch.visibility = if (PeerReceiver.active) View.VISIBLE else View.GONE
         val ips = lanAddresses()

@@ -126,6 +126,17 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <string>_dexmirror._tcp</string>
     <string>_dexshare._tcp</string>
   </array>
+  <key>CFBundleURLTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleURLName</key>
+      <string>local.andrew.dexcast.routine</string>
+      <key>CFBundleURLSchemes</key>
+      <array>
+        <string>dexcast</string>
+      </array>
+    </dict>
+  </array>
 </dict>
 </plist>
 PLIST

@@ -34,6 +34,31 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) { TabletMirrorController.shared.stop() }
 
+    /// One-tap routines: dexcast://routine/<slug> from Shortcuts, a desktop button or a bookmark (scheme registered in Info.plist).
+    func application(_ application: NSApplication, open urls: [URL]) {
+        for url in urls { openRoutineLink(url) }
+    }
+
+    private func openRoutineLink(_ url: URL) {
+        let log = ChildStderrLog(label: "link")
+        let runner = RoutineRunner.shared
+        let routines = runner.library.all(phone: TabletViewers.shared.keys.first)
+        guard let routine = RoutineLink.routine(for: url, in: routines) else {
+            log.write("ignored \(url.absoluteString): not a known dexcast://routine/<name> link")
+            return
+        }
+        // A moment for a cold launch to finish setting up the mixer and tablet controllers.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            if runner.busy {
+                log.write("\(url.absoluteString): another routine is still running; \(routine.name) not started")
+                NSSound.beep()
+                return
+            }
+            log.write("\(url.absoluteString): running \(routine.name)")
+            runner.start(routine)
+        }
+    }
+
     func setupMenu() {
         statusItem?.button?.target = self
         statusItem?.button?.action = #selector(openStatusMenu(_:))

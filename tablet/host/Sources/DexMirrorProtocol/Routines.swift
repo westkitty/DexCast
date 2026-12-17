@@ -145,6 +145,50 @@ public struct RoutineLibrary: Codable, Equatable {
     public mutating func remove(_ id: String) { custom.removeAll { $0.id == id } }
 }
 
+// MARK: one-tap routine links
+
+/// dexcast://routine/<slug> links (Apple Shortcuts, a desktop button, a browser bookmark). The slug is a
+/// routine's id or its name in lowercase with dashes: dexcast://routine/sit-with-dexter,
+/// dexcast://routine/prepare-my-call (or prepare-call), dexcast://routine/tablet-remote-deck (or tablet-deck).
+/// Anything else, including other hosts, extra path parts or unknown names, is ignored.
+public enum RoutineLink {
+    public static let scheme = "dexcast"
+    public static let host = "routine"
+
+    /// "Prepare My Call" -> "prepare-my-call". Letters and digits only, joined by single dashes.
+    public static func slug(_ s: String) -> String {
+        var out = "", dash = false
+        for c in s.lowercased().unicodeScalars {
+            let alnum = (c.value >= 0x30 && c.value <= 0x39) || (c.value >= 0x61 && c.value <= 0x7A)
+            if alnum {
+                if dash && !out.isEmpty { out.append("-") }
+                out.unicodeScalars.append(c); dash = false
+            } else {
+                dash = true
+            }
+        }
+        return out
+    }
+
+    /// The slug a link names, or nil when it isn't a well-formed routine link.
+    public static func requestedSlug(_ url: URL) -> String? {
+        guard url.scheme?.lowercased() == scheme, url.host?.lowercased() == host else { return nil }
+        let parts = url.pathComponents.filter { $0 != "/" }
+        guard parts.count == 1 else { return nil }
+        let s = slug(parts[0])
+        return s.isEmpty ? nil : s
+    }
+
+    /// The routine a link names among the ones the app offers now (built-in and saved), or nil.
+    public static func routine(for url: URL, in routines: [Routine]) -> Routine? {
+        guard let want = requestedSlug(url) else { return nil }
+        return routines.first { slug($0.id) == want } ?? routines.first { slug($0.name) == want }
+    }
+
+    /// The link to copy for a routine.
+    public static func link(for r: Routine) -> String { "\(scheme)://\(host)/\(slug(r.name))" }
+}
+
 // MARK: C10 setup readiness (main app)
 
 /// One prerequisite, checked against the real state each time. `ok == nil` means DexCast can't tell yet.

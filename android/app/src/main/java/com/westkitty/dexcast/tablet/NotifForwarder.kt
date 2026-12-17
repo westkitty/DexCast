@@ -39,7 +39,7 @@ class NotifForwarder : NotificationListenerService() {
 
     override fun onNotificationRemoved(sbn: StatusBarNotification) {
         val was = synchronized(forwarded) { forwarded.remove(sbn.key) }
-        if (was && PeerBus.link != null) PeerExtras.post(NotifControl.remove(sbn.key))
+        if (was && PeerBus.has(ProtoB.NOTIFY)) PeerExtras.post(NotifControl.remove(sbn.key))
     }
 
     /** The tablet just connected: send what's in the shade now (newest 20). Called on the io thread. */
@@ -59,7 +59,7 @@ class NotifForwarder : NotificationListenerService() {
         if (seen(this).record(sbn.packageName, appName)) saveSeen(this)
         val ongoing = (n.flags and Notification.FLAG_ONGOING_EVENT) != 0 || (n.flags and Notification.FLAG_FOREGROUND_SERVICE) != 0
         val summary = (n.flags and Notification.FLAG_GROUP_SUMMARY) != 0
-        if (!NotifFilter.shouldForward(isOn(this) && PeerBus.link != null, sbn.packageName, packageName, ongoing, summary, title, text, muted(this))) return null
+        if (!NotifFilter.shouldForward(isOn(this) && PeerBus.has(ProtoB.NOTIFY), sbn.packageName, packageName, ongoing, summary, title, text, muted(this))) return null
         return PhoneNotification.of(sbn.key, sbn.packageName, appName, title, text, iconBase64(n), replyAction(n) != null, sbn.postTime)
     }
 

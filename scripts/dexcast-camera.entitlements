@@ -6,5 +6,8 @@
        (Mac camera input, and opening the virtual camera's input stream). Unrestricted: no Apple account needed. -->
   <key>com.apple.security.device.camera</key>
   <true/>
+  <!-- Test Microphone in the Webcam Mixer: with the hardened runtime, microphone input needs this too. -->
+  <key>com.apple.security.device.audio-input</key>
+  <true/>
 </dict>
 </plist>
