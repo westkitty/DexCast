@@ -14,7 +14,6 @@ image_mappings = {
     "dexter_failed.png": "1000094462.png"
 }
 
-icon_source = "1000094434.png"
 
 def crop_center_and_resize(src_path, dst_path, size=(512, 512)):
     from PIL import Image
@@ -109,16 +108,8 @@ def main():
         else:
             print(f"Source file {raw_name} not found for {name}.", file=sys.stderr)
             
-    # Render app icon
-    src_icon = os.path.join(raw_dir, icon_source)
-    dst_icon = os.path.join(assets_dir, "AppIcon.icns")
-    if os.path.exists(src_icon):
-        try:
-            generate_icns(src_icon, dst_icon)
-        except Exception as e:
-            print(f"Failed to generate AppIcon.icns: {e}", file=sys.stderr)
-    else:
-        print(f"Source file {icon_source} not found for AppIcon.", file=sys.stderr)
+    # 0.9.2: the app icons (macOS AppIcon.icns, Android launcher icons) come from the Studio Lens artwork:
+    # run scripts/make_icons.py. This script only prepares the Dexter state images.
 
     print("Asset preparation complete.")
     return 0
