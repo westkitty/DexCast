@@ -2,11 +2,12 @@
 # DexCast Build Automation Script
 set -euo pipefail
 
-ROOT="${DEXCAST_ROOT:-/Users/andrew/DexCast}"
+# Repo root: DEXCAST_ROOT if set, otherwise the folder above this script (works wherever it is cloned).
+ROOT="${DEXCAST_ROOT:-${0:A:h:h}}"
 APP="$ROOT/DexCast.app"
 MACOS="$APP/Contents/MacOS"
 RES="$APP/Contents/Resources"
-DESKTOP_APP="/Users/andrew/Desktop/DexCast.app"
+DESKTOP_APP="$HOME/Desktop/DexCast.app"
 
 echo "=== Building DexCast macOS App ==="
 
@@ -84,7 +85,8 @@ fi
 echo "Copying asset resources..."
 # Copy custom Dexter states if they exist
 if [ -d "$ROOT/assets" ]; then
-  find "$ROOT/assets" -name "*.png" -exec cp {} "$RES/" \;
+  # assets/raw holds the original source images; they are not used by the app, so keep them out of the bundle.
+  find "$ROOT/assets" -name "*.png" -not -path "$ROOT/assets/raw/*" -exec cp {} "$RES/" \;
   if [ -f "$ROOT/assets/AppIcon.icns" ]; then
     cp "$ROOT/assets/AppIcon.icns" "$RES/AppIcon.icns"
   fi

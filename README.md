@@ -26,12 +26,12 @@ You need: the MacBook Air and the tablet on the **same Wi-Fi** (5 GHz if you can
    ```
    git status --short
    ```
-3. Get the latest code (this branch until it's merged):
+3. Get the latest code (the tablet mirror is on `main`):
    ```
-   git fetch origin
+   git checkout main
    ```
    ```
-   git checkout feature/tablet-mirror
+   git pull
    ```
 4. Build the app (this also builds the tablet engine, `dexcast-tablet-host`):
    ```
@@ -187,10 +187,10 @@ Not verified on real hardware yet: see `docs/confidence-release/LEDGER.md` for w
 
 ## Fire Stick (legacy)
 
-## Quick Start
+### Quick Start
 
 1. **Launch the App**:
-   Run the compiled application located at `/Users/andrew/Desktop/DexCast.app` or `/Users/andrew/DexCast/DexCast.app`.
+   Run the compiled application located at `~/Desktop/DexCast.app` or `~/DexCast/DexCast.app`.
 2. **Dashboard Controls**:
    - Click the large orange **🐾 Sit With Dexter** button to connect ADB, wake up the Fire Stick, open Moonlight on TV, and start the Sunshine streaming host on your Mac.
    - Use the **Quick Cast** sidebar to run Android USB or Wi-Fi mirrors via `scrcpy`.
@@ -242,5 +242,10 @@ Located in the `scripts/` directory:
 - **`android/`**: the DexCast Tablet app (`./gradlew testDebugUnitTest assembleRelease`).
 - **`scripts/doctor.zsh`**: Gathers environment diagnostics and writes them to the log.
 - **`scripts/test.zsh`**: Performs script syntax validation (`zsh -n`) and checks app bundle structure integrity.
+- **`tablet/tools/`**: Python loopback tools for testing the protocol without a Mac or tablet. Run them from the repo root:
+  - `python3 -m unittest discover -s tablet/tests -p "test_protocol.py" -v`: protocol unit tests.
+  - `python3 -m unittest discover -s tablet/tests -p "test_loopback_e2e.py" -v`: loopback end-to-end test (needs `ffmpeg` with libx265).
+  - `python3 tablet/tools/loopback_streamer.py --pair-code 123456`: fake host that streams a test pattern to the Android app.
+  - `python3 tablet/tools/loopback_client.py --pair-code 123456 --seconds 5`: reference client for the loopback streamer.
 
 Logs are written with timestamps directly to `~/Library/Logs/dexcast.log`.

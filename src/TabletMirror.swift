@@ -154,16 +154,24 @@ final class TabletMirrorController: ObservableObject {
         p.standardInput = inp
         stdinPipe = inp
         p.standardOutput = out
-        p.standardError = FileHandle.nullDevice
+        // Keep the host's Status.log messages (written to stderr) in ~/Library/Logs/dexcast.log.
+        let err = Pipe()
+        let errLog = ChildStderrLog(label: "tablet host")
+        p.standardError = err
         out.fileHandleForReading.readabilityHandler = { [weak self] h in
             let d = h.availableData
             guard !d.isEmpty else { return }
             DispatchQueue.main.async { self?.consume(d) }
         }
+        // Drain stderr continuously so a chatty host can never block on a full pipe.
+        err.fileHandleForReading.readabilityHandler = { h in
+            errLog.receive(h.availableData, from: h)
+        }
         p.terminationHandler = { [weak self] proc in
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 out.fileHandleForReading.readabilityHandler = nil
+                err.fileHandleForReading.readabilityHandler = nil
                 self.process = nil
                 self.stdinPipe = nil
                 self.recording = false
@@ -1055,6 +1063,64 @@ struct TabletDevicesPanel: View {
             }
             TabletViewerPanel(viewer: devices.current)
                 .id(TabletViewers.model(devices.selected))
+        }
+    }
+}
+
+/// Appends lines from a child process's stderr (the helpers' Status.log messages, e.g.
+/// "bad control message", "audio capture failed") to ~/Library/Logs/dexcast.log, which the app's log view shows.
+/// Without this the messages were sent to /dev/null and lost.
+final class ChildStderrLog {
+    private static let writeLock = NSLock()
+    private let lock = NSLock()
+    private let label: String
+    private var pending = Data()
+
+    init(label: String) { self.label = label }
+
+    /// Call from the pipe's readabilityHandler. An empty chunk means end of file.
+    func receive(_ d: Data, from h: FileHandle) {
+        if d.isEmpty {
+            h.readabilityHandler = nil
+            lock.lock()
+            let rest = pending
+            pending.removeAll()
+            lock.unlock()
+            if !rest.isEmpty { write(String(decoding: rest, as: UTF8.self)) }
+            return
+        }
+        var lines: [String] = []
+        lock.lock()
+        pending.append(d)
+        while let nl = pending.firstIndex(of: 0x0A) {
+            lines.append(String(decoding: pending[pending.startIndex..<nl], as: UTF8.self))
+            pending.removeSubrange(pending.startIndex...nl)
+        }
+        // Guard against a child that writes endlessly without a newline.
+        if pending.count > 16_384 {
+            lines.append(String(decoding: pending, as: UTF8.self))
+            pending.removeAll()
+        }
+        lock.unlock()
+        for line in lines { write(line) }
+    }
+
+    private func write(_ raw: String) {
+        let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !line.isEmpty else { return }
+        let stamp = ISO8601DateFormatter().string(from: Date())
+        let text = Data("[\(stamp)] [\(label)] \(line)\n".utf8)
+        let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs")
+        let url = dir.appendingPathComponent("dexcast.log")
+        Self.writeLock.lock()
+        defer { Self.writeLock.unlock() }
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        if !FileManager.default.fileExists(atPath: url.path) {
+            try? text.write(to: url)
+        } else if let fh = try? FileHandle(forWritingTo: url) {
+            defer { try? fh.close() }
+            _ = try? fh.seekToEnd()
+            try? fh.write(contentsOf: text)
         }
     }
 }

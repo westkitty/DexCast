@@ -2,7 +2,7 @@
 # DexCast Doctor Diagnostics Script
 set -euo pipefail
 
-ROOT="/Users/andrew/DexCast"
+ROOT="${DEXCAST_ROOT:-${0:A:h:h}}"
 ACTION="$ROOT/bin/dexcast-action.zsh"
 LOG="$HOME/Library/Logs/dexcast.log"
 

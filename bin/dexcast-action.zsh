@@ -2,7 +2,7 @@
 # DexCast Action Handler Script
 set +e
 
-ROOT="/Users/andrew/DexCast"
+ROOT="${DEXCAST_ROOT:-${0:A:h:h}}"
 PROFILES="$ROOT/profiles"
 ACTIVE="$PROFILES/active-profile"
 LOG="$HOME/Library/Logs/dexcast.log"

@@ -146,16 +146,24 @@ final class WebcamMixerController: ObservableObject {
         p.environment = env
         let out = Pipe()
         p.standardOutput = out
-        p.standardError = FileHandle.nullDevice
+        // Keep the mixer's Status.log messages (written to stderr) in ~/Library/Logs/dexcast.log.
+        let err = Pipe()
+        let errLog = ChildStderrLog(label: "mixer")
+        p.standardError = err
         out.fileHandleForReading.readabilityHandler = { [weak self] h in
             let d = h.availableData
             if d.isEmpty { h.readabilityHandler = nil; return }
             let text = String(decoding: d, as: UTF8.self)
             DispatchQueue.main.async { self?.consume(text) }
         }
+        // Drain stderr continuously so a chatty mixer can never block on a full pipe.
+        err.fileHandleForReading.readabilityHandler = { h in
+            errLog.receive(h.availableData, from: h)
+        }
         p.terminationHandler = { [weak self] proc in
             DispatchQueue.main.async {
                 out.fileHandleForReading.readabilityHandler = nil
+                err.fileHandleForReading.readabilityHandler = nil
                 guard let self = self, self.process === proc else { return }
                 if let stop = self.lifecycle.requestStop() { self.lifecycle.confirmStopped(generation: stop) }
                 self.outputState = "stopped"; self.outputKind = "off"
