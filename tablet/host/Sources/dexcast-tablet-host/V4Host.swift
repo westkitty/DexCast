@@ -35,19 +35,34 @@ enum VirtualTabletDisplay {
         if desc.responds(to: NSSelectorFromString("setVendorID:")) { desc.setValue(NSNumber(value: UInt32(0xEEEE)), forKey: "vendorID") }
         if desc.responds(to: NSSelectorFromString("setProductID:")) { desc.setValue(NSNumber(value: UInt32(0xDC01)), forKey: "productID") }
         if desc.responds(to: NSSelectorFromString("setSerialNum:")) { desc.setValue(NSNumber(value: UInt32(1)), forKey: "serialNum") }
+        // 0.9.4: macOS 27.2.1 returns nil from initWithDescriptor: unless the descriptor has sRGB color primaries.
+        let primaries: [(String, String, CGFloat, CGFloat)] = [
+            ("setWhitePoint:", "whitePoint", 0.3127, 0.3290),
+            ("setRedPrimary:", "redPrimary", 0.6400, 0.3300),
+            ("setGreenPrimary:", "greenPrimary", 0.3000, 0.6000),
+            ("setBluePrimary:", "bluePrimary", 0.1500, 0.0600),
+        ]
+        for (setter, key, x, y) in primaries where desc.responds(to: NSSelectorFromString(setter)) {
+            desc.setValue(NSValue(point: NSPoint(x: x, y: y)), forKey: key)
+        }
 
         let initDesc = NSSelectorFromString("initWithDescriptor:")
         guard displayClass.instancesRespond(to: initDesc),
-              let allocated = (displayClass as AnyObject).perform(NSSelectorFromString("alloc"))?.takeUnretainedValue() as? NSObject,
-              let vd = allocated.perform(initDesc, with: desc)?.takeUnretainedValue() as? NSObject else { return nil }
+              let allocated = (displayClass as AnyObject).perform(NSSelectorFromString("alloc"))?.takeUnretainedValue() as? NSObject else { return nil }
+        guard let vd = allocated.perform(initDesc, with: desc)?.takeUnretainedValue() as? NSObject else {
+            Status.log("extend mode: CGVirtualDisplay initWithDescriptor: returned nil; mirroring instead")
+            return nil
+        }
 
-        typealias InitMode = @convention(c) (AnyObject, Selector, Double, Double, Double) -> Unmanaged<AnyObject>?
+        // 0.9.4: the real encoding of initWithWidth:height:refreshRate: is @32@0:8I16I20d24 (UInt32, UInt32, Double).
+        // Passing Double width/height put them in floating-point registers on ARM64 and corrupted the mode.
+        typealias InitMode = @convention(c) (AnyObject, Selector, UInt32, UInt32, Double) -> Unmanaged<AnyObject>?
         let initModeSel = NSSelectorFromString("initWithWidth:height:refreshRate:")
         guard modeClass.instancesRespond(to: initModeSel) else { return nil }
         func mode(_ w: Int, _ h: Int) -> AnyObject? {
             guard let m = (modeClass as AnyObject).perform(NSSelectorFromString("alloc"))?.takeUnretainedValue() else { return nil }
             let imp = unsafeBitCast(m.method(for: initModeSel), to: InitMode.self)
-            return imp(m, initModeSel, Double(w), Double(h), 60)?.takeUnretainedValue()
+            return imp(m, initModeSel, UInt32(w), UInt32(h), 60.0)?.takeUnretainedValue()
         }
         let settings = settingsClass.init()
         // HiDPI (Retina) keeps text readable on the 14.6" tablet: 1480x924 points on 2960x1848 pixels.
@@ -61,6 +76,7 @@ enum VirtualTabletDisplay {
         // 0.9.3: applySettings: returns BOOL; only report Extend if macOS really brought the display online.
         typealias ApplySettings = @convention(c) (AnyObject, Selector, AnyObject?) -> Bool
         let applied = unsafeBitCast(vd.method(for: apply), to: ApplySettings.self)(vd, apply, settings)
+        if !applied { Status.log("extend mode: CGVirtualDisplay applySettings: returned NO; mirroring instead") }
         guard applied,
               let idNum = vd.value(forKey: "displayID") as? NSNumber, idNum.uint32Value != 0 else { return nil }
         // The display can take a moment to come online; wait up to ~2 s.
