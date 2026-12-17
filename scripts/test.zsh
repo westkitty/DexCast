@@ -2,7 +2,7 @@
 # DexCast Test Suite
 set -euo pipefail
 
-ROOT="${DEXCAST_ROOT:-/Users/andrew/DexCast}"
+ROOT="${DEXCAST_ROOT:-${0:A:h:h}}"
 BIN_ACTION="$ROOT/bin/dexcast-action.zsh"
 BUILD_SCRIPT="$ROOT/scripts/build.zsh"
 DOCTOR_SCRIPT="$ROOT/scripts/doctor.zsh"
