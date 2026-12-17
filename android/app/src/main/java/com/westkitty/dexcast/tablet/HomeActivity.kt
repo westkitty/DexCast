@@ -5,7 +5,9 @@ import android.content.Intent
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.view.View
 import android.view.ViewGroup
+import android.widget.TextView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 
@@ -17,37 +19,96 @@ class HomeActivity : Activity() {
     private val ui by lazy { BigUi(this) }
     private val main = Handler(Looper.getMainLooper())
     private lateinit var form: LinearLayout
-    private var lastMenu: List<HomeMenu.Item>? = null
+    private lateinit var casting: TextView
+    private lateinit var viewing: TextView
+    private lateinit var stopShare: View
+    private lateinit var stopWatch: View
+    private lateinit var deviceDetails: TextView
     private var lastAddresses: List<String>? = null
     private val tick = object : Runnable { override fun run() { render(); main.postDelayed(this, 1500) } }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         PeerReceiver.init(this)
-        form = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(ui.dp(28), ui.dp(28), ui.dp(28), ui.dp(28)) }
+        form = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(ui.dp(18), ui.dp(16), ui.dp(18), ui.dp(22)) }
         val scroll = ScrollView(this).apply { setBackgroundColor(BigUi.BG); fitsSystemWindows = true }
-        scroll.addView(ui.centeredSetup(form), ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        scroll.addView(ui.centeredSetup(form, 920), ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         setContentView(scroll)
+        buildHome()
+        render()
     }
 
     override fun onResume() { super.onResume(); main.post(tick) }
     override fun onPause() { main.removeCallbacks(tick); super.onPause() }
 
+    private fun buildHome() {
+        form.addView(ui.title("DexCast").apply { isAccessibilityHeading = true })
+        val activity = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(ui.dp(14), ui.dp(8), ui.dp(14), ui.dp(12))
+            background = ui.studioSurface()
+        }
+        form.addView(activity, ui.full())
+        activity.addView(ui.label("Current activity", 20f).apply { isAccessibilityHeading = true })
+        casting = ui.label("", 18f, BigUi.STUDIO_MUTED).apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
+        viewing = ui.label("", 18f, BigUi.STUDIO_MUTED).apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
+        stopShare = ui.studioAction("Stop casting") { act(HomeMenu.Action.STOP_SHARING) }
+        stopWatch = ui.studioAction("Stop viewing") { act(HomeMenu.Action.STOP_WATCHING) }
+        activity.addView(casting)
+        activity.addView(stopShare, ui.full())
+        activity.addView(viewing)
+        activity.addView(stopWatch, ui.full())
+
+        form.addView(ui.label("What do you want to do?", 24f).apply { isAccessibilityHeading = true }, ui.full())
+        val config = resources.configuration
+        val wide = StudioPresentation.twoColumns(config.screenWidthDp, config.fontScale)
+        val items = HomeMenu.items(false, false)
+        for (pair in items.chunked(if (wide) 2 else 1)) {
+            if (!wide) {
+                val item = pair.single()
+                form.addView(ui.studioAction(item.label, item.hint, item.primary) { act(item.action) }, ui.full())
+                continue
+            }
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setBaselineAligned(false) }
+            form.addView(row, ui.full())
+            pair.forEachIndexed { index, item ->
+                row.addView(ui.studioAction(item.label, item.hint, item.primary) { act(item.action) },
+                    LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
+                        if (index > 0) marginStart = ui.dp(10)
+                    })
+            }
+            if (pair.size == 1) row.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f).apply { marginStart = ui.dp(10) })
+        }
+        deviceDetails = ui.label("", 18f, BigUi.STUDIO_MUTED)
+        form.addView(deviceDetails, ui.full())
+    }
+
     private fun render() {
+        val sharing = ShareService.running
+        val camera = ShareService.cameraOn
+        val liveCamera = ShareService.cameraLive
+        val source = PeerReceiver.source?.name
+        val destination = (ShareService.peerViewer ?: ShareService.viewerName).takeIf {
+            ShareService.activeServer?.hasViewer == true
+        }
+        val shareLabel = StudioPresentation.casting(sharing, camera, liveCamera, destination)
+        val watchLabel = StudioPresentation.viewing(
+            when (PeerReceiver.state) {
+                PeerReceiver.State.IDLE -> StudioPresentation.Watch.OFF
+                PeerReceiver.State.NEED_CODE -> StudioPresentation.Watch.PAIRING
+                PeerReceiver.State.CONNECTING -> StudioPresentation.Watch.CONNECTING
+                PeerReceiver.State.VIEWING -> StudioPresentation.Watch.VIEWING
+                PeerReceiver.State.LOST -> StudioPresentation.Watch.RECONNECTING
+            }, source,
+        )
+        if (casting.text.toString() != shareLabel) casting.text = shareLabel
+        if (viewing.text.toString() != watchLabel) viewing.text = watchLabel
+        stopShare.visibility = if (sharing) View.VISIBLE else View.GONE
+        stopWatch.visibility = if (PeerReceiver.active) View.VISIBLE else View.GONE
         val ips = lanAddresses()
-        val menu = HomeMenu.items(ShareService.running, PeerReceiver.active, ShareService.cameraOn, ShareService.cameraLive)
-        if (menu == lastMenu && ips == lastAddresses) return
-        lastMenu = menu
-        lastAddresses = ips
-        form.removeAllViews()
-        form.addView(ui.title("DexCast"))
-        if (ips.isNotEmpty()) form.addView(ui.label("This device: ${ips.joinToString("  ·  ")}", 18f, BigUi.SOFT))
-        for (item in menu) {
-            val b = if (item.danger) ui.bigButton(item.label, BigUi.DANGER) { act(item.action) }
-                    else if (item.primary) ui.bigButton(item.label) { act(item.action) }
-                    else ui.smallButton(item.label) { act(item.action) }
-            form.addView(b, ui.full())
-            if (item.hint.isNotEmpty()) form.addView(ui.label(item.hint, 18f, BigUi.SOFT))
+        if (ips != lastAddresses) {
+            lastAddresses = ips
+            deviceDetails.text = if (ips.isEmpty()) "No local network address" else "This device · ${ips.joinToString("  ·  ")}"
         }
     }
 
@@ -83,14 +144,14 @@ object HomeMenu {
         val out = ArrayList<Item>()
         if (sharing) out += Item(if (camera && cameraLive) "■ Stop camera (● CAMERA ON)" else if (camera) "■ Stop camera (ready, off)" else "■ Stop casting this screen", Action.STOP_SHARING, danger = true)
         if (watching) out += Item("■ Stop watching the other device", Action.STOP_WATCHING, danger = true)
-        out += Item("Phone ↔ Tablet", Action.PHONE_TABLET,
-            "Cast this screen to your other phone/tablet, or watch it here. Open this on BOTH devices.", primary = true)
-        out += Item("Camera: use as a webcam", Action.CAMERA,
-            "Front or back camera for the Mac's Webcam Mixer (Zoom, Brave, Jitsi), or to watch on your other phone/tablet.")
-        out += Item("Remote: use this as a touchpad", Action.REMOTE)
+        out += Item("Phone and tablet", Action.PHONE_TABLET,
+            "Cast or view another Android device. Open DexCast on both.", primary = true)
+        out += Item("Use as a webcam", Action.CAMERA,
+            "Send the front or back camera to the Mac’s Webcam Mixer or another Android device.")
+        out += Item("Control a device", Action.REMOTE, "Use this device as a touchpad and keyboard.")
         out += Item("View my Mac", Action.MAC_VIEWER,
             "Choose the Mac and enter its code when pairing.")
-        out += Item("Share this screen to my Mac", Action.SHARE_TO_MAC,
+        out += Item("Cast this screen to my Mac", Action.SHARE_TO_MAC,
             "On the Mac: DexCast → Tablet → Mac → View Tablet (leave Tablet IP blank).")
         return out
     }

@@ -62,3 +62,10 @@ Disabled controls: Corner only for PiP; Flip diagonal only for Diagonal; empty s
 - Notices are one inline line under the status, click to dismiss. No repeated alerts during a call; sheets only for explicit actions (position, readiness, scene naming, replacements).
 - Menus that list live things (sources, scenes) are not rebuilt while they are open; changes are applied when the menu closes.
 - The menu bar icon: pawprint = idle, video = mixer running without fresh frames, filled video = sending fresh frames, eye-slash = Privacy on.
+
+## Android studio parity
+
+- The launcher has the same order as the Mac: current activity, then intent-driven actions. It uses one action column on phones and two on tablets with sufficient width and normal font size. Actions use the same verbs without promising Mac-only capabilities.
+- Camera ready/off, active sharing, pairing, and reconnecting are represented separately. Stop controls stay next to their own activity. Updating session status must not recreate the action buttons.
+- The mixer deck shows the Mac's reported output while collapsed as well as expanded; draft, privacy, pause, and recording are text states. A command acknowledgment is separate from output status. A timeout says the Mac did not confirm, not that output changed. The Mac remains the source of truth.
+- Remote setup separates discovery and connection from the touchpad surface. It does not change pairing, permissions, or capture protocols.
