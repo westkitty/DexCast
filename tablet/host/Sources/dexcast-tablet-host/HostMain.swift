@@ -177,7 +177,7 @@ enum HostMain {
                 DisplayCatalog.preferredID = id
                 Status.log("extend mode: virtual display \(id) is shown on the tablet")
             } else {
-                Status.emit(["event": "error", "message": "Extend isn't available on this macOS (CGVirtualDisplay missing); mirroring instead."])
+                Status.emit(["event": "error", "message": "Extend couldn't create a second display on this Mac; mirroring instead."])
             }
         }
         CastSelection.windowID = opts.window

@@ -54,9 +54,9 @@ if [ -f "$ROOT/tablet/host/Package.swift" ]; then
   <key>CFBundleIdentifier</key>
   <string>local.andrew.dexcast.viewer</string>
   <key>CFBundleVersion</key>
-  <string>17</string>
+  <string>18</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.9.2</string>
+  <string>0.9.3</string>
   <key>CFBundleExecutable</key>
   <string>DexCastViewer</string>
   <key>CFBundleIconFile</key>
@@ -113,9 +113,9 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleIdentifier</key>
   <string>local.andrew.dexcast</string>
   <key>CFBundleVersion</key>
-  <string>17</string>
+  <string>18</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.9.2</string>
+  <string>0.9.3</string>
   <key>CFBundleExecutable</key>
   <string>DexCast</string>
   <key>CFBundleIconFile</key>
