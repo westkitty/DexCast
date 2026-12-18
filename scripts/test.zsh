@@ -32,6 +32,17 @@ check_zsh_syntax "$BIN_ACTION"
 check_zsh_syntax "$BUILD_SCRIPT"
 check_zsh_syntax "$DOCTOR_SCRIPT"
 check_zsh_syntax "$ROOT/scripts/ci-sign-macos.zsh"
+if [ -f "$ROOT/scripts/dexcast-update.sh" ]; then
+  if bash -n "$ROOT/scripts/dexcast-update.sh"; then
+    echo "✅ Bash Syntax Pass: dexcast-update.sh"
+  else
+    echo "❌ Bash Syntax Fail: dexcast-update.sh"
+    ERRORS=$((ERRORS + 1))
+  fi
+else
+  echo "❌ Missing script file: dexcast-update.sh"
+  ERRORS=$((ERRORS + 1))
+fi
 
 # 2. Check Swift source structure
 check_swift_file() {

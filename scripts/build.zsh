@@ -21,7 +21,7 @@ clang -c -framework Foundation -framework CoreGraphics "$ROOT/src/dexcast-virtua
 
 echo "Compiling Swift source..."
 # Confidence.swift is shared with the tablet host (unit tested there on Linux): output truth, readiness, lifecycle.
-xcrun swiftc -parse-as-library "$ROOT"/src/*.swift "$ROOT/tablet/host/Sources/DexMirrorProtocol/Confidence.swift" "$ROOT/tablet/host/Sources/DexMirrorProtocol/Routines.swift" "$ROOT/src/dexcast-virtual-display.o" -o "$MACOS/DexCast" -framework SwiftUI -framework AppKit -framework IOKit -framework Carbon -framework ServiceManagement
+xcrun swiftc -parse-as-library "$ROOT"/src/*.swift "$ROOT/tablet/host/Sources/DexMirrorProtocol/Confidence.swift" "$ROOT/tablet/host/Sources/DexMirrorProtocol/Routines.swift" "$ROOT/tablet/host/Sources/DexMirrorProtocol/ReleaseUpdate.swift" "$ROOT/src/dexcast-virtual-display.o" -o "$MACOS/DexCast" -framework SwiftUI -framework AppKit -framework IOKit -framework Carbon -framework ServiceManagement
 
 # 2b. Build the low-latency tablet mirror host (optional: failure doesn't affect Fire Stick casting)
 if [ -f "$ROOT/tablet/host/Package.swift" ]; then

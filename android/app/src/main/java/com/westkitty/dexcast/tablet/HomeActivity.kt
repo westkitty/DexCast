@@ -40,6 +40,9 @@ class HomeActivity : Activity() {
     private lateinit var stopShareBtn: Button
     private lateinit var stopWatchBtn: Button
     private lateinit var knobView: RadialRoleKnobView
+    private lateinit var updateBanner: Button
+    private var availableUpdate: ReleaseUpdate.ReleaseInfo? = null
+    private var downloadingUpdate = false
 
     private var discovery: Discovery? = null
     private var discoveredMacs: List<Pair<String, String>> = emptyList()
@@ -105,6 +108,24 @@ class HomeActivity : Activity() {
         })
         root.addView(topBar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
+        // Unobtrusive one-line "Update to vX.Y.Z" pill (hidden unless a newer GitHub release exists)
+        updateBanner = Button(this).apply {
+            text = "Update available"
+            isAllCaps = false
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            setTextColor(Color.WHITE)
+            background = pillDrawable(Color.rgb(36, 57, 88), Color.rgb(135, 178, 255))
+            minHeight = ui.dp(40)
+            minimumHeight = ui.dp(40)
+            setPadding(ui.dp(16), ui.dp(4), ui.dp(16), ui.dp(4))
+            visibility = View.GONE
+            setOnClickListener { startAppUpdate() }
+        }
+        root.addView(updateBanner, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = ui.dp(8)
+            gravity = Gravity.CENTER_HORIZONTAL
+        })
+
         // Compact active-session bar (only shown while casting, camera live, or viewing)
         activeBanner = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -151,6 +172,7 @@ class HomeActivity : Activity() {
             render()
         }
         render()
+        checkForAppUpdate()
     }
 
     override fun onStart() {
@@ -320,6 +342,42 @@ class HomeActivity : Activity() {
             .filter { it is java.net.Inet4Address && isLanAddress(it) }
             .mapNotNull { it.hostAddress }
     } catch (_: Exception) { emptyList() }
+
+    private fun checkForAppUpdate() {
+        UpdateChecker.checkForUpdate(this) { release ->
+            availableUpdate = release
+            if (release != null && !downloadingUpdate) {
+                updateBanner.text = "Update to ${release.tagName}  ·  tap to install"
+                updateBanner.isEnabled = true
+                updateBanner.visibility = View.VISIBLE
+            }
+        }
+    }
+
+    private fun startAppUpdate() {
+        val release = availableUpdate ?: return
+        if (downloadingUpdate) return
+        downloadingUpdate = true
+        updateBanner.isEnabled = false
+        updateBanner.text = "Downloading ${release.tagName}…"
+        UpdateChecker.downloadAndInstall(
+            activity = this,
+            release = release,
+            onProgress = { msg ->
+                updateBanner.text = msg
+                if (msg.startsWith("Installer opened")) {
+                    downloadingUpdate = false
+                    updateBanner.isEnabled = true
+                }
+            },
+            onError = { err ->
+                downloadingUpdate = false
+                updateBanner.isEnabled = true
+                updateBanner.text = "Update to ${release.tagName} (tap to retry)"
+                android.widget.Toast.makeText(this, err, android.widget.Toast.LENGTH_LONG).show()
+            },
+        )
+    }
 
     private fun act(a: HomeMenu.Action) {
         when (a) {
