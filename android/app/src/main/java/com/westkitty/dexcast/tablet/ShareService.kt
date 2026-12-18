@@ -253,6 +253,8 @@ class ShareService : Service() {
             wakeLock = pm.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "dexcast:camera").apply { acquire(4 * 60 * 60 * 1000L) }
         } else enc.start(p!!)
         encoder = enc; server = srv
+        // 0.9.5: release a share server left over from an earlier session so it can't hold the ports.
+        activeServer?.stop(); activeServer = null
         srv.start()
         activeServer = srv
         running = true
@@ -522,7 +524,8 @@ class ShareService : Service() {
         val info = NsdServiceInfo().apply {
             serviceName = "DexCast ${Build.MODEL ?: "Tablet"}"
             serviceType = ShareDefaults.SERVICE_TYPE
-            port = ShareDefaults.CONTROL_PORT
+            // 0.9.5: advertise the port actually bound (may be a fallback port if 47110 was busy).
+            port = server?.boundControlPort?.takeIf { it > 0 } ?: ShareDefaults.CONTROL_PORT
         }
         val l = object : NsdManager.RegistrationListener {
             override fun onServiceRegistered(i: NsdServiceInfo) {}
