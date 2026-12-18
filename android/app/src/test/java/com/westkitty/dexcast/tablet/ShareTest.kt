@@ -185,9 +185,16 @@ class ShareServerLoopbackTest {
                     // The fallback control port actually accepts connections.
                     Socket(loop, s.boundControlPort).use { c -> assertTrue(c.isConnected) }
                 } finally { s.stop() }
-                // stop() released the fallback ports: both can be bound again.
-                java.net.ServerSocket().use { it.reuseAddress = true; it.bind(InetSocketAddress(loop, fallbackTcp)) }
-                DatagramSocket(null).use { it.bind(InetSocketAddress(loop, fallbackUdp)) }
+                // stop() released the fallback ports: both can be bound again (short retry; the OS may lag a moment).
+                fun rebound(what: String, bind: () -> java.io.Closeable) {
+                    var last: Exception? = null
+                    repeat(20) {
+                        try { bind().close(); return } catch (e: Exception) { last = e; Thread.sleep(100) }
+                    }
+                    throw AssertionError("$what port $fallbackTcp/$fallbackUdp still held after stop(): $last")
+                }
+                rebound("control") { java.net.ServerSocket().apply { reuseAddress = true; bind(InetSocketAddress(loop, fallbackTcp)) } }
+                rebound("udp") { DatagramSocket(null).apply { bind(InetSocketAddress(loop, fallbackUdp)) } }
             }
         }
     }
