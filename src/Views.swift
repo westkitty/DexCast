@@ -753,6 +753,31 @@ struct LogView: View {
     }
 }
 
+struct UpdateBannerView: View {
+    @ObservedObject private var updater = AppUpdater.shared
+
+    var body: some View {
+        if let release = updater.availableRelease {
+            HStack(spacing: 10) {
+                Image(systemName: "arrow.down.circle.fill")
+                    .foregroundColor(.accentColor)
+                Text(updater.statusMessage ?? "DexCast \(release.tagName) is available")
+                    .font(.system(size: 12, weight: .semibold))
+                Spacer()
+                Button(updater.updating ? "Updating…" : "Update") {
+                    updater.promptAndInstall(release)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(updater.updating)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .background(Color.accentColor.opacity(0.14))
+        }
+    }
+}
+
 struct ContentView: View {
     @StateObject private var state = AppState.shared
     @State private var selectedTab = 0 // C01: Home ("What do you want to do?"); Tablet is 4, Fire Stick dashboard 1
@@ -807,6 +832,7 @@ struct ContentView: View {
             
             VStack(alignment: .leading, spacing: 0) {
                 CommandBar()
+                UpdateBannerView()
                 HeaderView(selectedTab: selectedTab, profileName: state.profileName)
                 
                 ScrollView {

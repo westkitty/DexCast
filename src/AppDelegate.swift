@@ -24,6 +24,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         MenuBarPrefs.applyDockIcon()
         // v8.5: the Webcam Mixer keeps "OBS Virtual Camera" fed (headless) with the user's mix or preset.
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { _ = WebcamMixerController.shared }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { Task { @MainActor in AppUpdater.shared.checkForUpdates(interactive: false) } }
         if TabletMirrorController.shared.autoStart {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) { TabletMirrorController.shared.start() }
         }
@@ -64,7 +65,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem?.button?.action = #selector(openStatusMenu(_:))
     }
 
-    @objc private func openStatusMenu(_ sender: NSStatusBarButton) {
+    @MainActor @objc private func openStatusMenu(_ sender: NSStatusBarButton) {
         let menu = NSMenu()
         rebuildMenu(menu)
         let anchor = NSPoint(x: sender.bounds.minX, y: sender.isFlipped ? sender.bounds.maxY : sender.bounds.minY)
@@ -79,7 +80,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         return i
     }
 
-    private func rebuildMenu(_ menu: NSMenu) {
+    @MainActor private func rebuildMenu(_ menu: NSMenu) {
         menu.removeAllItems()
         menu.autoenablesItems = false
         addMixerSection(menu)
@@ -111,6 +112,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         legacy.submenu = lsub
         menu.addItem(legacy)
         menu.addItem(NSMenuItem.separator())
+        if let available = AppUpdater.shared.availableRelease {
+            let banner = item("Update Available (\(available.tagName))…", #selector(installAppUpdate))
+            banner.toolTip = "Install DexCast \(available.tagName)"
+            menu.addItem(banner)
+        }
+        let checkUpdates = item("Check for Updates…", #selector(checkForAppUpdates))
+        checkUpdates.toolTip = "Check GitHub Releases for a newer version of DexCast"
+        menu.addItem(checkUpdates)
         let update = item("Update Android device…", #selector(updateAndroidDevice))
         update.toolTip = "Install the matching DexCast version on a connected Android device"
         menu.addItem(update)
@@ -168,6 +177,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func openMixer() { WebcamMixerController.shared.openWindow() }
     @objc func stopMixer() { WebcamMixerController.shared.stopAll() }
 
+    @objc func checkForAppUpdates() { Task { @MainActor in AppUpdater.shared.checkForUpdates(interactive: true) } }
+    @objc func installAppUpdate() { Task { @MainActor in AppUpdater.shared.promptAndInstall() } }
     @objc func updateAndroidDevice() { Task { @MainActor in AndroidUpdater.shared.start() } }
     @objc func toggleViewer() { TabletViewerController.shared.toggle() }
     @objc func setMirror() { TabletMirrorController.shared.setExtend(false) }

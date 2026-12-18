@@ -14,6 +14,8 @@ struct DexCastApp: App {
         .handlesExternalEvents(matching: [])
         .commands {
             CommandGroup(after: .appInfo) {
+                Button("Check for Updates…") { AppUpdater.shared.checkForUpdates(interactive: true) }
+                    .help("Check GitHub Releases for a newer version of DexCast")
                 Button("Update Android device…") { AndroidUpdater.shared.start() }
                     .help("Install the matching DexCast version on a connected Android device")
             }

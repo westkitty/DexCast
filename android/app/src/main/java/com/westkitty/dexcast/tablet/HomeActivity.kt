@@ -25,6 +25,9 @@ class HomeActivity : Activity() {
     private lateinit var stopShare: Button
     private lateinit var stopWatch: View
     private lateinit var deviceDetails: TextView
+    private lateinit var updateBanner: Button
+    private var availableUpdate: ReleaseUpdate.ReleaseInfo? = null
+    private var downloadingUpdate = false
     private var lastAddresses: List<String>? = null
     private val tick = object : Runnable { override fun run() { render(); main.postDelayed(this, 1500) } }
 
@@ -37,6 +40,7 @@ class HomeActivity : Activity() {
         setContentView(scroll)
         buildHome()
         render()
+        checkForAppUpdate()
     }
 
     override fun onResume() { super.onResume(); main.post(tick) }
@@ -44,6 +48,10 @@ class HomeActivity : Activity() {
 
     private fun buildHome() {
         form.addView(ui.title("DexCast").apply { isAccessibilityHeading = true })
+        updateBanner = ui.studioAction("Update available", "Tap to install", primary = true) { startAppUpdate() }.apply {
+            visibility = View.GONE
+        }
+        form.addView(updateBanner, ui.full())
         val activity = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(ui.dp(14), ui.dp(8), ui.dp(14), ui.dp(12))
@@ -123,6 +131,41 @@ class HomeActivity : Activity() {
             .filter { it is java.net.Inet4Address && isLanAddress(it) }
             .mapNotNull { it.hostAddress }
     } catch (_: Exception) { emptyList() }
+
+    private fun checkForAppUpdate() {
+        UpdateChecker.checkForUpdate(this) { release ->
+            availableUpdate = release
+            if (release != null && !downloadingUpdate) {
+                updateBanner.text = "Update to ${release.tagName}\nTap to download and install"
+                updateBanner.isEnabled = true
+                updateBanner.visibility = View.VISIBLE
+            }
+        }
+    }
+
+    private fun startAppUpdate() {
+        val release = availableUpdate ?: return
+        if (downloadingUpdate) return
+        downloadingUpdate = true
+        updateBanner.isEnabled = false
+        updateBanner.text = "Downloading ${release.tagName}…"
+        UpdateChecker.downloadAndInstall(
+            activity = this,
+            release = release,
+            onProgress = { msg ->
+                updateBanner.text = msg
+                if (msg.startsWith("Installer opened")) {
+                    downloadingUpdate = false
+                    updateBanner.isEnabled = true
+                }
+            },
+            onError = { err ->
+                downloadingUpdate = false
+                updateBanner.isEnabled = true
+                updateBanner.text = "Update to ${release.tagName} (retry)\n$err"
+            },
+        )
+    }
 
     private fun act(a: HomeMenu.Action) {
         when (a) {
