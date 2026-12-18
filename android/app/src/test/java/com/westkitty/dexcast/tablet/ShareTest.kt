@@ -161,6 +161,48 @@ class ShareServerLoopbackTest {
         return JSONObject(String(b))
     }
 
+    /** 0.9.5: both usual ports busy -> start() falls back to free OS-assigned ports instead of EADDRINUSE. */
+    @Test fun occupiedPortsFallBackToFreePorts() {
+        val loop = InetAddress.getLoopbackAddress()
+        java.net.ServerSocket().use { tcp ->
+            tcp.reuseAddress = true
+            tcp.bind(InetSocketAddress(loop, 0))
+            val occupiedTcpPort = tcp.localPort
+            DatagramSocket(null).use { u ->
+                u.reuseAddress = false   // so a second UDP bind on this port is refused
+                u.bind(InetSocketAddress(loop, 0))
+                val occupiedUdpPort = u.localPort
+                val s = ShareServer(PairingGate("424242"), Events(), controlPort = occupiedTcpPort, udpPort = occupiedUdpPort,
+                    bindAddress = loop, silenceTimeoutMs = 3000)
+                try {
+                    s.start()
+                    assertTrue("control port bound", s.boundControlPort > 0)
+                    assertTrue("udp port bound", s.boundUdpPort > 0)
+                    assertNotEquals(occupiedTcpPort, s.boundControlPort)
+                    assertNotEquals(occupiedUdpPort, s.boundUdpPort)
+                    // The fallback control port actually accepts connections.
+                    Socket(loop, s.boundControlPort).use { c -> assertTrue(c.isConnected) }
+                } finally { s.stop() }
+                assertEquals(-1, s.boundControlPort)
+                assertEquals(-1, s.boundUdpPort)
+            }
+        }
+    }
+
+    /** 0.9.5: free ports are still used as requested (no unnecessary fallback). */
+    @Test fun freePortsAreKept() {
+        val loop = InetAddress.getLoopbackAddress()
+        val tcpPort = java.net.ServerSocket(0, 1, loop).use { it.localPort }
+        val udpPort = DatagramSocket(null).use { it.bind(InetSocketAddress(loop, 0)); it.localPort }
+        val s = ShareServer(PairingGate("424242"), Events(), controlPort = tcpPort, udpPort = udpPort,
+            bindAddress = loop, silenceTimeoutMs = 3000)
+        try {
+            s.start()
+            assertEquals(tcpPort, s.boundControlPort)
+            assertEquals(udpPort, s.boundUdpPort)
+        } finally { s.stop() }
+    }
+
     @Test fun wrongCodeGetsRejectThenClose() {
         val ev = Events(); val s = server(ev)
         try {
