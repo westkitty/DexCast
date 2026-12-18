@@ -64,8 +64,9 @@ class MainActivity : Activity() {
     /** v8.11: short pill at the top ("Display 2 · External (LG)") after a four-finger swipe, and the one-time tip. */
     private lateinit var switchPill: TextView
     private lateinit var videoGestures: GestureDetector
-    private lateinit var mixerStrip: LinearLayout
-    private lateinit var mixerPill: Button
+    /** v0.9.7: the mixer controls live inside the draggable blue DexCast controls panel (no separate strip). */
+    private lateinit var mixerSection: LinearLayout
+    private lateinit var panelBody: MaxHeightScrollView
     private lateinit var mixerOutputStatus: TextView
     private lateinit var mixerCommandStatus: TextView
     private lateinit var mixerButtons: android.widget.HorizontalScrollView
@@ -81,7 +82,6 @@ class MainActivity : Activity() {
     private var ackCounter = 0
     private var mixerReceipt = ""
     private var mixerState: MixerState? = null
-    private var mixerExpanded = false
     private var preferMixerOpen = false
     private var autoOpenedMixer = false
     private val monitorSwipe by lazy { MonitorSwipe(minTravelPx = dp(140).toFloat()) }
@@ -97,6 +97,8 @@ class MainActivity : Activity() {
     }
     private lateinit var controls: LinearLayout
     private lateinit var controlsScroller: View
+    /** True while the blue "DexCast controls" pill's panel (screen buttons + mixer section) is open. */
+    private var panelOpen = false
     private lateinit var statusText: TextView
     private lateinit var hostsBox: LinearLayout
     private lateinit var ipField: EditText
@@ -130,6 +132,7 @@ class MainActivity : Activity() {
     // ---- v5
     private val prefs by lazy { getSharedPreferences("dexcast", MODE_PRIVATE) }
     private lateinit var dock: LinearLayout
+    private lateinit var panelColumn: LinearLayout
     private lateinit var handle: TextView
     private lateinit var autoBox: CheckBox
     private var modeButton: Button? = null
@@ -370,14 +373,25 @@ class MainActivity : Activity() {
             minHeight = dp(48)
             gravity = Gravity.CENTER
         }
+        controlsScroller = scroller
+        panelBody = MaxHeightScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
+            visibility = View.GONE
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_HORIZONTAL
+                addView(scroller, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            }.also { panelColumn = it })
+        }
         dock = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
             addView(handle, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(6) })
-            addView(scroller, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            addView(panelBody, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
             visibility = View.GONE
+            // Keep the whole panel (including the mixer section) on screen whenever its size changes.
+            addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> keepDockOnScreen() }
         }
-        controlsScroller = scroller
         attachDrag()
         root.addView(dock, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.START))
 
@@ -497,14 +511,13 @@ class MainActivity : Activity() {
             setPadding(dp(12), dp(4), dp(12), dp(4))
             tooltipText = help
         }
-        mixerStrip = LinearLayout(this).apply {
+        // v0.9.7: mixer controls are a section of the draggable blue DexCast controls panel.
+        mixerSection = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            gravity = Gravity.END
+            gravity = Gravity.CENTER_HORIZONTAL
             visibility = View.GONE
-        }
-        mixerPill = control("Mixer controls", "Open or close the webcam controls") {
-            mixerExpanded = !mixerExpanded
-            renderMixerStrip()
+            setPadding(dp(8), dp(6), dp(8), dp(8))
+            background = rounded(Color.argb(215, 16, 16, 20))
         }
         mixerOutputStatus = TextView(this).apply {
             textSize = 18f
@@ -521,9 +534,12 @@ class MainActivity : Activity() {
             maxWidth = dp(320)
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
-        mixerStrip.addView(mixerOutputStatus)
-        mixerStrip.addView(mixerPill)
-        mixerStrip.addView(mixerCommandStatus)
+        mixerSection.addView(label("Webcam mixer", 16f, Color.rgb(150, 190, 255)).apply {
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setPadding(dp(12), dp(2), dp(12), 0)
+        })
+        mixerSection.addView(mixerOutputStatus)
+        mixerSection.addView(mixerCommandStatus)
         mixerButtons = android.widget.HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
             addView(LinearLayout(this@MainActivity).apply {
@@ -547,17 +563,15 @@ class MainActivity : Activity() {
                 }
             })
         }
-        mixerStrip.addView(mixerButtons)
-        root.addView(mixerStrip, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM or Gravity.END).apply { setMargins(dp(8), 0, dp(8), dp(8)) })
+        mixerSection.addView(mixerButtons)
+        panelColumn.addView(mixerSection, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(6) })
     }
 
     private fun renderMixerStrip() {
         val state = mixerState
-        mixerStrip.visibility = if (state != null) View.VISIBLE else View.GONE
-        mixerButtons.visibility = if (state != null && mixerExpanded) View.VISIBLE else View.GONE
-        mixerPill.text = if (mixerExpanded) "Close mixer controls" else "Mixer controls"
-        mixerPill.contentDescription = mixerPill.text
+        mixerSection.visibility = if (DockPanelLogic.showMixerSection(state != null, panelOpen)) View.VISIBLE else View.GONE
+        mixerButtons.visibility = if (state != null) View.VISIBLE else View.GONE
         val status = state?.let { StudioPresentation.output(it.privacy, it.zoomOutput, it.preview, it.output, it.recording) }.orEmpty()
         if (mixerOutputStatus.text.toString() != status) mixerOutputStatus.text = status
         if (state == null) { pendingAck = null; mixerReceipt = "" }
@@ -566,7 +580,8 @@ class MainActivity : Activity() {
             mixerReceipt = "Confirmed by the Mac"
         }
         if (mixerCommandStatus.text.toString() != mixerReceipt) mixerCommandStatus.text = mixerReceipt
-        mixerCommandStatus.visibility = if (mixerExpanded && mixerReceipt.isNotEmpty()) View.VISIBLE else View.GONE
+        mixerCommandStatus.visibility = if (mixerReceipt.isNotEmpty()) View.VISIBLE else View.GONE
+        fitPanelBody()
         mixerMain.isEnabled = state?.layout in MixerControl.mainLayouts && !state?.slots.isNullOrEmpty()
         mixerHide.isEnabled = !state?.slots.isNullOrEmpty()
         mixerOutput.isEnabled = state?.zoomOutput != null
@@ -676,9 +691,30 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun toggleControls() {
-        controlsScroller.visibility = if (controlsScroller.visibility == View.VISIBLE) View.GONE else View.VISIBLE
-        handle.contentDescription = if (controlsScroller.visibility == View.VISIBLE) "Close DexCast controls" else "Open DexCast controls"
+    private fun toggleControls() = setPanelOpen(!panelOpen)
+
+    private fun setPanelOpen(open: Boolean) {
+        panelOpen = open
+        panelBody.visibility = if (open) View.VISIBLE else View.GONE
+        handle.contentDescription = if (open) "Close DexCast controls" else "Open DexCast controls"
+        if (::mixerSection.isInitialized) renderMixerStrip() else fitPanelBody()
+    }
+
+    /** Cap the open panel's height to the screen so it scrolls instead of running off the bottom. */
+    private fun fitPanelBody() {
+        if (!::panelBody.isInitialized || root.height <= 0) return
+        val cap = DockPanelLogic.bodyMaxHeight(root.height, handle.height, dp(6), dp(8))
+        if (panelBody.maxHeightPx != cap) { panelBody.maxHeightPx = cap; panelBody.requestLayout() }
+        dock.post { keepDockOnScreen() }
+    }
+
+    /** Nudge the draggable panel back inside the screen (e.g. after it grows with the mixer controls). */
+    private fun keepDockOnScreen() {
+        if (dock.visibility != View.VISIBLE || root.width <= 0 || root.height <= 0) return
+        val nx = DockPanelLogic.clamp(dock.x, root.width.toFloat(), dock.width.toFloat())
+        val ny = DockPanelLogic.clamp(dock.y, root.height.toFloat(), dock.height.toFloat())
+        if (nx != dock.x) dock.x = nx
+        if (ny != dock.y) dock.y = ny
     }
 
     @Suppress("DEPRECATION")
@@ -833,11 +869,10 @@ class MainActivity : Activity() {
             if (current() && MixerControl.isState(o)) main.post {
                 if (current() && conn?.has(MixerControl.FEATURE) == true) {
                     mixerState = MixerControl.parseState(o)
-                    if (mixerState == null) {
-                        mixerExpanded = false
-                    } else if (preferMixerOpen && !autoOpenedMixer) {
-                        mixerExpanded = true
+                    if (mixerState != null && preferMixerOpen && !autoOpenedMixer) {
+                        // "webcam mixer" on the role knob: open the unified blue panel straight to the mixer controls.
                         autoOpenedMixer = true
+                        setPanelOpen(true)
                     }
                     renderMixerStrip()
                 }
@@ -855,6 +890,7 @@ class MainActivity : Activity() {
         videoRow.visibility = View.VISIBLE
         overlay.visibility = if (showStats) View.VISIBLE else View.GONE
         dock.visibility = View.VISIBLE
+        if (preferMixerOpen) setPanelOpen(true)
         placeDock()
         screenButtons[1].isEnabled = w.displays.size > 1
         screenButtons[2].isEnabled = w.displays.size > 1
@@ -931,7 +967,6 @@ class MainActivity : Activity() {
         releaseDecoder(0); releaseDecoder(1)
         welcome = null
         mixerState = null
-        mixerExpanded = false
         autoOpenedMixer = false
         renderMixerStrip()
         monitorSwipe.onTouch(0, 0f, 0f)
@@ -941,7 +976,7 @@ class MainActivity : Activity() {
         if (!reconnectPending && conn == null) wifiLock?.let { if (it.isHeld) it.release() }.also { wifiLock = null }
         videoRow.visibility = View.GONE
         overlay.visibility = View.GONE
-        controlsScroller.visibility = View.GONE
+        setPanelOpen(false)
         dock.visibility = View.GONE
         connectPanel.visibility = View.VISIBLE
         goImmersive()
@@ -1189,8 +1224,8 @@ class MainActivity : Activity() {
                     val dx = ev.rawX - downX; val dy = ev.rawY - downY
                     if (!dragging && (abs(dx) > slop || abs(dy) > slop)) dragging = true
                     if (dragging) {
-                        dock.x = (startX + dx).coerceIn(0f, (root.width - dock.width).toFloat().coerceAtLeast(0f))
-                        dock.y = (startY + dy).coerceIn(0f, (root.height - dock.height).toFloat().coerceAtLeast(0f))
+                        dock.x = DockPanelLogic.clamp(startX + dx, root.width.toFloat(), dock.width.toFloat())
+                        dock.y = DockPanelLogic.clamp(startY + dy, root.height.toFloat(), dock.height.toFloat())
                     }
                 }
                 MotionEvent.ACTION_UP -> if (dragging) {
@@ -1204,8 +1239,9 @@ class MainActivity : Activity() {
     private fun placeDock() {
         root.post {
             val fx = prefs.getFloat("dockX", -1f); val fy = prefs.getFloat("dockY", -1f)
-            dock.x = if (fx >= 0) (fx * root.width).coerceIn(0f, (root.width - dock.width).toFloat().coerceAtLeast(0f)) else ((root.width - handle.width) / 2f).coerceAtLeast(0f)
-            dock.y = if (fy >= 0) (fy * root.height).coerceIn(0f, (root.height - dock.height).toFloat().coerceAtLeast(0f)) else dp(12).toFloat()
+            dock.x = if (fx >= 0) DockPanelLogic.clamp(fx * root.width, root.width.toFloat(), dock.width.toFloat()) else ((root.width - handle.width) / 2f).coerceAtLeast(0f)
+            dock.y = if (fy >= 0) DockPanelLogic.clamp(fy * root.height, root.height.toFloat(), dock.height.toFloat()) else dp(12).toFloat()
+            fitPanelBody()
         }
     }
 
