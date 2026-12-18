@@ -19,7 +19,7 @@ import java.util.concurrent.Executors
  */
 object ReleaseUpdate {
     const val LATEST_RELEASE_API = "https://api.github.com/repos/westkitty/DexCast/releases/latest"
-    private val SEMVER_REGEX = Regex("^v?(\d+)\.(\d+)\.(\d+)$")
+    private val SEMVER_REGEX = Regex("""^v?(\d+)\.(\d+)\.(\d+)$""")
     private val HEX64_REGEX = Regex("^[0-9a-fA-F]{64}$")
 
     data class SemVer(val major: Int, val minor: Int, val patch: Int) : Comparable<SemVer> {
