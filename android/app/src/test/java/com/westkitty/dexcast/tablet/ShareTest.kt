@@ -174,8 +174,10 @@ class ShareServerLoopbackTest {
                 val occupiedUdpPort = u.localPort
                 val s = ShareServer(PairingGate("424242"), Events(), controlPort = occupiedTcpPort, udpPort = occupiedUdpPort,
                     bindAddress = loop, silenceTimeoutMs = 3000)
+                var fallbackTcp = -1; var fallbackUdp = -1
                 try {
                     s.start()
+                    fallbackTcp = s.boundControlPort; fallbackUdp = s.boundUdpPort
                     assertTrue("control port bound", s.boundControlPort > 0)
                     assertTrue("udp port bound", s.boundUdpPort > 0)
                     assertNotEquals(occupiedTcpPort, s.boundControlPort)
@@ -183,8 +185,9 @@ class ShareServerLoopbackTest {
                     // The fallback control port actually accepts connections.
                     Socket(loop, s.boundControlPort).use { c -> assertTrue(c.isConnected) }
                 } finally { s.stop() }
-                assertEquals(-1, s.boundControlPort)
-                assertEquals(-1, s.boundUdpPort)
+                // stop() released the fallback ports: both can be bound again.
+                java.net.ServerSocket().use { it.reuseAddress = true; it.bind(InetSocketAddress(loop, fallbackTcp)) }
+                DatagramSocket(null).use { it.bind(InetSocketAddress(loop, fallbackUdp)) }
             }
         }
     }
