@@ -540,7 +540,7 @@ class PeerActivity : Activity() {
         inviting = true
         senderNote = "Asking ${t.name}…"
         render()
-        val invite = PeerInvite(myId, cleanPeerName(myName) ?: "Android", ShareDefaults.CONTROL_PORT)
+        val invite = PeerInvite(myId, cleanPeerName(myName) ?: "Android", ShareService.activeServer?.boundControlPort?.takeIf { it > 0 } ?: ShareDefaults.CONTROL_PORT)
         Thread {
             var err: String? = null
             val r = try { PeerLinkClient.invite(t.host, t.port, invite) } catch (e: Exception) { err = e.message ?: e.javaClass.simpleName; null }

@@ -29,8 +29,8 @@ android {
         // KEY_LOW_LATENCY, MediaStore Downloads) are gated at runtime and unchanged on 11+.
         minSdk = 26
         targetSdk = 35
-        versionCode = 19
-        versionName = "0.9.4"
+        versionCode = 20
+        versionName = "0.9.5"
     }
 
     buildTypes {

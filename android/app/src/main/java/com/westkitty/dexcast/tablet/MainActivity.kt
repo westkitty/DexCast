@@ -82,6 +82,8 @@ class MainActivity : Activity() {
     private var mixerReceipt = ""
     private var mixerState: MixerState? = null
     private var mixerExpanded = false
+    private var preferMixerOpen = false
+    private var autoOpenedMixer = false
     private val monitorSwipe by lazy { MonitorSwipe(minTravelPx = dp(140).toFloat()) }
     private var swipeTipShown = false
     private val hidePill = Runnable {
@@ -159,6 +161,7 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         preferHighestRefreshRate()
+        preferMixerOpen = intent?.getBooleanExtra(EXTRA_OPEN_MIXER, false) == true
         buildUi()
         setContentView(root)
         discovery = Discovery(this, onStatus = { message ->
@@ -380,8 +383,8 @@ class MainActivity : Activity() {
 
         connectPanel = ScrollView(this).apply { fitsSystemWindows = true }
         val form = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(24), dp(28), dp(24), dp(28)) }
-        form.addView(label("View my Mac", 34f).apply { typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL) })
-        form.addView(label("Start Cast to Tablet on the Mac. Then choose it here.", 20f, Color.rgb(215, 215, 215))
+        form.addView(label(if (preferMixerOpen) "Webcam Mixer" else "View my Mac", 34f).apply { typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL) })
+        form.addView(label(if (preferMixerOpen) "Connect to your MacBook to switch cameras, layouts, scenes, and privacy." else "Start Cast to Tablet on the Mac. Then choose it here.", 20f, Color.rgb(215, 215, 215))
             .apply { setPadding(0, dp(8), 0, dp(16)) })
         form.addView(label("Macs on this Wi-Fi", 22f))
         hostsBox = LinearLayout(this).apply {
@@ -830,7 +833,12 @@ class MainActivity : Activity() {
             if (current() && MixerControl.isState(o)) main.post {
                 if (current() && conn?.has(MixerControl.FEATURE) == true) {
                     mixerState = MixerControl.parseState(o)
-                    if (mixerState == null) mixerExpanded = false
+                    if (mixerState == null) {
+                        mixerExpanded = false
+                    } else if (preferMixerOpen && !autoOpenedMixer) {
+                        mixerExpanded = true
+                        autoOpenedMixer = true
+                    }
                     renderMixerStrip()
                 }
             }
@@ -924,6 +932,7 @@ class MainActivity : Activity() {
         welcome = null
         mixerState = null
         mixerExpanded = false
+        autoOpenedMixer = false
         renderMixerStrip()
         monitorSwipe.onTouch(0, 0f, 0f)
     }
@@ -1398,6 +1407,7 @@ class MainActivity : Activity() {
     }
 
     companion object {
+        const val EXTRA_OPEN_MIXER = "open_mixer"
         private val BUTTON = Color.rgb(48, 52, 64)
         private val ACCENT = Color.rgb(37, 99, 235)
         private val DANGER = Color.rgb(170, 40, 50)

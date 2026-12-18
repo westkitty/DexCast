@@ -209,14 +209,76 @@ class ShareServer(
         }
     }
 
-    fun start() {
-        running = true
-        server = ServerSocket().apply { reuseAddress = true; bind(InetSocketAddress(bindAddress, controlPort)) }
-        udp = DatagramSocket(null).apply {
-            reuseAddress = true
-            bind(InetSocketAddress(bindAddress, udpPort))
+    /**
+     * 0.9.5: something else on the phone (a stuck earlier session, an adb forward) can hold 47110/47112,
+     * which made start() fail with EADDRINUSE. Try the usual port first; if it is busy, let the OS pick a
+     * free one. Viewers learn the real ports from Bonjour (TCP) and the welcome message (UDP).
+     */
+    private fun bindControl(): ServerSocket {
+        val first = ServerSocket()
+        try {
+            first.reuseAddress = true
+            first.bind(InetSocketAddress(bindAddress, controlPort))
+            return first
+        } catch (e: java.net.BindException) {
+            try { first.close() } catch (_: Exception) {}
+            if (controlPort == 0) throw e
+        } catch (e: Exception) {
+            try { first.close() } catch (_: Exception) {}
+            throw e
+        }
+        val fallback = ServerSocket()
+        try {
+            fallback.reuseAddress = true
+            fallback.bind(InetSocketAddress(bindAddress, 0))
+            return fallback
+        } catch (e: Exception) {
+            try { fallback.close() } catch (_: Exception) {}
+            throw e
+        }
+    }
+
+    private fun bindUdp(): DatagramSocket {
+        fun open(port: Int): DatagramSocket {
+            val d = DatagramSocket(null)
+            try {
+                d.reuseAddress = true
+                d.bind(InetSocketAddress(bindAddress, port))
+                return d
+            } catch (e: Exception) {
+                try { d.close() } catch (_: Exception) {}
+                throw e
+            }
+        }
+        val sock = try {
+            open(udpPort)
+        } catch (e: java.net.BindException) {
+            if (udpPort == 0) throw e
+            open(0)
+        }
+        sock.apply {
             try { trafficClass = 0xA0 } catch (_: Exception) {}   // DSCP CS5 (video), best effort
             sendBufferSize = 4 shl 20
+        }
+        return sock
+    }
+
+    fun start() {
+        running = true
+        server = try {
+            bindControl()
+        } catch (e: Exception) {
+            running = false
+            throw e
+        }
+        udp = try {
+            bindUdp()
+        } catch (e: Exception) {
+            // Don't leak the control socket if the video socket can't be bound.
+            try { server?.close() } catch (_: Exception) {}
+            server = null
+            running = false
+            throw e
         }
         thread("share-accept") { acceptLoop() }
         thread("share-udp") { udpLoop() }
