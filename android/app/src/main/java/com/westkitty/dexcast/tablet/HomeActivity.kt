@@ -299,21 +299,17 @@ class HomeActivity : Activity() {
 
     private fun showNetworkInfoDialog() {
         val ips = lanAddresses()
-        val ipLine = if (ips.isEmpty()) "No local network address" else ips.joinToString("
-")
+        val ipLine = if (ips.isEmpty()) "No local network address" else ips.joinToString("\n")
         val macsLine = if (discoveredMacs.isEmpty()) {
             "No MacBooks found on Wi-Fi yet"
         } else {
-            discoveredMacs.joinToString("
-") { "${it.first} (${it.second})" }
+            discoveredMacs.joinToString("\n") { "${it.first} (${it.second})" }
         }
+        val model = Build.MODEL ?: "Android"
+        val msg = "This device ($model):\n$ipLine\n\nDiscovered MacBooks:\n$macsLine"
         AlertDialog.Builder(this)
             .setTitle("Device & network info")
-            .setMessage("This device (${Build.MODEL ?: "Android"}):
-$ipLine
-
-Discovered MacBooks:
-$macsLine")
+            .setMessage(msg)
             .setPositiveButton("OK", null)
             .show()
     }
