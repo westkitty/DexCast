@@ -1,120 +1,321 @@
 package com.westkitty.dexcast.tablet
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.Intent
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.text.InputType
+import android.util.TypedValue
+import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
-import android.widget.TextView
+import android.widget.EditText
 import android.widget.LinearLayout
-import android.widget.ScrollView
+import android.widget.PopupMenu
+import android.widget.TextView
 
 /**
- * v7.2: the one DexCast icon. Pick what to do here (it used to be three separate launcher icons).
- * The Current activity card on top says what is running, with its own Stop button next to it.
+ * Main launcher screen: clearly labels this Android device and the target MacBook,
+ * with a tactile 4-way central cyan knob to pull/drag/push (or tap) into a role:
+ * Top = mirror MacBook screen, Right = cast to MacBook,
+ * Bottom = webcam for MacBook, Left = webcam mixer.
  */
 class HomeActivity : Activity() {
     private val ui by lazy { BigUi(this) }
     private val main = Handler(Looper.getMainLooper())
-    private lateinit var form: LinearLayout
-    private lateinit var casting: TextView
-    private lateinit var viewing: TextView
-    private lateinit var stopShare: Button
-    private lateinit var stopWatch: View
-    private lateinit var deviceDetails: TextView
-    private var lastAddresses: List<String>? = null
+    private val homePrefs by lazy { getSharedPreferences(PREFS_HOME, MODE_PRIVATE) }
+    private val macPrefs by lazy { getSharedPreferences("dexcast", MODE_PRIVATE) }
+
+    private lateinit var deviceLabelText: TextView
+    private lateinit var macTargetText: TextView
+    private lateinit var activeBanner: LinearLayout
+    private lateinit var activeStatusText: TextView
+    private lateinit var stopShareBtn: Button
+    private lateinit var stopWatchBtn: Button
+    private lateinit var knobView: RadialRoleKnobView
+
+    private var discovery: Discovery? = null
+    private var discoveredMacs: List<Pair<String, String>> = emptyList()
     private val tick = object : Runnable { override fun run() { render(); main.postDelayed(this, 1500) } }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         PeerReceiver.init(this)
-        form = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(ui.dp(18), ui.dp(16), ui.dp(18), ui.dp(22)) }
-        val scroll = ScrollView(this).apply { setBackgroundColor(BigUi.BG); fitsSystemWindows = true }
-        scroll.addView(ui.centeredSetup(form, 920), ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-        setContentView(scroll)
-        buildHome()
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(RadialRoleKnobView.BG_COLOR)
+            fitsSystemWindows = true
+            setPadding(ui.dp(18), ui.dp(14), ui.dp(18), ui.dp(16))
+        }
+
+        // Top bar: clear device label + target MacBook on left, compact Tools menu on right
+        val topBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val identityCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+
+        deviceLabelText = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
+            setTextColor(Color.WHITE)
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setPadding(ui.dp(4), ui.dp(2), ui.dp(8), ui.dp(2))
+            contentDescription = "This device name. Tap to rename."
+            setOnClickListener { showRenameDialog() }
+        }
+        macTargetText = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            setTextColor(Color.rgb(160, 228, 236))
+            background = pillDrawable(Color.rgb(38, 48, 56), Color.rgb(66, 98, 108))
+            setPadding(ui.dp(12), ui.dp(5), ui.dp(12), ui.dp(5))
+            setOnClickListener { startActivity(Intent(this@HomeActivity, MainActivity::class.java)) }
+        }
+        identityCol.addView(deviceLabelText)
+        identityCol.addView(
+            macTargetText,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = ui.dp(4)
+            },
+        )
+        topBar.addView(identityCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+        val moreBtn = Button(this).apply {
+            text = "Tools"
+            isAllCaps = false
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            setTextColor(Color.rgb(225, 235, 240))
+            background = pillDrawable(Color.rgb(42, 46, 56), Color.rgb(84, 96, 112))
+            minHeight = ui.dp(44)
+            minimumHeight = ui.dp(44)
+            setPadding(ui.dp(16), ui.dp(8), ui.dp(16), ui.dp(8))
+            setOnClickListener { openToolsMenu(this) }
+        }
+        topBar.addView(moreBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            marginStart = ui.dp(10)
+        })
+        root.addView(topBar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+        // Compact active-session bar (only shown while casting, camera live, or viewing)
+        activeBanner = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = pillDrawable(Color.rgb(36, 42, 52), Color.rgb(92, 108, 128))
+            setPadding(ui.dp(12), ui.dp(8), ui.dp(12), ui.dp(8))
+            visibility = View.GONE
+        }
+        activeStatusText = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            setTextColor(Color.WHITE)
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        stopShareBtn = compactDangerButton(StudioPresentation.STOP_CASTING) { act(HomeMenu.Action.STOP_SHARING) }
+        stopWatchBtn = compactDangerButton(StudioPresentation.STOP_VIEWING) { act(HomeMenu.Action.STOP_WATCHING) }
+        activeBanner.addView(activeStatusText, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        activeBanner.addView(stopShareBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            marginStart = ui.dp(8)
+        })
+        activeBanner.addView(stopWatchBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            marginStart = ui.dp(8)
+        })
+        root.addView(activeBanner, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = ui.dp(10)
+        })
+
+        // Center hero: tactile 4-way radial role knob
+        knobView = RadialRoleKnobView(this) { role -> launchRole(role) }
+        root.addView(knobView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+
+        // Subtle one-line guidance footer
+        val hint = TextView(this).apply {
+            text = "Pull the cyan knob to a role — or tap any pad"
+            gravity = Gravity.CENTER
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setTextColor(Color.rgb(160, 174, 184))
+            setPadding(ui.dp(8), ui.dp(4), ui.dp(8), ui.dp(4))
+        }
+        root.addView(hint, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+        setContentView(root)
+        discovery = Discovery(this) { hosts ->
+            discoveredMacs = hosts
+            render()
+        }
         render()
     }
 
-    override fun onResume() { super.onResume(); main.post(tick) }
-    override fun onPause() { main.removeCallbacks(tick); super.onPause() }
+    override fun onStart() {
+        super.onStart()
+        discovery?.start()
+    }
 
-    private fun buildHome() {
-        form.addView(ui.title("DexCast").apply { isAccessibilityHeading = true })
-        val activity = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(ui.dp(14), ui.dp(8), ui.dp(14), ui.dp(12))
-            background = ui.studioSurface()
-        }
-        form.addView(activity, ui.full())
-        activity.addView(ui.label("Current activity", 20f).apply { isAccessibilityHeading = true })
-        casting = ui.label("", 18f, BigUi.STUDIO_MUTED).apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
-        viewing = ui.label("", 18f, BigUi.STUDIO_MUTED).apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
-        stopShare = ui.studioAction(StudioPresentation.STOP_CASTING, danger = true) { act(HomeMenu.Action.STOP_SHARING) }
-        stopWatch = ui.studioAction(StudioPresentation.STOP_VIEWING, danger = true) { act(HomeMenu.Action.STOP_WATCHING) }
-        activity.addView(casting)
-        activity.addView(stopShare, ui.full())
-        activity.addView(viewing)
-        activity.addView(stopWatch, ui.full())
+    override fun onResume() {
+        super.onResume()
+        knobView.resetToIdle()
+        main.post(tick)
+    }
 
-        form.addView(ui.label("What do you want to do?", 24f).apply { isAccessibilityHeading = true }, ui.full())
-        val config = resources.configuration
-        val wide = StudioPresentation.twoColumns(config.screenWidthDp, config.fontScale)
-        val items = HomeMenu.items(false, false)
-        for (pair in items.chunked(if (wide) 2 else 1)) {
-            if (!wide) {
-                val item = pair.single()
-                form.addView(ui.studioAction(item.label, item.hint, item.primary) { act(item.action) }, ui.full())
-                continue
-            }
-            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setBaselineAligned(false) }
-            form.addView(row, ui.full())
-            pair.forEachIndexed { index, item ->
-                row.addView(ui.studioAction(item.label, item.hint, item.primary) { act(item.action) },
-                    LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
-                        if (index > 0) marginStart = ui.dp(10)
-                    })
-            }
-            if (pair.size == 1) row.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f).apply { marginStart = ui.dp(10) })
-        }
-        deviceDetails = ui.label("", 18f, BigUi.STUDIO_MUTED)
-        form.addView(deviceDetails, ui.full())
+    override fun onPause() {
+        main.removeCallbacks(tick)
+        super.onPause()
+    }
+
+    override fun onStop() {
+        discovery?.stop()
+        super.onStop()
+    }
+
+    private fun pillDrawable(fill: Int, stroke: Int) = GradientDrawable().apply {
+        cornerRadius = ui.dp(18).toFloat()
+        setColor(fill)
+        setStroke(ui.dp(1), stroke)
+    }
+
+    private fun compactDangerButton(label: String, onClick: () -> Unit) = Button(this).apply {
+        text = label
+        isAllCaps = false
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+        setTextColor(Color.WHITE)
+        background = pillDrawable(Color.rgb(138, 38, 46), Color.rgb(255, 120, 120))
+        minHeight = ui.dp(38)
+        minimumHeight = ui.dp(38)
+        setPadding(ui.dp(12), ui.dp(4), ui.dp(12), ui.dp(4))
+        setOnClickListener { onClick() }
     }
 
     private fun render() {
+        val customName = homePrefs.getString(KEY_DEVICE_LABEL, null)
+        val deviceName = DeviceLabelFormatter.friendlyModelName(Build.MODEL, Build.MANUFACTURER, customName)
+        if (deviceLabelText.text.toString() != deviceName) deviceLabelText.text = deviceName
+
+        val savedHost = macPrefs.getString("ip", null)
+        val targetLabel = "Target: " + DeviceLabelFormatter.formatMacTarget(discoveredMacs, savedHost)
+        if (macTargetText.text.toString() != targetLabel) macTargetText.text = targetLabel
+
         val sharing = ShareService.running
         val camera = ShareService.cameraOn
         val liveCamera = ShareService.cameraLive
+        val watching = PeerReceiver.active
+        if (!sharing && !watching) {
+            activeBanner.visibility = View.GONE
+            return
+        }
+
         val source = PeerReceiver.source?.name
         val destination = (ShareService.peerViewer ?: ShareService.viewerName).takeIf {
             ShareService.activeServer?.hasViewer == true
         }
-        val shareLabel = StudioPresentation.casting(sharing, camera, liveCamera, destination)
-        val watchLabel = StudioPresentation.viewing(
-            when (PeerReceiver.state) {
+        val parts = ArrayList<String>(2)
+        if (sharing) parts += StudioPresentation.casting(true, camera, liveCamera, destination)
+        if (watching) {
+            val watchState = when (PeerReceiver.state) {
                 PeerReceiver.State.IDLE -> StudioPresentation.Watch.OFF
                 PeerReceiver.State.NEED_CODE -> StudioPresentation.Watch.PAIRING
                 PeerReceiver.State.CONNECTING -> StudioPresentation.Watch.CONNECTING
                 PeerReceiver.State.VIEWING -> StudioPresentation.Watch.VIEWING
                 PeerReceiver.State.LOST -> StudioPresentation.Watch.LOST
-            }, source,
-        )
-        if (casting.text.toString() != shareLabel) casting.text = shareLabel
-        // Same privacy cue as the Camera screen: a live camera is never shown in muted grey.
-        casting.setTextColor(if (sharing && camera && liveCamera) BigUi.LIVE else BigUi.STUDIO_MUTED)
-        if (viewing.text.toString() != watchLabel) viewing.text = watchLabel
-        val stopLabel = StudioPresentation.stopShareLabel(camera)
-        if (stopShare.text.toString() != stopLabel) stopShare.text = stopLabel
-        stopShare.visibility = if (sharing) View.VISIBLE else View.GONE
-        stopWatch.visibility = if (PeerReceiver.active) View.VISIBLE else View.GONE
-        val ips = lanAddresses()
-        if (ips != lastAddresses) {
-            lastAddresses = ips
-            deviceDetails.text = if (ips.isEmpty()) "No local network address" else "This device · ${ips.joinToString("  ·  ")}"
+            }
+            parts += StudioPresentation.viewing(watchState, source)
         }
+        val status = parts.joinToString("  ·  ")
+        if (activeStatusText.text.toString() != status) activeStatusText.text = status
+        activeStatusText.setTextColor(if (sharing && camera && liveCamera) BigUi.LIVE else Color.WHITE)
+
+        val stopLabel = StudioPresentation.stopShareLabel(camera)
+        if (stopShareBtn.text.toString() != stopLabel) stopShareBtn.text = stopLabel
+        stopShareBtn.visibility = if (sharing) View.VISIBLE else View.GONE
+        stopWatchBtn.visibility = if (watching) View.VISIBLE else View.GONE
+        activeBanner.visibility = View.VISIBLE
+    }
+
+    private fun launchRole(role: DeviceRole) {
+        when (role) {
+            DeviceRole.MIRROR_MACBOOK -> startActivity(Intent(this, MainActivity::class.java))
+            DeviceRole.CAST_TO_MACBOOK -> startActivity(Intent(this, ShareActivity::class.java))
+            DeviceRole.WEBCAM_FOR_MACBOOK -> startActivity(Intent(this, CameraActivity::class.java))
+            DeviceRole.WEBCAM_MIXER -> startActivity(
+                Intent(this, MainActivity::class.java).putExtra(MainActivity.EXTRA_OPEN_MIXER, true),
+            )
+        }
+    }
+
+    private fun openToolsMenu(anchor: View) {
+        val popup = PopupMenu(this, anchor)
+        popup.menu.add(0, 1, 0, "Phone ↔ Tablet")
+        popup.menu.add(0, 2, 1, "Touchpad & keyboard remote")
+        popup.menu.add(0, 3, 2, "Mac connection & pairing")
+        popup.menu.add(0, 4, 3, "Rename this device")
+        popup.menu.add(0, 5, 4, "Network & IP info")
+        popup.setOnMenuItemClickListener { item ->
+            when (item.itemId) {
+                1 -> act(HomeMenu.Action.PHONE_TABLET)
+                2 -> act(HomeMenu.Action.REMOTE)
+                3 -> act(HomeMenu.Action.MAC_VIEWER)
+                4 -> showRenameDialog()
+                5 -> showNetworkInfoDialog()
+            }
+            true
+        }
+        popup.show()
+    }
+
+    private fun showRenameDialog() {
+        val current = homePrefs.getString(KEY_DEVICE_LABEL, "") ?: ""
+        val input = EditText(this).apply {
+            hint = DeviceLabelFormatter.friendlyModelName(Build.MODEL, Build.MANUFACTURER)
+            setText(current)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_WORDS
+            setSingleLine(true)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Name this device")
+            .setMessage("Shown at the top of the main screen so you always know which device you're holding.")
+            .setView(input)
+            .setPositiveButton("Save") { _, _ ->
+                val cleaned = input.text.toString().trim()
+                if (cleaned.isEmpty()) {
+                    homePrefs.edit().remove(KEY_DEVICE_LABEL).apply()
+                } else {
+                    homePrefs.edit().putString(KEY_DEVICE_LABEL, cleaned).apply()
+                }
+                render()
+            }
+            .setNeutralButton("Use default") { _, _ ->
+                homePrefs.edit().remove(KEY_DEVICE_LABEL).apply()
+                render()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun showNetworkInfoDialog() {
+        val ips = lanAddresses()
+        val ipLine = if (ips.isEmpty()) "No local network address" else ips.joinToString("
+")
+        val macsLine = if (discoveredMacs.isEmpty()) {
+            "No MacBooks found on Wi-Fi yet"
+        } else {
+            discoveredMacs.joinToString("
+") { "${it.first} (${it.second})" }
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Device & network info")
+            .setMessage("This device (${Build.MODEL ?: "Android"}):
+$ipLine
+
+Discovered MacBooks:
+$macsLine")
+            .setPositiveButton("OK", null)
+            .show()
     }
 
     private fun lanAddresses(): List<String> = try {
@@ -137,6 +338,11 @@ class HomeActivity : Activity() {
             HomeMenu.Action.SHARE_TO_MAC -> startActivity(Intent(this, ShareActivity::class.java))
             HomeMenu.Action.CAMERA -> startActivity(Intent(this, CameraActivity::class.java))
         }
+    }
+
+    companion object {
+        private const val PREFS_HOME = "dexcast_home"
+        private const val KEY_DEVICE_LABEL = "device_label"
     }
 }
 
