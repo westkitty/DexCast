@@ -28,7 +28,7 @@ unchanged; one DexCast copy in /Applications.
 
 - In the Webcam Mixer, turn on Studio Mode to edit a preview. Use Go Live to send it to the call, or Discard Draft to start from the live scene.
 - Open an Android camera tile's menu for lens, exposure and focus, torch, and video size. Available controls depend on the camera. Match color to main is also in the Adjust panel.
-- Open the tablet's Mixer controls pill while mirroring to pick a layout, make a tile main, show or hide a feed, or pause or resume Zoom output. Four-finger monitor swipes still select the mirror display.
+- Tap the draggable blue "DexCast controls" pill while mirroring and use the Webcam mixer section inside that same panel to pick a layout, make a tile main, show or hide a feed, or pause or resume Zoom output. Four-finger monitor swipes still select the mirror display.
 - Choose Overlays & BRB in the Studio menu to edit the lower third, watermark, and break card.
 - Choose Update Android device in the DexCast menu to check the version on a device connected to ADB. An in-place update requires an APK signed with the same key as the installed Android app.
 
