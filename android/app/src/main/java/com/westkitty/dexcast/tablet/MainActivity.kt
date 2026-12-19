@@ -127,7 +127,8 @@ class MainActivity : Activity() {
     @Volatile private var awaitingSwitchStream = -1
     private val lastKeyframeAsk = LongArray(2)
     private var wifiLock: WifiManager.WifiLock? = null
-    private var showStats = true
+    private var showStats = false
+    private lateinit var statsButton: Button
 
     // ---- v5
     private val prefs by lazy { getSharedPreferences("dexcast", MODE_PRIVATE) }
@@ -165,6 +166,7 @@ class MainActivity : Activity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         preferHighestRefreshRate()
         preferMixerOpen = intent?.getBooleanExtra(EXTRA_OPEN_MIXER, false) == true
+        showStats = prefs.getBoolean("operatorStatsVisible", false)
         buildUi()
         setContentView(root)
         discovery = Discovery(this, onStatus = { message ->
@@ -243,13 +245,13 @@ class MainActivity : Activity() {
     private fun rounded(color: Int) = GradientDrawable().apply { cornerRadius = dp(16).toFloat(); setColor(color) }
 
     /** Big, high-contrast, finger-sized buttons (min 72 dp tall); text in sp so it follows the system font size. */
-    private fun button(text: String, onClick: () -> Unit) = Button(this).apply {
+    private fun button(text: String, onClick: () -> Unit) = StudioPressButton(this).apply {
         this.text = text
         isAllCaps = false
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
         typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         setTextColor(Color.WHITE)
-        background = rounded(BUTTON)
+        useGlass()
         minHeight = dp(72); minimumHeight = dp(72)
         minWidth = dp(150); minimumWidth = dp(150)
         setPadding(dp(24), dp(12), dp(24), dp(12))
@@ -350,9 +352,15 @@ class MainActivity : Activity() {
         touchButton = tool("Touch: Control") { toggleTouch() }
         recButton = tool("● Record") { toggleRecording() }
         for (b in listOf(modeButton!!, soundButton!!, qualityButton!!, touchButton!!, recButton!!)) controls.addView(b, spaced(b, 8))
-        val bs = tool("Stats") { showStats = !showStats; overlay.visibility = if (showStats) View.VISIBLE else View.GONE }
-        val bd = tool("Disconnect") { userDisconnect() }.apply { background = rounded(DANGER) }
-        controls.addView(bs, spaced(bs, 8)); controls.addView(bd, spaced(bd, 8))
+        val bd = tool("Disconnect") { userDisconnect() }.apply { useGlass(danger = true) }
+        controls.addView(bd, spaced(bd, 8))
+        statsButton = tool("Show statistics") {
+            showStats = !showStats
+            prefs.edit().putBoolean("operatorStatsVisible", showStats).apply()
+            overlay.visibility = if (showStats) View.VISIBLE else View.GONE
+            updateStatsButton()
+        }
+        updateStatsButton()
         val scroller = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
             background = rounded(Color.argb(215, 16, 16, 20))
@@ -360,15 +368,17 @@ class MainActivity : Activity() {
             visibility = View.GONE
         }
         // v5 quick toolbar: a small pill that floats over the picture. Tap = show/hide the buttons, drag = move it.
-        handle = TextView(this).apply {
+        handle = StudioPressButton(this).apply {
             text = "DexCast controls"
+            isAllCaps = false
+            stateListAnimator = null
             contentDescription = "Open DexCast controls"
             isFocusable = true
             setOnClickListener { toggleControls() }
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            background = rounded(Color.argb(190, 37, 99, 235))
+            useGlass()
             setPadding(dp(20), dp(10), dp(20), dp(10))
             minHeight = dp(48)
             gravity = Gravity.CENTER
@@ -380,6 +390,7 @@ class MainActivity : Activity() {
             addView(LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER_HORIZONTAL
+                addView(statsButton, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
                 addView(scroller, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
             }.also { panelColumn = it })
         }
@@ -691,13 +702,25 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun updateStatsButton() {
+        statsButton.text = if (showStats) "Hide statistics" else "Show statistics"
+        statsButton.isSelected = showStats
+    }
+
     private fun toggleControls() = setPanelOpen(!panelOpen)
 
     private fun setPanelOpen(open: Boolean) {
         panelOpen = open
         panelBody.visibility = if (open) View.VISIBLE else View.GONE
-        handle.contentDescription = if (open) "Close DexCast controls" else "Open DexCast controls"
+        updateDockLabel()
         if (::mixerSection.isInitialized) renderMixerStrip() else fitPanelBody()
+    }
+
+    private fun updateDockLabel() {
+        val recording = recorder != null
+        handle.text = if (recording) "DexCast controls · Recording" else "DexCast controls"
+        val action = if (panelOpen) "Close DexCast controls" else "Open DexCast controls"
+        handle.contentDescription = if (recording) "$action. Recording." else action
     }
 
     /** Cap the open panel's height to the screen so it scrolls instead of running off the bottom. */
@@ -850,6 +873,7 @@ class MainActivity : Activity() {
         main.removeCallbacks(reconnectRunnable)
         reconnectPending = false
         cancelButton.visibility = View.GONE
+        cancelButton.text = "Stop trying"
     }
 
     /** Routes callbacks to the activity only while this is still the current connection. */
@@ -866,6 +890,16 @@ class MainActivity : Activity() {
         }
         override fun onAudio(p: AudioPacket) { if (current()) recorder?.audio(p.payload, p.channels, p.sampleRate) }
         override fun onControl(o: org.json.JSONObject) {
+            if (o.optString("type") == "sharePending") {
+                if (current()) main.post {
+                    if (current() && welcome == null) {
+                        statusText.text = "Connected. Choose Start Sharing on the Mac."
+                        cancelButton.text = "Disconnect"
+                        cancelButton.visibility = View.VISIBLE
+                    }
+                }
+                return
+            }
             if (current() && MixerControl.isState(o)) main.post {
                 if (current() && conn?.has(MixerControl.FEATURE) == true) {
                     mixerState = MixerControl.parseState(o)
@@ -885,6 +919,7 @@ class MainActivity : Activity() {
         welcome = w
         reconnect.onConnected()
         cancelButton.visibility = View.GONE
+        cancelButton.text = "Stop trying"
         connectButton.isEnabled = true
         connectPanel.visibility = View.GONE
         videoRow.visibility = View.VISIBLE
@@ -976,6 +1011,7 @@ class MainActivity : Activity() {
         if (!reconnectPending && conn == null) wifiLock?.let { if (it.isHeld) it.release() }.also { wifiLock = null }
         videoRow.visibility = View.GONE
         overlay.visibility = View.GONE
+        overlay.text = ""
         setPanelOpen(false)
         dock.visibility = View.GONE
         connectPanel.visibility = View.VISIBLE
@@ -1187,7 +1223,8 @@ class MainActivity : Activity() {
             val bytes = c.bytesReceived
             c.bytesReceived = 0
             val codec = decoders[0]?.codecName?.takeIf { it.isNotEmpty() }?.let { "\n$it · ${w?.codec ?: ""} ${w?.fps ?: ""} fps max" } ?: ""
-            overlay.text = stats.snapshot(c.clock.lastRttUs, lost, fixed, bytes, mode) + codec +
+            val snapshot = stats.snapshot(c.clock.lastRttUs, lost, fixed, bytes, mode)
+            if (showStats) overlay.text = snapshot + codec +
                 (if (quality == null && c.has("autotune")) "\nquality: auto" else "") + (if (recorder != null) "\n● recording" else "")
             // v5 auto-tune: the Mac picks bitrate/fps from what this tablet actually receives.
             val newLost = (lost - lastLost).coerceAtLeast(0); lastLost = lost
@@ -1200,13 +1237,13 @@ class MainActivity : Activity() {
 
     // ---------------------------------------------------------------- v5: toolbar, Mac control, recording
 
-    private fun tool(text: String, onClick: () -> Unit) = Button(this).apply {
+    private fun tool(text: String, onClick: () -> Unit) = StudioPressButton(this).apply {
         this.text = text
         isAllCaps = false
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
         typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         setTextColor(Color.WHITE)
-        background = rounded(BUTTON)
+        useGlass()
         minHeight = dp(60); minimumHeight = dp(60)
         minWidth = dp(96); minimumWidth = dp(96)
         setPadding(dp(16), dp(8), dp(16), dp(8))
@@ -1283,7 +1320,11 @@ class MainActivity : Activity() {
             text = if (touchControl) "Touch: Control" else "Touch: View"
             background = rounded(if (touchControl && "input" in f) ACCENT else BUTTON)
         }
-        recButton?.apply { text = if (recorder != null) "■ Stop recording" else "● Record"; background = rounded(if (recorder != null) DANGER else BUTTON) }
+        recButton?.apply {
+            text = if (recorder != null) "Stop recording" else "Record"
+            (this as? StudioPressButton)?.useGlass(danger = recorder != null)
+        }
+        updateDockLabel()
     }
 
     private fun controllingMac() = touchControl && "input" in macFeatures && conn != null
@@ -1341,6 +1382,7 @@ class MainActivity : Activity() {
     private fun stopRecording() {
         val r = recorder ?: return
         recorder = null
+        refreshToolbar()
         Thread {
             val name = r.finish()
             main.post {

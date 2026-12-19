@@ -4,6 +4,7 @@ import AppKit
 import AVFoundation
 import CoreImage
 import CoreMedia
+import CoreText
 import Network
 import UniformTypeIdentifiers
 import QuartzCore
@@ -111,11 +112,47 @@ final class MixerController {
     private var previewOverride: MixScene?
     private var lastStudio: StudioModeState?
     func setPreviewOverride(_ scene: MixScene?) { q.async { self.previewOverride = scene; self.updatePreviewEngine(now: CACurrentMediaTime()) } }
-    /// M08: opt-in plain card when a camera on air stops.
-    private var continuity = ContinuityGuard()
+    /// Covers missing approved sources without substituting another device.
+    private var safety = ProgramSafety.Guard()
     private var coveringStopped = false
-    func setContinuity(enabled: Bool, after: Double) {
-        q.async { self.continuity.enabled = enabled; self.continuity.after = after; self.lastTruthTime = 0 }
+    private lazy var reconnectingCard = Self.makeSlate("Reconnecting camera")
+    private lazy var noCameraCard = Self.makeSlate("No camera selected")
+    private var lastSceneEnqueue: CFTimeInterval?
+    private var preflight: (model: LivePreflight, update: (LivePreflight.Result) -> Void)?
+    private var lastPreflightSample = -Double.infinity
+    private var lowLoad = false
+
+    func setLowLoad(_ on: Bool) { q.async { self.lowLoad = on } }
+
+    func beginPreflight(_ update: @escaping (LivePreflight.Result) -> Void) {
+        q.async {
+            self.preflight = (LivePreflight(), update)
+            self.lastPreflightSample = -.infinity
+        }
+    }
+
+    func cancelPreflight() { q.async { self.preflight = nil } }
+
+    private static func makeSlate(_ title: String) -> CVPixelBuffer? {
+        let w = MixGeometry.outputWidth, h = MixGeometry.outputHeight
+        guard let p = MixerSelfTest.solidOrNil(w, h, .init(r: 38, g: 40, b: 46)) else { return nil }
+        guard CVPixelBufferLockBaseAddress(p, []) == kCVReturnSuccess else { return p }
+        defer { CVPixelBufferUnlockBaseAddress(p, []) }
+        guard let base = CVPixelBufferGetBaseAddress(p),
+              let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(data: base, width: w, height: h, bitsPerComponent: 8,
+                                  bytesPerRow: CVPixelBufferGetBytesPerRow(p), space: colorSpace,
+                                  bitmapInfo: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue) else { return p }
+        let text = NSAttributedString(string: title, attributes: [
+            NSAttributedString.Key(kCTFontAttributeName as String): CTFontCreateWithName("HelveticaNeue-Medium" as CFString, 40, nil),
+            NSAttributedString.Key(kCTForegroundColorAttributeName as String): CGColor(gray: 0.94, alpha: 1.0)
+        ])
+        let line = CTLineCreateWithAttributedString(text)
+        let width = CTLineGetTypographicBounds(line, nil, nil, nil)
+        ctx.textMatrix = .identity
+        ctx.textPosition = CGPoint(x: (Double(w) - width) / 2, y: Double(h) / 2 - 12)
+        CTLineDraw(line, ctx)
+        return p
     }
     /// C23: rehearsal sends the plain card (or nothing), never the practice picture.
     private var rehearsal = false
@@ -142,15 +179,15 @@ final class MixerController {
     /// Manual override: keep the current framing and stop following until resumed.
     func pauseAutoFraming(_ id: String, _ paused: Bool) { q.async { self.framing[id]?.paused = paused; self.lastFramingReport = 0 } }
 
-    private func stepFraming(now: CFTimeInterval, scene s: MixScene) {
+    private func stepFraming(now: CFTimeInterval, scene s: MixScene, detectionEnabled: Bool) {
         guard !framing.isEmpty else { engine.autoFraming = [:]; draftEngine?.autoFraming = [:]; return }
         for (id, var f) in framing {
-            if !f.paused {
+            if detectionEnabled && !f.paused {
                 let fresh = now - f.seenAt < 0.6 ? f.subject : nil
                 f.tracker.update(subject: fresh, now: now)
             }
             // Detect about 6 times a second per followed camera, never more than one request at a time.
-            if !f.busy, frameNo % 5 == 0, let g = lastGood[id] {
+            if detectionEnabled, !f.busy, frameNo % 5 == 0, let g = lastGood[id] {
                 f.busy = true
                 let buffer = g.buffer
                 visionQ.async { [weak self] in
@@ -249,6 +286,7 @@ final class MixerController {
         q.async {
             guard self.outputEnabled != enabled else { return }
             self.outputEnabled = enabled
+            self.lastSceneEnqueue = nil
             self.lastSinkTry = .distantPast
             if !enabled {
                 self.sink.disconnect()
@@ -262,9 +300,11 @@ final class MixerController {
     func setStudio(_ state: StudioModeState, take: Bool = false) {
         q.async {
             let now = CACurrentMediaTime()
-            self.liveIDs = state.liveScene.visibleSlots().compactMap { slot in
+            let ids = state.liveScene.visibleSlots().compactMap { slot in
                 state.liveScene.look(slot).hidden ? nil : state.liveScene.slots[slot]
             }
+            if ids != self.liveIDs { self.lastSceneEnqueue = nil }
+            self.liveIDs = ids
             self.liveBRB = state.liveScene.overlays?.brbCard?.enabled == true
             self.lastTruthTime = 0
             self.engine.setScene(state.liveScene, now: now, take: take)
@@ -351,8 +391,8 @@ final class MixerController {
             if health != .live { holding.insert(id) }
             frames[id] = (last.buffer, entry.1)
         }
-        stepFraming(now: now, scene: engine.scene)
-        guard let pb = engine.render(engine.compose(now: now, holding: holding) { frames[$0] }) else { return }
+        // In Low Load, keep the current crop but do not run additional Vision detections.
+        stepFraming(now: now, scene: engine.scene, detectionEnabled: !lowLoad)
         if outputEnabled && !sink.isConnected && Date().timeIntervalSince(lastSinkTry) > 3 {
             lastSinkTry = Date()
             let ok = sink.connect()
@@ -362,21 +402,54 @@ final class MixerController {
         }
         var ages: [String: Double] = [:]
         for (id, g) in lastGood { ages[id] = max(0, now - g.time) }
-        coveringStopped = continuity.update(now: now, live: liveIDs, ages: ages)
+        let decision = safety.update(now: now, live: liveIDs, ages: ages, privacy: privacy,
+                                     rehearsal: rehearsal, breakCard: liveBRB)
+        coveringStopped = decision.picture == .reconnecting
+        // A privacy or reconnecting frame must never degrade to camera pixels on allocation failure.
+        // A failed camera composition also gets a slate if one can be allocated.
+        let program: CVPixelBuffer?
+        var programIsScene = false
+        switch decision.picture {
+        case .privacy: program = privacyCard
+        case .noCamera: program = noCameraCard ?? privacyCard
+        case .reconnecting: program = reconnectingCard ?? privacyCard
+        case .scene, .breakCard:
+            let image = engine.render(engine.compose(now: now, holding: holding) { frames[$0] })
+            program = image ?? reconnectingCard ?? privacyCard
+            programIsScene = decision.picture == .scene && image != nil
+        }
         if outputEnabled {
             let sentBefore = sink.framesSent
-            if privacy || rehearsal || (coveringStopped && !liveBRB) {
-                if let card = privacyCard { sink.send(card) } else if sink.isConnected { sink.disconnect() }   // fail closed
-            } else {
-                sink.send(pb)
+            if let program { sink.send(program) }
+            else if sink.isConnected { sink.disconnect() }
+            if sink.framesSent != sentBefore {
+                lastSentTime = now
+                if programIsScene { lastSceneEnqueue = now }
             }
-            if sink.framesSent != sentBefore { lastSentTime = now }
         }
+        if !programIsScene || !sink.isConnected { lastSceneEnqueue = nil }
         if now - lastTruthTime >= 0.5 { reportTruth(now: now) }
+        if var sample = preflight, now - lastPreflightSample >= 0.23 {
+            lastPreflightSample = now
+            // Require real incoming frames in preflight, even when ScreenCaptureKit is holding a static screen.
+            let fresh = liveIDs.filter { id in
+                guard let time = snapshot[id]?.0.latest()?.time else { return false }
+                return time <= now && now - time <= OutputTruth.freshSeconds
+            }
+            let observation = LivePreflight.Observation(route: liveIDs, fresh: fresh,
+                                                        connected: outputEnabled && sink.isConnected,
+                                                        hasRecentProgramEnqueue: lastSceneEnqueue.map { now - $0 <= 0.5 } ?? false)
+            if let result = sample.model.sample(at: now, observation) {
+                preflight = nil
+                let complete = sample.update
+                DispatchQueue.main.async { complete(result) }
+            } else {
+                preflight = sample
+            }
+        }
         if let rec = recording {
-            // The program file holds what the call was sent (the card included while privacy is on).
-            let carded = privacy || (coveringStopped && !liveBRB)
-            rec.program(carded ? (privacyCard ?? pb) : pb, now: now)
+            // Mirror the exact selected picture role into the program recording.
+            if let program { rec.program(program, now: now) }
             for id in rec.feeds { if let g = lastGood[id] { rec.feed(id, g.buffer, frameTime: g.time, now: now) } }
             if now - lastDiskCheck > 5 {
                 lastDiskCheck = now
@@ -387,21 +460,27 @@ final class MixerController {
             }
         }
         frameNo += 1
-        if frameNo % 2 == 1 {
-            if programWanted {
-                let carded = privacy || rehearsal || (coveringStopped && !liveBRB)
-                let program = carded ? (privacyCard ?? pb) : pb
-                if !carded || privacyCard != nil { DispatchQueue.main.async { self.onProgram?(program) } }
+        let auxiliaryEvery = lowLoad ? 6 : 2
+        if frameNo % auxiliaryEvery == 1 {
+            if programWanted, let program {
+                DispatchQueue.main.async { self.onProgram?(program) }
             }
-            if let id = inspectID, let g = lastGood[id] { let b = g.buffer; DispatchQueue.main.async { self.onInspect?(b) } }
+            if let id = inspectID, let g = lastGood[id] {
+                let b = g.buffer
+                DispatchQueue.main.async { self.onInspect?(b) }
+            }
         }
-        if frameNo % 2 == 0 {
+        if frameNo % auxiliaryEvery == 0 {
             let preview: CVPixelBuffer
             if let draftEngine {
                 guard let draft = draftEngine.render(draftEngine.compose(now: now, holding: holding) { frames[$0] }) else { return }
                 preview = draft
             } else {
-                preview = pb
+                if programIsScene, let program { preview = program }
+                else {
+                    guard let editing = engine.render(engine.compose(now: now, holding: holding) { frames[$0] }) else { return }
+                    preview = editing
+                }
             }
             let heldSources = holding
             DispatchQueue.main.async { self.onPreview?(preview, heldSources) }
@@ -429,14 +508,23 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     private let studioBadge = NSTextField(labelWithString: "LIVE")
     private let studioToggle = NSButton(checkboxWithTitle: "Studio Mode", target: nil, action: nil)
     private let goLiveButton = NSButton(title: "Go Live", target: nil, action: nil)
+    private let draftPreviewButton = NSButton(title: "Start Draft Preview", target: nil, action: nil)
+    private var explicitlyStartedDraftSources = Set<String>()
+
     private let discardButton = NSButton(title: "Discard Draft", target: nil, action: nil)
     private let preview = MixerPreviewView()
     private let pictureClip = CALayer()
     private let pictureLayer = CALayer()
     /// C05 / Q30: sources under the preview.
     private let tray = SourceTray(frame: .zero)
-    /// Q31: pinned scenes, one click each.
+    /// Named placeholders. Only the selected draft is rendered; cards never start parallel previews.
     private let sceneStrip = NSStackView()
+    private let sceneShelf = NSScrollView()
+    private let emptyShelf = NSTextField(labelWithString: "No saved scenes yet. Use Scenes › Save Current Scene As.")
+    private var shelfSelection: String?
+    private let controlsGrip = MixerControlsGrip(frame: .zero)
+    private var desiredControlsHeight: NSLayoutConstraint?
+    private static let controlsHeightKey = "mixerControlsHeightV1"
     /// M02: program view beside the draft preview in the Director workspace.
     private let programView = NSView()
     private let programLabel = NSTextField(labelWithString: "PROGRAM · what the call sees")
@@ -494,7 +582,7 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     private var currentFix: RecoveryAdvice.Fix?
     private var lastTruth: OutputTruth?
     private var lastAges: [String: Double] = [:]
-    private let readinessButton = NSButton(title: "Check readiness", target: nil, action: nil)
+    private let readinessButton = NSButton(title: "5-second preflight", target: nil, action: nil)
     /// C15: atomic, versioned scene snapshot with the previous good copy kept; UserDefaults stays as a legacy copy.
     private let sceneStore = SnapshotStore<MixScene>(url: MixerAppDelegate.supportURL("mixer-scene.json"), schema: 1)
     private let runMarker = RunMarker(url: MixerAppDelegate.supportURL("mixer-running"))
@@ -579,8 +667,7 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             self?.recoverAfterWake()
         }
-        let after = UserDefaults.standard.integer(forKey: "mixerContinuityAfter")
-        mixer.setContinuity(enabled: after > 0, after: Double(max(after, 1)))
+        mixer.setLowLoad(UserDefaults.standard.bool(forKey: "mixerLowLoad"))
         NSApp.mainMenu = makeMainMenu()
         applyShortcuts()
         refreshScenesMenu()
@@ -646,6 +733,7 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     func windowWillClose(_ notification: Notification) {
+        cancelPrivateClapTest()
         NSApp.setActivationPolicy(.accessory)
         Status.emit(["event": "mixer-window", "open": false])
     }
@@ -910,6 +998,12 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         lookPanel.canMatchColor = { [weak self] slot in self?.colorReference(for: slot) != nil }
         lookPanel.look = { [weak self] slot in self?.scene.look(slot) ?? TileLook() }
         lookPanel.apply = { [weak self] slot, l in self?.scene.setLook(slot, l); self?.applyScene() }
+        lookPanel.onHueAnimation = { [weak self] slot, motion in
+            guard let self, self.scene.slots.indices.contains(slot) else { return }
+            if !self.studio.enabled { self.toggleStudio() }
+            guard self.studio.enabled else { return }
+            self.editLook(slot) { $0.hueMotion = motion }
+        }
         lookPanel.framing = { [weak self] slot in self?.scene.framing[slot] }
         lookPanel.setFraming = { [weak self] slot, c in
             guard let self = self else { return }
@@ -932,6 +1026,7 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         for (button, action, help) in [
             (studioToggle, #selector(toggleStudio), "Edit a separate preview before putting it on air"),
             (goLiveButton, #selector(goLive), "Send the preview to Zoom using Cut or Fade"),
+            (draftPreviewButton, #selector(startDraftPreview), "Start only the selected draft cameras; keep Program unchanged"),
             (discardButton, #selector(discardDraft), "Restore the preview from the live scene"),
         ] {
             button.target = self
@@ -945,11 +1040,12 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         privacyButton.target = self; privacyButton.action = #selector(togglePrivacy)
         privacyButton.font = .systemFont(ofSize: 12, weight: .semibold)
         privacyButton.toolTip = "Hide all cameras from the call at once (⇧⌘P). Shows a plain card."
-        readinessButton.target = self; readinessButton.action = #selector(checkReadiness)
+        readinessButton.target = self; readinessButton.action = #selector(runPreflight)
         readinessButton.font = .systemFont(ofSize: 12)
-        readinessButton.toolTip = "Check permissions, the virtual camera and fresh camera frames"
+        readinessButton.toolTip = "Observe fresh feeds and real virtual-camera output for five seconds without changing the scene."
+        readinessButton.setAccessibilityLabel("Run five-second video preflight")
         updatePrivacyControls()
-        let studioBar = NSStackView(views: [studioBadge, studioToggle, goLiveButton, discardButton, privacyButton, readinessButton])
+        let studioBar = NSStackView(views: [studioBadge, studioToggle, draftPreviewButton, goLiveButton, discardButton, privacyButton, readinessButton])
         studioBar.spacing = 12
         studioBar.translatesAutoresizingMaskIntoConstraints = false
         container.addSubview(studioBar)
@@ -973,12 +1069,36 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         micLabel.setAccessibilityLabel("Phone or tablet microphone")
         micLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         container.addSubview(micLabel)
+        micLevel.translatesAutoresizingMaskIntoConstraints = false
+        micLevel.levelIndicatorStyle = .continuousCapacity
+        micLevel.minValue = 0
+        micLevel.maxValue = 1
+        micLevel.warningValue = 0.87
+        micLevel.criticalValue = 0.99
+        micLevel.isHidden = true
+        micLevel.setAccessibilityLabel("Local microphone input level")
+        container.addSubview(micLevel)
         container.addSubview(preview)
         container.addSubview(sourcesLabel)
-        sceneStrip.orientation = .horizontal; sceneStrip.spacing = 6
+        sceneStrip.orientation = .horizontal
+        sceneStrip.alignment = .centerY
+        sceneStrip.spacing = 6
+        sceneStrip.edgeInsets = NSEdgeInsets(top: 4, left: 3, bottom: 4, right: 5)
         sceneStrip.translatesAutoresizingMaskIntoConstraints = false
-        sceneStrip.setAccessibilityLabel("Pinned scenes")
-        container.addSubview(sceneStrip)
+        sceneShelf.translatesAutoresizingMaskIntoConstraints = false
+        sceneShelf.hasHorizontalScroller = true
+        sceneShelf.autohidesScrollers = true
+        sceneShelf.drawsBackground = false
+        sceneShelf.borderType = .noBorder
+        sceneShelf.documentView = sceneStrip
+        sceneStrip.leadingAnchor.constraint(equalTo: sceneShelf.contentView.leadingAnchor).isActive = true
+        sceneStrip.centerYAnchor.constraint(equalTo: sceneShelf.contentView.centerYAnchor).isActive = true
+        sceneShelf.setAccessibilityLabel("Saved scene previews")
+        emptyShelf.font = .systemFont(ofSize: 12)
+        emptyShelf.textColor = .secondaryLabelColor
+        emptyShelf.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(sceneShelf)
+        container.addSubview(emptyShelf)
         tray.translatesAutoresizingMaskIntoConstraints = false
         tray.onPress = { [weak self] id, view in self?.showTrayMenu(id: id, from: view) }
         container.addSubview(tray)
@@ -994,13 +1114,24 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         programLabel.isHidden = true
         container.addSubview(programView)
         container.addSubview(programLabel)
+        controlsGrip.translatesAutoresizingMaskIntoConstraints = false
+        controlsGrip.setAccessibilityElement(true)
+        controlsGrip.setAccessibilityRole(.splitter)
+        controlsGrip.setAccessibilityLabel("Preview and controls divider")
+        controlsGrip.setAccessibilityHelp("Up arrow makes controls larger. Down arrow makes preview larger.")
+        controlsGrip.toolTip = "Drag up for larger controls. Drag down for a larger preview."
+        controlsGrip.onResize = { [weak self] dy in self?.adjustControlsHeight(dy) }
+        container.addSubview(controlsGrip)
         container.addSubview(scroll)
         controlsScroll = scroll
-        let docH = max(root.fittingSize.height, 120)
-        let prefer = scroll.heightAnchor.constraint(equalToConstant: min(docH, 330))
+        let v = UserDefaults.standard.object(forKey: Self.controlsHeightKey) as? Double ?? 165
+        let prefer = scroll.heightAnchor.constraint(equalToConstant: min(max(v, 90), 410))
         prefer.priority = NSLayoutConstraint.Priority(700)
+        desiredControlsHeight = prefer
         let minScroll = scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 90)
+        minScroll.priority = NSLayoutConstraint.Priority(850)
         let minPreview = preview.heightAnchor.constraint(greaterThanOrEqualToConstant: 150)
+        minPreview.priority = NSLayoutConstraint.Priority(900)
         let minPreviewW = preview.widthAnchor.constraint(greaterThanOrEqualToConstant: 200)
         NSLayoutConstraint.activate([
             receivingLabel.topAnchor.constraint(equalTo: container.topAnchor, constant: 8),
@@ -1016,14 +1147,21 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             noticeLabel.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor, constant: -14),
             micLabel.topAnchor.constraint(equalTo: noticeLabel.bottomAnchor, constant: 2),
             micLabel.leadingAnchor.constraint(equalTo: receivingLabel.leadingAnchor),
-            micLabel.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor, constant: -14),
+            micLabel.trailingAnchor.constraint(lessThanOrEqualTo: micLevel.leadingAnchor, constant: -8),
+            micLevel.centerYAnchor.constraint(equalTo: micLabel.centerYAnchor),
+            micLevel.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -14),
+            micLevel.widthAnchor.constraint(equalToConstant: 64),
             studioBar.topAnchor.constraint(equalTo: micLabel.bottomAnchor, constant: 6),
             studioBar.leadingAnchor.constraint(equalTo: receivingLabel.leadingAnchor),
             studioBar.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor, constant: -14),
-            sceneStrip.topAnchor.constraint(equalTo: studioBar.bottomAnchor, constant: 4),
-            sceneStrip.leadingAnchor.constraint(equalTo: receivingLabel.leadingAnchor),
-            sceneStrip.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor, constant: -14),
-            preview.topAnchor.constraint(equalTo: sceneStrip.bottomAnchor, constant: 4),
+            sceneShelf.topAnchor.constraint(equalTo: studioBar.bottomAnchor, constant: 4),
+            sceneShelf.leadingAnchor.constraint(equalTo: receivingLabel.leadingAnchor),
+            sceneShelf.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -14),
+            sceneShelf.heightAnchor.constraint(equalToConstant: 50),
+            emptyShelf.centerYAnchor.constraint(equalTo: sceneShelf.centerYAnchor),
+            emptyShelf.leadingAnchor.constraint(equalTo: sceneShelf.leadingAnchor, constant: 3),
+            emptyShelf.trailingAnchor.constraint(lessThanOrEqualTo: sceneShelf.trailingAnchor, constant: -3),
+            preview.topAnchor.constraint(equalTo: sceneShelf.bottomAnchor, constant: 4),
             preview.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 10),
             sourcesLabel.topAnchor.constraint(equalTo: preview.bottomAnchor, constant: 5),
             sourcesLabel.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 14),
@@ -1031,7 +1169,11 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             tray.topAnchor.constraint(equalTo: sourcesLabel.bottomAnchor, constant: 3),
             tray.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 10),
             tray.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -10),
-            scroll.topAnchor.constraint(equalTo: tray.bottomAnchor, constant: 4),
+            controlsGrip.topAnchor.constraint(equalTo: tray.bottomAnchor, constant: 2),
+            controlsGrip.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 12),
+            controlsGrip.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -12),
+            controlsGrip.heightAnchor.constraint(equalToConstant: 22),
+            scroll.topAnchor.constraint(equalTo: controlsGrip.bottomAnchor),
             scroll.leadingAnchor.constraint(equalTo: container.leadingAnchor),
             scroll.trailingAnchor.constraint(equalTo: container.trailingAnchor),
             scroll.bottomAnchor.constraint(equalTo: container.bottomAnchor),
@@ -1057,6 +1199,7 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         NotificationCenter.default.addObserver(self, selector: #selector(screensChanged), name: NSApplication.didChangeScreenParametersNotification, object: nil)
         fitWindowToScreen(first: true)
         if UserDefaults.standard.bool(forKey: "mixerDirector") { directorOn = true; applyDirector() }
+        refreshSceneStrip()
         window.makeKeyAndOrderFront(nil)
         DispatchQueue.main.async { [weak self] in self?.layoutPicture() }
     }
@@ -1139,6 +1282,49 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         }
     }
 
+    private var preflightRun: UUID?
+
+    @objc private func runPreflight() {
+        guard let window, preflightRun == nil else { return }
+        let identity = UUID()
+        preflightRun = identity
+        readinessButton.isEnabled = false
+        showNotice("Checking camera feeds for five seconds. This won’t change what’s on air.")
+        mixer.beginPreflight { [weak self, weak window] result in
+            guard let self, self.preflightRun == identity else { return }
+            self.preflightRun = nil
+            self.readinessButton.isEnabled = true
+            guard let window, window.isVisible else { return }
+            let line: [String] = [
+                result.camerasVerified ? "Verified: the selected feeds supplied live frames." :
+                    (result.changedRoute ? "Not verified: the selected feeds changed. Run preflight again." :
+                     "Not verified: a selected feed was missing or stale. Open Check Readiness for recovery steps."),
+                result.outputVerified ? "Verified: the virtual camera accepted live frames from DexCast." :
+                    "Not verified: the virtual camera didn’t consistently accept live frames.",
+                "Not checked: which camera and microphone your call app is using. Check the call app’s preview and mic meter."
+            ]
+            Status.emit(["event": "mixer-preflight", "feeds": result.camerasVerified, "output": result.outputVerified, "callApp": "unknown"])
+            let alert = NSAlert()
+            alert.messageText = result.camerasVerified && result.outputVerified ? "DexCast video verified" : "DexCast needs a check"
+            alert.informativeText = line.joined(separator: "\n\n")
+            alert.addButton(withTitle: "Done")
+            alert.addButton(withTitle: "Check Readiness")
+            guard window.attachedSheet == nil else { self.showNotice(line.joined(separator: " ")); return }
+            alert.beginSheetModal(for: window) { response in
+                if response == .alertSecondButtonReturn {
+                    DispatchQueue.main.async { self.checkReadiness() }
+                }
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 7) { [weak self] in
+            guard let self, self.preflightRun == identity else { return }
+            self.preflightRun = nil
+            self.mixer.cancelPreflight()
+            self.readinessButton.isEnabled = true
+            self.showNotice("Preflight timed out. No output was verified. Try again.")
+        }
+    }
+
     /// Q20 / C13: only what is unresolved, each with its next step. Unknown is shown as unknown, never as ready.
     @objc private func checkReadiness() {
         guard let window = window else { return }
@@ -1158,13 +1344,36 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         i.privacy = privacyOn
         i.sceneName = receiving()
         i.sources = ids.map { id in .init(id: id, label: sourceTitle(id, choices.first { $0.id == id }?.label ?? id), age: lastAges[id]) }
-        let items = Readiness.evaluate(i)
+        var items = Readiness.evaluate(i)
+        // A connected sink is not proof of a successfully enqueued live picture.
+        if lastTruth?.state != .sendingFresh,
+           let output = items.firstIndex(where: { $0.id == "output" && $0.ok == true }) {
+            items[output] = .init(id: "output", title: "Output", ok: false,
+                                  detail: "Fresh program frames aren't verified",
+                                  fix: "Read the output status, then run 5-second preflight again")
+        }
+        for idx in items.indices where items[idx].id.hasPrefix("frames:") && items[idx].ok != true {
+            let id = String(items[idx].id.dropFirst("frames:".count))
+            if let source = mixer.sources[id] {
+                let status = source.status
+                if status.contains("permission") {
+                    items[idx].detail = status
+                    items[idx].fix = "Allow the requested permission in System Settings, then reconnect this source"
+                } else if status.hasPrefix("couldn't open ") {
+                    items[idx].detail = "The Mac couldn't open this camera"
+                    items[idx].fix = "Close other apps using this camera, check it is connected, then reconnect it"
+                } else if id.hasPrefix("android:") && status == "connected" {
+                    items[idx].detail = "Device connected, but no current camera frames"
+                    items[idx].fix = "Open DexCast Camera on this device; check its camera permission, then reconnect"
+                }
+            }
+        }
         let open = Readiness.unresolved(items)
         Status.emit(["event": "mixer-readiness", "ready": open.isEmpty, "open": open.map(\.id)])
         let alert = NSAlert()
         if open.isEmpty {
             alert.messageText = "Ready"
-            alert.informativeText = "Fresh frames are going to the virtual camera.\nPick it as the camera in your call."
+            alert.informativeText = "Fresh frames are going to the virtual camera.\nCheck the call app’s camera and microphone before joining."
         } else {
             alert.messageText = open.count == 1 ? "1 thing to fix" : "\(open.count) things to fix"
             alert.informativeText = open.map { item in
@@ -1398,6 +1607,27 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
 
     @objc private func screensChanged() { if window?.isVisible == true { fitWindowToScreen() } }
 
+    @objc private func fitMixerToDisplay() {
+        guard let w = window else { return }
+        let mouse = NSEvent.mouseLocation
+        guard let screen = w.screen ?? NSScreen.screens.first(where: { NSMouseInRect(mouse, $0.frame, false) })
+                             ?? NSScreen.main else { return }
+        w.setFrame(screen.visibleFrame.insetBy(dx: 4, dy: 4), display: true)
+        saveFrame()
+        layoutPicture()
+    }
+
+    private func adjustControlsHeight(_ delta: CGFloat) {
+        guard let scroll = controlsScroll, !scroll.isHidden, let preference = desiredControlsHeight else { return }
+        // Start from ACTUAL layout height, not a pre-clamp preference. A small monitor still responds both ways.
+        let height = min(max(scroll.frame.height + delta, 90), 410)
+        preference.constant = height
+        scroll.superview?.layoutSubtreeIfNeeded()
+        UserDefaults.standard.set(Double(preference.constant), forKey: Self.controlsHeightKey)
+        controlsGrip.setAccessibilityValue("Controls \(Int(scroll.frame.height.rounded())) points high")
+        layoutPicture()
+    }
+
     func windowDidResize(_ notification: Notification) { saveFrame(); positionToolbar() }
     func windowDidMove(_ notification: Notification) { saveFrame() }
     private func saveFrame() {
@@ -1489,11 +1719,30 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         studioToggle.state = studio.enabled ? .on : .off
         goLiveButton.isEnabled = studio.hasPendingChanges
         discardButton.isEnabled = studio.hasPendingChanges
+        draftPreviewButton.isHidden = !studio.enabled
+        draftPreviewButton.isEnabled = studio.enabled && !privacyOn &&
+            !draftCameraIDs.subtracting(Set(studio.liveScene.visible().compactMap { $0 })).isSubset(of: explicitlyStartedDraftSources)
+
+    }
+
+    private var draftCameraIDs: Set<String> {
+        Set(studio.draftScene.visible().compactMap { $0 })
+    }
+
+    @objc private func startDraftPreview() {
+        guard studio.enabled, !privacyOn else { return }
+        let available = Set(choices.map(\.id))
+        explicitlyStartedDraftSources = draftCameraIDs.intersection(available)
+        applyScene(save: false)
+        if !draftCameraIDs.isSubset(of: available) {
+            showNotice("Some draft sources are unavailable. Reconnect the named device; no camera was substituted.")
+        }
     }
 
     @objc private func toggleStudio() {
         overlay.cancelGesture()
         draftUndo.removeAllActions()
+        explicitlyStartedDraftSources.removeAll()
         studio.setEnabled(!studio.enabled)
         applyScene(save: false)
     }
@@ -1501,7 +1750,30 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     @objc private func goLive() {
         overlay.cancelGesture()
         let before = studio.liveScene
+        let liveIDs = Set(before.visible().compactMap { $0 })
+        let newIDs = draftCameraIDs.subtracting(liveIDs)
+        let now = CACurrentMediaTime()
+        guard newIDs.isSubset(of: explicitlyStartedDraftSources),
+              newIDs.allSatisfy({ id in
+                  guard let at = mixer.sources[id]?.frame.latest()?.time else { return false }
+                  return at <= now && now - at <= OutputTruth.freshSeconds
+              }) else {
+            showNotice("Start Draft Preview and wait for the selected new cameras. Program is unchanged.")
+            return
+        }
         guard studio.goLive() else { return }
+        explicitlyStartedDraftSources.removeAll()
+        // A saved desire never implicitly arms a capture or reuses a previously live route.
+        // Wire a generation-aware armed transport before enabling automatic per-take routing.
+        if studio.liveScene.audioSource != nil {
+            MicRoute.shared.setSource(nil)
+            for (_, device) in androids { device.micOn = false }
+            cancelPrivateClapTest()
+            refreshMic()
+            if studio.liveScene.audioSource != DexSceneAudioSource.off {
+                showNotice("Scene microphone saved but not armed. Use the paired camera’s microphone control to enable it explicitly.")
+            }
+        }
         recall.applied(old: before, new: studio.liveScene)
         draftUndo.removeAllActions()
         applyScene(take: true)
@@ -1509,6 +1781,7 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
 
     @objc private func discardDraft() {
         overlay.cancelGesture()
+        explicitlyStartedDraftSources.removeAll()
         studio.discardDraft()
         draftUndo.removeAllActions()
         applyScene(save: false)
@@ -1554,7 +1827,9 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         if undoReady, save, record { recordUndo(before: committedScene) }
         committedScene = scene
         undoReady = true
-        let needed = Set((studio.liveScene.visible() + scene.visible()).compactMap { $0 })
+        let live = Set(studio.liveScene.visible().compactMap { $0 })
+        explicitlyStartedDraftSources.formIntersection(draftCameraIDs)
+        let needed = studio.enabled ? live.union(explicitlyStartedDraftSources) : live
         for id in needed where mixer.sources[id] == nil {
             if let ch = choices.first(where: { $0.id == id }) { mixer.ensure(ch.make()) }
         }
@@ -1562,10 +1837,10 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         for id in Array(mixer.sources.keys) where !needed.contains(id) { mixer.drop(id) }
         syncControls()
         if save, !presetActive, rehearsing == nil { saveScene(studio.liveScene) }
-        let live = studio.liveScene
-        Status.emit(["event": "mixer-scene", "layout": live.layout.rawValue, "program": live.program])
+        let liveScene = studio.liveScene
+        Status.emit(["event": "mixer-scene", "layout": liveScene.layout.rawValue, "program": liveScene.program])
         Status.emit(["event": "mixer-receiving", "text": receiving(), "preset": presetActive,
-                     "sources": live.visible().compactMap { $0 }, "activeSources": needed.sorted()])
+                     "sources": liveScene.visible().compactMap { $0 }, "activeSources": needed.sorted()])
     }
 
     /// v8.5: plain words for what Zoom gets right now, e.g. "Picture-in-picture — SM-G996U, SM-X910".
@@ -2103,7 +2378,9 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         privacyItem = privacy
         top("Studio", [
             privacy,
-            item("Check Readiness…", #selector(checkReadiness), "r", [.command, .shift], target: self),
+            item("5-Second Preflight…", #selector(runPreflight), "r", [.command, .shift], target: self),
+            item("Check Readiness…", #selector(checkReadiness), target: self),
+            item("Private Clap Test…", #selector(runPrivateClapTest), target: self),
             .separator(),
             item("Studio Mode", #selector(toggleStudio), "s", [.command, .shift], target: self),
             item("Go Live", #selector(goLive), "\r", [.command, .shift], target: self),
@@ -2111,7 +2388,7 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             item("Review Draft Changes…", #selector(reviewDraft), target: self),
             item("Recall Previous Scene", #selector(recallPrevious), "z", [.command, .option], target: self),
             .separator(),
-            continuityMenuItem(),
+            lowLoadMenuItem(),
             item("Rehearsal Mode (simulated cameras)…", #selector(toggleRehearsal(_:)), "", [], target: self),
             item("Simulate Camera Dropout", #selector(simulateDropout), "", [], target: self),
             .separator(),
@@ -2160,6 +2437,7 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         let compact = item("Compact Mode (preview and live controls only)", #selector(toggleCompact(_:)), "c", [.command, .option], target: self)
         compact.state = UserDefaults.standard.bool(forKey: "mixerCompact") ? .on : .off
         win.addItem(compact)
+        win.addItem(item("Fit Mixer to Display", #selector(fitMixerToDisplay), "f", [.command, .control], target: self))
         win.addItem(item("Reset Window Position", #selector(resetWindowPosition), "", [], target: self))
         let director = item("Director Workspace (draft and program side by side)", #selector(toggleDirector(_:)), "d", [.command, .control], target: self)
         director.state = UserDefaults.standard.bool(forKey: "mixerDirector") ? .on : .off
@@ -2413,6 +2691,8 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     // MARK: Phone/tablet microphone
 
     private let micLabel = NSTextField(wrappingLabelWithString: "")
+    private let micLevel = NSLevelIndicator()
+    private var clapTimer: Timer?
 
     /// Keeps the router's Privacy/Rehearsal state in step (fails closed) and shows one honest status line.
     private func refreshMic() {
@@ -2420,14 +2700,66 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         mic.setBlocked(privacy: privacyOn, rehearsal: rehearsing != nil)
         let src = mic.routing.source
         let name = src.map { id in sourceTitle(id, choices.first { $0.id == id }?.label ?? String(id.dropFirst("android:".count))) }
-        let text = mic.status(sourceName: name)
-        micLabel.isHidden = text == nil
-        if let t = text {
+        let status = mic.status(sourceName: name)
+        let meter = mic.inputMeter()
+        micLevel.isHidden = meter == nil
+        micLevel.doubleValue = meter?.level ?? 0
+        micLevel.setAccessibilityHelp(meter?.text)
+        micLabel.isHidden = status == nil
+        if let status {
+            let t = meter.map { status + " · " + $0.text } ?? status
             let live = t.contains(" → ") && !t.contains("no sound") && !t.contains("silenced")
             micLabel.attributedStringValue = Symbols.line(live ? "mic.fill" : "mic.slash", live ? .systemRed : .secondaryLabelColor, t,
                                                           font: .systemFont(ofSize: 12, weight: .medium))
             micLabel.setAccessibilityValue(t)
         }
+    }
+
+    @objc private func runPrivateClapTest() {
+        guard let w = window, w.isVisible, studioRecording == nil, rehearsing == nil,
+              privacyOn, clapTimer == nil, let source = MicRoute.shared.routing.source,
+              let camera = mixer.sources[source] as? AndroidCameraSource,
+              let frame = camera.frame.latest(), CACurrentMediaTime() - frame.time < 0.8 else {
+            showNotice("Clap test: turn on Privacy, stop recording, and select a live phone or tablet camera and its microphone.")
+            return
+        }
+        let alert = NSAlert()
+        alert.messageText = "Private clap test"
+        alert.informativeText = "Keep Privacy on. Hold the device still. When the test starts, clap once in the center of its camera view, then stay still. DexCast saves nothing and reports only the Mac’s estimated audio and picture arrival difference, not the call’s timing."
+        alert.addButton(withTitle: "Start five-second test")
+        alert.addButton(withTitle: "Cancel")
+        alert.beginSheetModal(for: w) { [weak self] answer in
+            guard let self, answer == .alertFirstButtonReturn, self.privacyOn, self.studioRecording == nil,
+                  self.rehearsing == nil, self.clapTimer == nil else { return }
+            guard MicRoute.shared.beginPrivateClap(source: source) else {
+                self.showNotice("No incoming microphone packets. On the paired device, enable Send microphone to the Mac and try again.")
+                return
+            }
+            self.showNotice("Testing for five seconds. Clap once, then hold still.")
+            self.clapTimer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] timer in
+                guard let self else { timer.invalidate(); MicRoute.shared.cancelPrivateClap(); return }
+                let mic = MicRoute.shared
+                if let result = mic.takePrivateClap() {
+                    timer.invalidate(); self.clapTimer = nil
+                    switch result {
+                    case .unclear:
+                        self.showNotice("Clap test was inconclusive. Keep the camera still, then try one clear clap in the center.")
+                    case .estimate(let ms):
+                        let detail = ms == 0 ? "Audio and picture arrived together at this resolution."
+                            : "Audio arrived about \(abs(ms)) ms \(ms > 0 ? "after" : "before") the picture."
+                        self.showNotice(detail + " Mac arrival estimate only; the call was not measured.")
+                    }
+                } else if !mic.privateClapInProgress {
+                    timer.invalidate(); self.clapTimer = nil
+                    self.showNotice("Clap test canceled because the microphone or Privacy changed.")
+                }
+            }
+        }
+    }
+
+    private func cancelPrivateClapTest() {
+        clapTimer?.invalidate(); clapTimer = nil
+        MicRoute.shared.cancelPrivateClap()
     }
 
     @objc private func useMicItem(_ sender: NSMenuItem) {
@@ -2452,9 +2784,23 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         refreshMic()
     }
 
+    @objc private func chooseDraftMicrophone(_ sender: NSMenuItem) {
+        guard let id = (sender.representedObject as? [String: Any])?["id"] as? String else { return }
+        if !studio.enabled { toggleStudio() }
+        guard studio.enabled else { return }
+        let chosen = id == "" ? DexSceneAudioSource.off : DexSceneAudioSource.remote(deviceID: id).normalized
+        scene.audioSource = chosen
+        applyScene(save: false)
+        showNotice(chosen == .off ? "Draft microphone: Off." : "Draft microphone saved. No microphone was started.")
+    }
+
     private func addMicItems(to menu: NSMenu, id: String) {
         let route = MicRoute.shared.routing
         addMenuItem(menu, "Use This Device's Microphone", #selector(useMicItem(_:)), info: ["id": id], checked: route.source == id)
+        addMenuItem(menu, "Choose This Mic for Draft", #selector(chooseDraftMicrophone(_:)),
+                    info: ["id": id], checked: scene.audioSource == .remote(deviceID: id))
+        addMenuItem(menu, "Turn Draft Microphone Off", #selector(chooseDraftMicrophone(_:)),
+                    info: ["id": ""], checked: scene.audioSource == DexSceneAudioSource.off)
         let root = NSMenuItem(title: "Send Microphone To", action: nil, keyEquivalent: "")
         let sub = NSMenu(title: "Send Microphone To")
         sub.autoenablesItems = false
@@ -2499,6 +2845,48 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     }
 }
 
+private final class MixerControlsGrip: NSView {
+    var onResize: ((CGFloat) -> Void)?
+    private var previous: CGFloat?
+    override var acceptsFirstResponder: Bool { true }
+    override var mouseDownCanMoveWindow: Bool { false }
+
+    override func resetCursorRects() { addCursorRect(bounds, cursor: .resizeUpDown) }
+    override func mouseDown(with event: NSEvent) {
+        window?.makeFirstResponder(self)
+        previous = event.locationInWindow.y
+    }
+    override func mouseDragged(with event: NSEvent) {
+        let y = event.locationInWindow.y
+        if let p = previous { onResize?(y - p) }
+        previous = y
+    }
+    override func mouseUp(with event: NSEvent) { previous = nil }
+    override func keyDown(with event: NSEvent) {
+        switch event.keyCode {
+        case 126: onResize?(24)
+        case 125: onResize?(-24)
+        default: super.keyDown(with: event)
+        }
+    }
+    override func becomeFirstResponder() -> Bool { needsDisplay = true; return true }
+    override func resignFirstResponder() -> Bool { needsDisplay = true; return true }
+
+    override func accessibilityPerformIncrement() -> Bool { onResize?(24); return true }
+    override func accessibilityPerformDecrement() -> Bool { onResize?(-24); return true }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        let y = bounds.midY
+        NSColor.separatorColor.setFill()
+        NSBezierPath(rect: NSRect(x: 0, y: y, width: bounds.width, height: 1)).fill()
+        let thumb = NSRect(x: bounds.midX - 18, y: y - 2, width: 36, height: 5)
+        if window?.firstResponder === self { NSColor.keyboardFocusIndicatorColor.setFill() }
+        else { NSColor.secondaryLabelColor.setFill() }
+        NSBezierPath(roundedRect: thumb, xRadius: 2.5, yRadius: 2.5).fill()
+    }
+}
+
 /// NSClipView whose origin is the top-left, so the controls scroll from the top.
 // MARK: - Confidence release, everyday studio (Q09/Q10/Q16/Q22–Q25/Q28/Q29/Q31–Q33, M01)
 
@@ -2516,24 +2904,32 @@ extension MixerAppDelegate: NSMenuDelegate {
             let i = NSMenuItem(title: t, action: nil, keyEquivalent: ""); i.isEnabled = false; return i
         }
         add(menu, "Save Current Scene As…", #selector(saveSceneAs))
+        let prev = NSMenuItem(title: "Preview Previous Scene", action: #selector(previewPreviousCard), keyEquivalent: "[")
+        let next = NSMenuItem(title: "Preview Next Scene", action: #selector(previewNextCard), keyEquivalent: "]")
+        for i in [prev, next] {
+            i.target = self
+            i.keyEquivalentModifierMask = [.command, .control]
+            i.isEnabled = !library.scenes.isEmpty
+            menu.addItem(i)
+        }
         menu.addItem(.separator())
         let pinned = library.pinned
         if !pinned.isEmpty {
             menu.addItem(header("Pinned"))
             for (n, sc) in pinned.enumerated() {
-                let i = NSMenuItem(title: sc.name, action: #selector(applyLibraryScene(_:)), keyEquivalent: n < 9 ? String(n + 1) : "")
+                let i = NSMenuItem(title: sc.name, action: #selector(previewLibraryItem(_:)), keyEquivalent: n < 9 ? String(n + 1) : "")
                 i.keyEquivalentModifierMask = [.command, .control]; i.target = self; i.representedObject = sc.id; menu.addItem(i)
             }
         }
         let recent = library.recentScenes.filter { $0.pinned != true }
         if !recent.isEmpty {
             menu.addItem(header("Recent"))
-            for sc in recent.prefix(5) { add(menu, sc.name, #selector(applyLibraryScene(_:)), sc.id) }
+            for sc in recent.prefix(5) { add(menu, sc.name, #selector(previewLibraryItem(_:)), sc.id) }
         }
         let all = NSMenu(); all.autoenablesItems = false
         for sc in library.scenes {
             let sub = NSMenu(); sub.autoenablesItems = false
-            add(sub, "Apply", #selector(applyLibraryScene(_:)), sc.id)
+            add(sub, "Preview", #selector(previewLibraryItem(_:)), sc.id)
             add(sub, "Update to Current Scene", #selector(updateLibraryScene(_:)), sc.id)
             add(sub, sc.pinned == true ? "Unpin" : "Pin", #selector(pinLibraryScene(_:)), sc.id, checked: sc.pinned == true)
             add(sub, "Rename…", #selector(renameLibraryScene(_:)), sc.id)
@@ -2873,6 +3269,7 @@ extension MixerAppDelegate: NSMenuDelegate {
         guard let scroll = controlsScroll, let c = compactConstraint else { return }
         if on { NSLayoutConstraint.deactivate(scrollConstraints); c.isActive = true } else { c.isActive = false; NSLayoutConstraint.activate(scrollConstraints) }
         scroll.isHidden = on
+        controlsGrip.isHidden = on
         positionToolbar()
         showNotice(on ? "Compact mode: layout and camera controls are hidden. ⌥⌘C brings them back." : "All controls are shown.")
     }
@@ -2906,6 +3303,7 @@ extension MixerAppDelegate: NSMenuDelegate {
     // MARK: M09 / Q43 studio recording
 
     @objc func toggleStudioRecording() {
+        cancelPrivateClapTest()
         if studioRecording != nil { stopStudioRecording(); return }
         guard rehearsing == nil else { showNotice("Rehearsal sends nothing real — stop it before recording"); return }
         if let why = ClipRecorder.admission() { showNotice("Can't record: \(why)"); return }
@@ -2930,6 +3328,7 @@ extension MixerAppDelegate: NSMenuDelegate {
         a.window.initialFirstResponder = name
         a.beginSheetModal(for: w) { [weak self] r in
             guard let self = self, r == .alertFirstButtonReturn else { return }
+            self.cancelPrivateClapTest()
             let chosen = zip(feeds, boxes).filter { $0.1.state == .on }.map { $0.0 }
             guard program.state == .on || !chosen.isEmpty else { self.showNotice("Choose at least one thing to record"); return }
             do {
@@ -3145,41 +3544,96 @@ extension MixerAppDelegate: NSMenuDelegate {
         applyScene()
     }
 
-    // MARK: Q31 pinned scene strip
+    // MARK: Named scene preview shelf (operator only)
 
     func refreshSceneStrip() {
-        let pinned = library.pinned
-        let want = pinned.map(\.id)
+        let all = library.scenes
+        let want = all.map(\.id)
         let have = sceneStrip.arrangedSubviews.compactMap { ($0 as? NSButton)?.identifier?.rawValue }
         if want != have {
-            sceneStrip.arrangedSubviews.forEach { $0.removeFromSuperview() }
-            for sc in pinned {
+            sceneStrip.arrangedSubviews.forEach { sceneStrip.removeArrangedSubview($0); $0.removeFromSuperview() }
+            for sc in all {
                 let b = NSButton(title: sc.name, target: self, action: #selector(stripApply(_:)))
                 b.identifier = NSUserInterfaceItemIdentifier(sc.id)
-                b.bezelStyle = .rounded; b.font = .systemFont(ofSize: 12)
+                b.bezelStyle = .rounded
+                b.font = .systemFont(ofSize: 12, weight: .medium)
+                b.lineBreakMode = .byTruncatingTail
+                b.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+                b.widthAnchor.constraint(equalToConstant: 142).isActive = true
+                b.heightAnchor.constraint(equalToConstant: 34).isActive = true
                 sceneStrip.addArrangedSubview(b)
             }
         }
         let avail = availableSources
         for case let b as NSButton in sceneStrip.arrangedSubviews {
-            guard let id = b.identifier?.rawValue, let sc = library.scenes.first(where: { $0.id == id }) else { continue }
-            let isLive = sc.scene.slots == studio.liveScene.slots && sc.scene.layout == studio.liveScene.layout
-            let isDraft = studio.enabled && sc.scene.slots == studio.draftScene.slots && sc.scene.layout == studio.draftScene.layout
+            guard let id = b.identifier?.rawValue, let sc = all.first(where: { $0.id == id }) else { continue }
+            var comparison = studio.liveScene
+            comparison.overlays?.brbCard?.enabled = nil
+            let isLive = sc.scene == comparison
+            comparison = studio.draftScene
+            comparison.overlays?.brbCard?.enabled = nil
+            let isDraft = studio.enabled && id == shelfSelection && sc.scene == comparison
             let missing = SourceReplacement.missing(sc.scene, available: avail)
-            let mark = isLive ? "● " : (isDraft ? "◐ " : "")
-            let title = mark + sc.name + (missing.isEmpty ? "" : " ⚠︎")
+            let status = isLive ? (isDraft ? " · Live & draft" : " · Live") : (isDraft ? " · Draft" : "")
+            let availability = missing.isEmpty ? "" : " · Missing feed"
+            let title = sc.name + status + availability
             if b.title != title { b.title = title }
-            b.toolTip = (isLive ? "On air now. " : isDraft ? "In the draft. " : "")
-                + (missing.isEmpty ? "Click to use this scene." : "Missing: " + missing.map { sourceTitle($0, $0) }.joined(separator: ", ") + ". You'll pick replacements.")
-            b.setAccessibilityLabel(sc.name + (isLive ? ", on air" : isDraft ? ", in draft" : "") + (missing.isEmpty ? "" : ", missing cameras"))
+            b.toolTip = "Preview " + title + ". Only Go Live changes the call."
+            b.setAccessibilityLabel("Preview " + title)
         }
-        sceneStrip.isHidden = pinned.isEmpty
+        emptyShelf.isHidden = !all.isEmpty
     }
+
+    /// Stored scene navigation always enters Studio before modifying the draft.
+    /// Keep missing source IDs unchanged; this path never substitutes them or promotes to air.
+    private func stageSceneCard(_ id: String) {
+        guard let saved = library.scenes.first(where: { $0.id == id }) else { return }
+        defer {
+            if let card = sceneStrip.arrangedSubviews.first(where: { $0.identifier?.rawValue == id }) {
+                sceneStrip.scrollToVisible(card.frame)
+            }
+        }
+        if !studio.enabled { toggleStudio() }
+        guard studio.enabled else { return }
+        var t = saved.scene
+        if studio.liveScene.overlays?.brbCard?.enabled == true {
+            var o = t.overlays ?? MixOverlays()
+            var card = o.brbCard ?? studio.liveScene.overlays?.brbCard ?? MixOverlays.BRBCard()
+            card.enabled = true
+            o.brbCard = card
+            t.overlays = o
+        } else {
+            t.overlays?.brbCard?.enabled = nil
+        }
+        explicitlyStartedDraftSources.removeAll()
+        shelfSelection = id
+        library.markApplied(id)
+        saveLibrary()
+        // commitSwitch sees Studio Mode enabled and writes only that model's draft.
+        commitSwitch(t, name: saved.name)
+        let missing = SourceReplacement.missing(t, available: availableSources)
+        if !missing.isEmpty {
+            showNotice("“\(saved.name)” is in the draft with \(missing.count) missing feed(s). Choose a camera in its tile or leave it missing.")
+        }
+    }
+
     @objc func stripApply(_ b: NSButton) {
-        guard let id = b.identifier?.rawValue, let sc = library.scenes.first(where: { $0.id == id }) else { return }
-        library.markApplied(id); saveLibrary()
-        switchScene(to: sc.scene, name: sc.name)
+        if let id = b.identifier?.rawValue { stageSceneCard(id) }
     }
+
+    @objc private func previewLibraryItem(_ item: NSMenuItem) {
+        if let id = item.representedObject as? String { stageSceneCard(id) }
+    }
+
+    private func stepSceneCard(_ delta: Int) {
+        let ids = library.scenes.map(\.id)
+        guard !ids.isEmpty else { return }
+        let i = shelfSelection.flatMap { ids.firstIndex(of: $0) } ?? (delta >= 0 ? -1 : 0)
+        stageSceneCard(ids[(i + delta + ids.count) % ids.count])
+    }
+
+    @objc private func previewPreviousCard() { stepSceneCard(-1) }
+    @objc private func previewNextCard() { stepSceneCard(1) }
 
     // MARK: Q24 multi-selection
 
@@ -3338,26 +3792,23 @@ extension MixerAppDelegate: NSMenuDelegate {
         showNotice("Simulated camera 2 stopped for 12 seconds. Practise: watch its tile, use Reconnect, or switch scenes.")
     }
 
-    // MARK: M08 continuity
+    // MARK: Live-output load protection
 
-    func continuityMenuItem() -> NSMenuItem {
-        let m = NSMenu(); m.autoenablesItems = false
-        let now = UserDefaults.standard.integer(forKey: "mixerContinuityAfter")
-        for (title, tag) in [("Keep Showing Its Last Picture", 0), ("Show the Plain Card After 5 Seconds", 5),
-                             ("Show the Plain Card After 10 Seconds", 10), ("Show the Plain Card After 20 Seconds", 20)] {
-            let i = NSMenuItem(title: title, action: #selector(setContinuityItem(_:)), keyEquivalent: "")
-            i.target = self; i.tag = tag; i.state = tag == now ? .on : .off
-            m.addItem(i)
-        }
-        let root = NSMenuItem(title: "If a Camera on Air Stops", action: nil, keyEquivalent: ""); root.submenu = m
-        return root
+    func lowLoadMenuItem() -> NSMenuItem {
+        let i = NSMenuItem(title: "Low Load Mode", action: #selector(toggleLowLoad(_:)), keyEquivalent: "")
+        i.target = self
+        i.state = UserDefaults.standard.bool(forKey: "mixerLowLoad") ? .on : .off
+        i.toolTip = "Keeps live video cadence. Slows preview refresh and pauses auto-framing detection."
+        return i
     }
 
-    @objc func setContinuityItem(_ item: NSMenuItem) {
-        let after = item.tag                         // 0 = off
-        UserDefaults.standard.set(after, forKey: "mixerContinuityAfter")
-        mixer.setContinuity(enabled: after > 0, after: Double(max(after, 1)))
-        item.menu?.items.forEach { $0.state = $0.tag == after ? .on : .off }
+    @objc func toggleLowLoad(_ item: NSMenuItem) {
+        let on = item.state != .on
+        item.state = on ? .on : .off
+        UserDefaults.standard.set(on, forKey: "mixerLowLoad")
+        mixer.setLowLoad(on)
+        showNotice(on ? "Low Load on. Previews refresh less often; auto framing holds its current crop." :
+                        "Low Load off. Preview updates and auto framing are restored.")
     }
 
     // MARK: Q21 editor magnifier
@@ -3567,7 +4018,11 @@ extension MixerAppDelegate: NSMenuDelegate {
             let picked = Set(boxes.filter { $0.state == .on }.compactMap { $0.identifier?.rawValue })
             guard !picked.isEmpty else { return }
             let d = UserDefaults.standard
-            if picked.contains("window") { self.resetWindowPosition() }
+            if picked.contains("window") {
+                d.removeObject(forKey: Self.controlsHeightKey)
+                self.desiredControlsHeight?.constant = 165
+                self.resetWindowPosition()
+            }
             if picked.contains("workspace") {
                 if d.bool(forKey: "mixerCompact") { d.set(false, forKey: "mixerCompact"); self.setCompact(false) }
                 if self.directorOn {

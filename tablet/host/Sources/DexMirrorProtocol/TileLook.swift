@@ -30,6 +30,7 @@ public struct TileLook: Codable, Equatable {
     public var gamma: Double = 1
     /// Hue turn in degrees, -180…180.
     public var hue: Double = 0
+    public var hueMotion: HueMotion?
     /// -1 (cooler / blue) … 1 (warmer / orange), 0 = unchanged.
     public var warmth: Double = 0
     /// 0 (invisible) … 1 (solid).
@@ -54,7 +55,7 @@ public struct TileLook: Codable, Equatable {
     /// Nothing changed: the 0.8.7 picture.
     public var isDefault: Bool { self == TileLook() }
     public var hasColor: Bool {
-        brightness != 0 || contrast != 1 || saturation != 1 || gamma != 1 || hue != 0 || warmth != 0
+        brightness != 0 || contrast != 1 || saturation != 1 || gamma != 1 || hue != 0 || hueMotion != nil || warmth != 0
     }
     public var hasCrop: Bool { cropLeft > 0 || cropRight > 0 || cropTop > 0 || cropBottom > 0 }
     /// Zoom / position / fit / rotation / flip / crop differ from normal.
@@ -94,6 +95,7 @@ public struct TileLook: Codable, Equatable {
         zoom = d(.zoom, 1); panX = d(.panX, 0); panY = d(.panY, 0)
         brightness = d(.brightness, 0); contrast = d(.contrast, 1); saturation = d(.saturation, 1)
         gamma = d(.gamma, 1); hue = d(.hue, 0); warmth = d(.warmth, 0); opacity = d(.opacity, 1)
+        hueMotion = (try? c.decodeIfPresent(HueMotion.self, forKey: .hueMotion)) ?? nil
         hidden = b(.hidden)
         fit = ((try? c.decodeIfPresent(LookFit.self, forKey: .fit)) ?? nil) ?? .scene
         rotation = ((try? c.decodeIfPresent(Int.self, forKey: .rotation)) ?? nil) ?? 0

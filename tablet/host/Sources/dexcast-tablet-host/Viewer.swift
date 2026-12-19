@@ -873,15 +873,47 @@ final class HoldButton: NSButton {
 
 /// v4: plays the tablet's PCM16 audio (5 ms packets) through AVAudioEngine with a ~40 ms cushion.
 final class ViewerAudio {
-    private let engine = AVAudioEngine()
-    private let node = AVAudioPlayerNode()
+    private let explicitOnly: Bool
+    private let sceneOutput = StrictSceneAudioOutput()
+    // The explicit-only path must never instantiate the default-output engine or node.
+    private let defaultEngine: AVAudioEngine?
+    private let defaultNode: AVAudioPlayerNode?
+    private var engine: AVAudioEngine { defaultEngine! } // Invariant: ordinary viewer path only.
+    private var node: AVAudioPlayerNode { defaultNode! }
+
+    init(explicitOnly: Bool = false) {
+        self.explicitOnly = explicitOnly
+        defaultEngine = explicitOnly ? nil : AVAudioEngine()
+        defaultNode = explicitOnly ? nil : AVAudioPlayerNode()
+    }
+
+    @discardableResult
+    func setExplicitOutput(_ id: AudioDeviceID?, uid: String?) -> Bool {
+        guard explicitOnly, !muted else { return false }
+        return sceneOutput.select(id, uid: uid)
+    }
+
+    @discardableResult
+    func playExplicit(_ packet: AudioPacket) -> Bool {
+        guard explicitOnly, !muted else { return false }
+        return sceneOutput.enqueue(packet)
+    }
     private var format: AVAudioFormat?
     private var policy = AudioJitterPolicy()
     private var attached = false
     /// Output device (CoreAudio id); nil = the Mac's current default output.
     private var outputDevice: AudioDeviceID?
     /// Q36: silences this Mac's playback only. Recording still gets the tablet's sound.
-    var muted = false { didSet { let m = muted; DispatchQueue.main.async { self.node.volume = m ? 0 : 1 } } }
+    var muted = false {
+        didSet {
+            if explicitOnly {
+                if muted { sceneOutput.stop() }
+                return
+            }
+            let m = muted
+            DispatchQueue.main.async { self.node.volume = m ? 0 : 1 }
+        }
+    }
     /// Guards play/setup/stop. Never taken by AVAudio callbacks.
     private let lock = NSLock()
     /// Guards only queuedMs (taken by buffer-completion callbacks, never while calling AVAudio).
@@ -894,7 +926,7 @@ final class ViewerAudio {
     private func clearQueued() { qLock.lock(); queuedMsValue = 0; qLock.unlock() }
 
     func play(_ p: AudioPacket) {
-        guard p.format == AudioPacket.formatPCM16, p.channels >= 1, p.channels <= 8, p.sampleRate >= 8000 else { return }
+        guard !explicitOnly, p.format == AudioPacket.formatPCM16, p.channels >= 1, p.channels <= 8, p.sampleRate >= 8000 else { return }
         lock.lock(); defer { lock.unlock() }
         let ch = Int(p.channels)
         if format == nil || format!.channelCount != AVAudioChannelCount(ch) || format!.sampleRate != Double(p.sampleRate) {
@@ -943,6 +975,7 @@ final class ViewerAudio {
 
     /// Sends the sound to another output device from the next packet on.
     func setOutputDevice(_ id: AudioDeviceID?) {
+        guard !explicitOnly else { return }
         lock.lock(); defer { lock.unlock() }
         guard id != outputDevice else { return }
         outputDevice = id
@@ -950,6 +983,7 @@ final class ViewerAudio {
     }
 
     func stop() {
+        if explicitOnly { sceneOutput.stop(); return }
         lock.lock(); defer { lock.unlock() }
         guard format != nil else { return }
         node.stop()

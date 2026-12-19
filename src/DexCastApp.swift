@@ -4,10 +4,13 @@ import SwiftUI
 struct DexCastApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
     
+    @AppStorage("operatorAppearance") private var appearance = DexCastAppearance.system
+
     var body: some Scene {
         WindowGroup {
             ContentView()
-                .preferredColorScheme(.dark)
+                .preferredColorScheme(appearance.scheme)
+                .tint(appearance.accent)
         }
         .windowStyle(.hiddenTitleBar)
         // dexcast:// links go to AppDelegate.application(_:open:) and run a routine; they never open another window.

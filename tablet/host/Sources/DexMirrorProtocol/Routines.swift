@@ -8,7 +8,7 @@ public enum RoutineStep: Codable, Equatable, Hashable {
     case startWebcam            // the mixer sends the mix to the virtual camera
     case openMixer              // show the mixer window
     case waitForLiveOutput      // the mixer reports fresh frames actually going out
-    case castScreen             // this Mac's screen to the trusted tablet
+    case castScreen             // legacy stable ID: connect only; screen sharing requires approval
     case viewDevice(String)     // open a View window for this phone/tablet (Bonjour key)
     case privacy(Bool)          // set the mixer's privacy card on/off
     case legacy(String)         // an old Fire Stick action name, e.g. "mac-fire"
@@ -18,7 +18,7 @@ public enum RoutineStep: Codable, Equatable, Hashable {
         case .startWebcam: return "Start the webcam mix"
         case .openMixer: return "Open the Webcam Mixer"
         case .waitForLiveOutput: return "Check the call is getting a live picture"
-        case .castScreen: return "Cast this Mac's screen to the tablet"
+        case .castScreen: return "Connect the tablet (without sharing)"
         case .viewDevice(let k): return "View \(k)"
         case .privacy(let on): return on ? "Turn Privacy on" : "Turn Privacy off"
         case .legacy(let a): return a == "mac-fire" ? "Cast to the Fire Stick (legacy)" : "Run \(a) (legacy)"
@@ -29,7 +29,7 @@ public enum RoutineStep: Codable, Equatable, Hashable {
         switch self {
         case .startWebcam, .waitForLiveOutput, .privacy: return "Virtual camera (what calls receive)"
         case .openMixer: return "Webcam Mixer window"
-        case .castScreen: return "This Mac's screen → trusted tablet"
+        case .castScreen: return "Connection only; Start Sharing stays manual"
         case .viewDevice(let k): return "Screen of \(k)"
         case .legacy: return "Fire Stick (legacy)"
         }

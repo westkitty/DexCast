@@ -6,6 +6,7 @@ import DexMirrorProtocol
 
 struct HostOptions {
     var managed = false
+    var requestsCaptureApproval: Bool { managed }
     var controlPort: UInt16 = 47100
     var tcpVideoPort: UInt16 = 47101
     var udpPort: UInt16 = 47102
@@ -46,7 +47,8 @@ struct HostOptions {
       --extend               make the tablet a second display (virtual display, experimental) instead of a mirror
       --window ID            cast one window (CGWindowID) instead of the whole screen
       --list-windows         print castable windows as JSON and exit
-    Live commands on stdin (one per line): window ID | display | extend on|off | record on|off | forget
+    Managed app mode connects without capture. It requires a local approval for each authenticated tablet session.
+    Live commands on stdin (one per line): window ID | display | extend on|off | record on|off | forget | share approve ID | share stop
     The first pairing code makes the tablet trusted; later it reconnects (and wakes the display) with no code.
     Status lines for DexCast are printed to stdout as: DEXSTATUS {json}
     """
@@ -76,7 +78,7 @@ struct HostOptions {
             case "--both-bitrate-mbps": o.bitrateBoth = max(2, Int(next()) ?? 20) * 1_000_000
             case "--fec": o.fecGroup = max(0, min(32, Int(next()) ?? 8))
             case "--gop-seconds": o.keyframeIntervalSeconds = max(0.5, Double(next()) ?? 2)
-            case "--managed": o.managed = true
+            case "--managed", "--connect-first": o.managed = true
             case "--no-warm": o.warmStandby = false
             case "--no-bonjour": o.advertise = false
             case "--list-displays": o.listDisplays = true
@@ -167,12 +169,12 @@ enum HostMain {
             }
             dispatchMain()
         }
-        if !CGPreflightScreenCaptureAccess() {
+        if !opts.requestsCaptureApproval && !CGPreflightScreenCaptureAccess() {
             _ = CGRequestScreenCaptureAccess()
             Status.emit(["event": "needs-permission", "permission": "screen-recording"])
             fail("Screen Recording permission is missing. Allow it in System Settings > Privacy & Security > Screen & System Audio Recording, then start again.")
         }
-        if opts.extend {
+        if !opts.requestsCaptureApproval && opts.extend {
             if let id = VirtualTabletDisplay.create() {
                 DisplayCatalog.preferredID = id
                 Status.log("extend mode: virtual display \(id) is shown on the tablet")
@@ -188,7 +190,9 @@ enum HostMain {
             fail("could not start: \(error)")
         }
         HostCommands.listen(server: server)
-        Status.emit(["event": "mode", "mode": opts.window != nil ? "window" : (VirtualTabletDisplay.displayID != nil ? "extend" : "mirror")])
+        if !opts.requestsCaptureApproval {
+            Status.emit(["event": "mode", "mode": opts.window != nil ? "window" : (VirtualTabletDisplay.displayID != nil ? "extend" : "mirror")])
+        }
         Status.emit(["event": "trusted-tablet", "name": HostTrustFile.load()?.name ?? ""])
         if !MacInput.isTrusted(prompt: false) {
             Status.emit(["event": "needs-permission", "permission": "accessibility", "soft": true])

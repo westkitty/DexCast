@@ -60,7 +60,7 @@ final class RoutineRunner: ObservableObject {
         case .startWebcam: return webcam.running && webcam.mode != "off"
         case .openMixer: return webcam.windowOpen
         case .waitForLiveOutput: return webcam.outputState == OutputState.sendingFresh.rawValue
-        case .castScreen: return tablet.running
+        case .castScreen: return !tablet.clientName.isEmpty && (tablet.pendingShare != nil || tablet.sharing)
         case .viewDevice(let k): return TabletViewers.shared.controller(k).running
         case .privacy(let on): return webcam.running && webcam.privacyOn == on
         case .legacy: return false
@@ -83,9 +83,9 @@ final class RoutineRunner: ObservableObject {
     private func whyNot(_ s: RoutineStep) -> String {
         switch s {
         case .waitForLiveOutput:
-            return webcam.lastError.isEmpty ? "the call isn't getting fresh frames yet (\(webcam.output))" : webcam.lastError
+            return webcam.lastError.isEmpty ? "DexCast isn't sending fresh frames yet (\(webcam.output))" : webcam.lastError
         case .startWebcam, .openMixer: return webcam.lastError.isEmpty ? "the mixer didn't start" : webcam.lastError
-        case .castScreen: return tablet.lastError.isEmpty ? "casting didn't start" : tablet.lastError
+        case .castScreen: return tablet.lastError.isEmpty ? "no paired tablet confirmed its connection yet" : tablet.lastError
         case .viewDevice(let k): return TabletViewers.shared.controller(k).lastError.isEmpty ? "the View window didn't open" : TabletViewers.shared.controller(k).lastError
         case .privacy: return "the mixer didn't confirm the change"
         case .legacy: return "the script didn't finish"
@@ -108,14 +108,14 @@ struct HomeView: View {
         VStack(alignment: .leading, spacing: 16) {
             Text("What do you want to do?").font(.system(size: 22, weight: .bold))
             HStack(spacing: 12) {
-                IntentCard(title: "Prepare my call", detail: "Start the webcam mix, open the mixer and check the call gets a live picture.",
-                           icon: "video.badge.checkmark", primary: true, disabled: runner.busy ? "A routine is already running" : nil) {
-                    runner.start(.prepareCall)
-                }
-                IntentCard(title: "Cast this Mac's screen", detail: tablet.trustedTabletName.isEmpty ? "To a tablet running DexCast. It shows a pairing code the first time."
-                                                                                                     : "To \(tablet.trustedTabletName).",
-                           icon: "ipad.landscape", disabled: nil) {
+                IntentCard(title: "Connect", detail: "Connect the tablet without sharing this screen. Start Sharing is separate.",
+                           icon: "ipad.landscape", primary: true, disabled: nil) {
+                    if !tablet.running { tablet.start() }
                     direction = "macToTablet"; selectedTab = 4
+                }
+                IntentCard(title: "Prepare my call", detail: "Start the webcam mix, open the mixer and check DexCast is sending a live picture.",
+                           icon: "video.badge.checkmark", disabled: runner.busy ? "A routine is already running" : nil) {
+                    runner.start(.prepareCall)
                 }
             }
             HStack(spacing: 12) {
@@ -177,7 +177,7 @@ struct IntentCard: View {
             .overlay(RoundedRectangle(cornerRadius: 10).stroke(primary ? Color.accentColor.opacity(0.6) : Color.clear, lineWidth: 1.5))
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(DexCastPressStyle())
         .disabled(disabled != nil)
         .accessibilityElement(children: .combine)
         .accessibilityHint(disabled ?? detail)
@@ -241,9 +241,9 @@ struct CommandBar: View {
             }
             Divider().frame(height: 18)
             item(icon: "ipad.landscape", color: tablet.running ? .accentColor : .secondary,
-                 text: tablet.running ? (tablet.clientName.isEmpty ? "Casting: waiting for the tablet" : "Casting to \(tablet.clientName)") : "Not casting")
+                 text: tablet.running ? tablet.statusLine : "Tablet not connected")
             if tablet.recording { Label("Recording", systemImage: "record.circle.fill").foregroundColor(.red).font(.system(size: 12, weight: .semibold)) }
-            if tablet.running { Button("Stop Casting") { tablet.stop() }.controlSize(.small) }
+            if tablet.running { Button("Disconnect") { tablet.stop() }.controlSize(.small) }
             let viewing = devices.keys.filter { devices.controller($0).running }
             if !viewing.isEmpty {
                 Divider().frame(height: 18)

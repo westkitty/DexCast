@@ -292,6 +292,8 @@ public struct MixScene: Equatable, Codable {
     /// v8.8: per-slot zoom / pan / colour / transform (missing = normal). Optional so older scenes load unchanged.
     public var looks: [Int: TileLook]? = nil
     public var overlays: MixOverlays? = nil
+    /// Desired scene mic only. Legacy nil and decoded scenes never arm capture.
+    public var audioSource: DexSceneAudioSource? = nil
     /// Confidence release (Q04): slots whose geometry/framing is locked. Optional so older scenes load unchanged.
     public var locks: [Int]? = nil
     /// Q22: PiP stacking order of the inset slots (first = bottom). Only used by the PiP layout; nil = A–I order.
@@ -319,6 +321,7 @@ public struct MixScene: Equatable, Codable {
         params = (try? c.decodeIfPresent([String: MixParams].self, forKey: .params)) ?? [:]
         looks = try? c.decodeIfPresent([Int: TileLook].self, forKey: .looks)
         overlays = try? c.decodeIfPresent(MixOverlays.self, forKey: .overlays)
+        audioSource = try? c.decodeIfPresent(DexSceneAudioSource.self, forKey: .audioSource)
         locks = (try? c.decodeIfPresent([Int].self, forKey: .locks))?.filter { (0..<Self.slotCount).contains($0) }
         order = (try? c.decodeIfPresent([Int].self, forKey: .order))?.filter { (0..<Self.slotCount).contains($0) }
     }

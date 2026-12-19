@@ -1,6 +1,59 @@
 import SwiftUI
 import AppKit
 
+// Appearance affects UI chrome only; video never passes through these views.
+enum DexCastAppearance: String, CaseIterable, Identifiable {
+    case system = "System", dark = "Dark", cloudy = "Cloudy", ember = "Ember"
+
+    var id: Self { self }
+    var scheme: ColorScheme? { self == .system ? nil : .dark }
+    var accent: Color {
+        switch self {
+        case .cloudy: return Color(red: 0.65, green: 0.82, blue: 0.99)
+        case .ember: return Color(red: 1, green: 0.70, blue: 0.57)
+        default: return .accentColor
+        }
+    }
+}
+
+struct DexCastPressStyle: ButtonStyle {
+    @AppStorage("operatorAppearance") private var appearance = DexCastAppearance.system
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.isEnabled) private var enabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 10)
+        let pressed = configuration.isPressed && enabled
+        return configuration.label
+            .background {
+                if reduceTransparency {
+                    shape.fill(Color(nsColor: .controlBackgroundColor))
+                } else {
+                    shape.fill(.thinMaterial)
+                }
+            }
+            .overlay {
+                shape.fill(appearance.accent.opacity(pressed ? 0.23 : 0.035))
+                    .allowsHitTesting(false)
+            }
+            .overlay(alignment: .topTrailing) {
+                if appearance == .cloudy && !reduceMotion {
+                    Image(systemName: "cloud.fill")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundColor(appearance.accent)
+                        .padding(7)
+                        .scaleEffect(pressed ? 1 : 0.67)
+                        .offset(x: pressed ? 0 : -4, y: pressed ? 0 : 4)
+                        .opacity(pressed ? 0.94 : 0)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+            }
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: pressed)
+    }
+}
+
 struct DexterAvatarView: View {
     let state: String
     
@@ -109,6 +162,7 @@ struct StatusCard: View {
                 Circle()
                     .fill(statusColor)
                     .frame(width: 8, height: 8)
+                    .accessibilityHidden(true)
             }
             
             Text(title)
@@ -122,6 +176,7 @@ struct StatusCard: View {
         }
         .padding(12)
         .frame(minWidth: 130)
+        .accessibilityElement(children: .combine)
         .background(RoundedRectangle(cornerRadius: 14).fill(Color.white.opacity(0.045)))
         .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.white.opacity(0.08), lineWidth: 1))
     }
@@ -130,7 +185,7 @@ struct StatusCard: View {
 struct MiniActionButton: View {
     let title: String
     let icon: String
-    var color: Color = .white
+    var color: Color = .primary
     let action: () -> Void
     
     var body: some View {
@@ -145,9 +200,8 @@ struct MiniActionButton: View {
             .padding(.vertical, 8)
             .padding(.horizontal, 12)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(RoundedRectangle(cornerRadius: 10).fill(Color.white.opacity(0.05)))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(DexCastPressStyle())
     }
 }
 
@@ -169,7 +223,7 @@ struct SidebarView: View {
     var body: some View {
         ScrollView { sidebar }
             .frame(width: 200)
-            .background(Color.black.opacity(0.3))
+            .background(Color.primary.opacity(0.045))
     }
 
     private var sidebar: some View {
@@ -196,10 +250,11 @@ struct SidebarView: View {
                     Spacer()
                 }
                 .padding(10)
-                .background(RoundedRectangle(cornerRadius: 8).fill(selectedTab == 0 ? Color.white.opacity(0.08) : Color.clear))
-                .foregroundColor(selectedTab == 0 ? .white : .secondary)
+                .background(RoundedRectangle(cornerRadius: 8).fill(selectedTab == 0 ? Color.primary.opacity(0.085) : Color.clear))
+                .foregroundColor(selectedTab == 0 ? .primary : .secondary)
             }
             .buttonStyle(.plain)
+            .accessibilityAddTraits(selectedTab == 0 ? .isSelected : [])
 
             Button(action: { selectedTab = 4 }) {
                 HStack {
@@ -208,10 +263,11 @@ struct SidebarView: View {
                     Spacer()
                 }
                 .padding(10)
-                .background(RoundedRectangle(cornerRadius: 8).fill(selectedTab == 4 ? Color.white.opacity(0.08) : Color.clear))
-                .foregroundColor(selectedTab == 4 ? .white : .secondary)
+                .background(RoundedRectangle(cornerRadius: 8).fill(selectedTab == 4 ? Color.primary.opacity(0.085) : Color.clear))
+                .foregroundColor(selectedTab == 4 ? .primary : .secondary)
             }
             .buttonStyle(.plain)
+            .accessibilityAddTraits(selectedTab == 4 ? .isSelected : [])
 
             Button(action: { selectedTab = 1 }) {
                 HStack {
@@ -220,10 +276,11 @@ struct SidebarView: View {
                     Spacer()
                 }
                 .padding(10)
-                .background(RoundedRectangle(cornerRadius: 8).fill(selectedTab == 1 ? Color.white.opacity(0.08) : Color.clear))
-                .foregroundColor(selectedTab == 1 ? .white : .secondary)
+                .background(RoundedRectangle(cornerRadius: 8).fill(selectedTab == 1 ? Color.primary.opacity(0.085) : Color.clear))
+                .foregroundColor(selectedTab == 1 ? .primary : .secondary)
             }
             .buttonStyle(.plain)
+            .accessibilityAddTraits(selectedTab == 1 ? .isSelected : [])
 
             Button(action: { selectedTab = 2 }) {
                 HStack {
@@ -232,10 +289,11 @@ struct SidebarView: View {
                     Spacer()
                 }
                 .padding(10)
-                .background(RoundedRectangle(cornerRadius: 8).fill(selectedTab == 2 ? Color.white.opacity(0.08) : Color.clear))
-                .foregroundColor(selectedTab == 2 ? .white : .secondary)
+                .background(RoundedRectangle(cornerRadius: 8).fill(selectedTab == 2 ? Color.primary.opacity(0.085) : Color.clear))
+                .foregroundColor(selectedTab == 2 ? .primary : .secondary)
             }
             .buttonStyle(.plain)
+            .accessibilityAddTraits(selectedTab == 2 ? .isSelected : [])
 
             Button(action: { selectedTab = 3 }) {
                 HStack {
@@ -244,10 +302,11 @@ struct SidebarView: View {
                     Spacer()
                 }
                 .padding(10)
-                .background(RoundedRectangle(cornerRadius: 8).fill(selectedTab == 3 ? Color.white.opacity(0.08) : Color.clear))
-                .foregroundColor(selectedTab == 3 ? .white : .secondary)
+                .background(RoundedRectangle(cornerRadius: 8).fill(selectedTab == 3 ? Color.primary.opacity(0.085) : Color.clear))
+                .foregroundColor(selectedTab == 3 ? .primary : .secondary)
             }
             .buttonStyle(.plain)
+            .accessibilityAddTraits(selectedTab == 3 ? .isSelected : [])
 
             Divider()
                 .opacity(0.3)
@@ -347,6 +406,8 @@ struct HeaderView: View {
     let selectedTab: Int
     let profileName: String
     
+    @AppStorage("operatorAppearance") private var appearance = DexCastAppearance.system
+
     private var title: String {
         switch selectedTab {
         case 0: return "Home"
@@ -364,6 +425,14 @@ struct HeaderView: View {
                 .font(.title3.bold())
                 .accessibilityAddTraits(.isHeader)
             Spacer()
+            Picker("Appearance", selection: $appearance) {
+                ForEach(DexCastAppearance.allCases) { theme in
+                    Text(theme.rawValue).tag(theme)
+                }
+            }
+            .pickerStyle(.menu)
+            .fixedSize()
+            .help("Change the DexCast controls, not the video.")
 
             if selectedTab == 1 || selectedTab == 2 {
                 VStack(alignment: .trailing, spacing: 2) {

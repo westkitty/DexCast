@@ -92,11 +92,12 @@ public struct OutputTruth: Equatable, Codable {
         if i.fallbackCard {
             let gone = i.liveSources.filter { (i.sourceAges[$0] ?? .infinity) > freshSeconds }
             return OutputTruth(state: .fallbackCard, kind: .problem,
-                               text: "A camera on air stopped (\(gone.map(label).joined(separator: ", "))): the call sees the plain card",
+                               text: gone.isEmpty ? "Camera frames returned. Holding the reconnecting slate briefly." :
+                                   "Camera not sending (\(gone.map(label).joined(separator: ", "))): sending the reconnecting slate",
                                staleSources: gone)
         }
         guard !i.liveSources.isEmpty else {
-            return OutputTruth(state: .noCameras, kind: .problem, text: "No camera picked: the call sees black")
+            return OutputTruth(state: .noCameras, kind: .problem, text: "No camera picked: sending a slate")
         }
         guard let sent = i.lastSentAge, sent <= sentSeconds else {
             return OutputTruth(state: .notTakingFrames, kind: .problem, text: "\(device) isn't taking frames")
@@ -192,6 +193,89 @@ public enum Readiness {
 
     public static func unresolved(_ items: [ReadinessItem]) -> [ReadinessItem] { items.filter { $0.ok != true } }
     public static func isReady(_ items: [ReadinessItem]) -> Bool { unresolved(items).isEmpty }
+}
+
+// MARK: Live camera continuity and operator-only preflight
+
+public enum ProgramSafety {
+    public enum Picture: Equatable { case scene, privacy, breakCard, reconnecting, noCamera }
+
+    /// This policy produces only a picture role. It cannot choose, start, or substitute a source.
+    public struct Decision: Equatable {
+        public let picture: Picture
+        public let missing: [String]
+    }
+
+    public struct Guard {
+        private var previous: [String] = []
+        private var covered = false
+        private var freshSince: Double?
+        public init() {}
+
+        public mutating func update(now: Double, live: [String], ages: [String: Double],
+                                    privacy: Bool, rehearsal: Bool, breakCard: Bool) -> Decision {
+            if live != previous { previous = live; covered = false; freshSince = nil }
+            if privacy || rehearsal { return Decision(picture: .privacy, missing: []) }
+            if breakCard { return Decision(picture: .breakCard, missing: []) }
+            guard !live.isEmpty else { return Decision(picture: .noCamera, missing: []) }
+            let missing = live.filter { id in
+                guard let age = ages[id] else { return true }
+                return !age.isFinite || age < 0 || age > OutputTruth.freshSeconds
+            }
+            if !missing.isEmpty {
+                covered = true
+                freshSince = nil
+            } else if covered {
+                if freshSince == nil { freshSince = now }
+                if let first = freshSince, now - first >= 3 { covered = false; freshSince = nil }
+            }
+            return Decision(picture: covered ? .reconnecting : .scene, missing: missing)
+        }
+    }
+}
+
+/// A pass is evidence of a stable five-second route and actual programme frames accepted by the sink.
+/// Mere pairing, app detection, queued intent, stale snapshots and slate output cannot pass.
+public struct LivePreflight {
+    public struct Observation {
+        public let route: [String]
+        public let fresh: [String]
+        public let connected: Bool
+        public let hasRecentProgramEnqueue: Bool
+        public init(route: [String], fresh: [String], connected: Bool, hasRecentProgramEnqueue: Bool) {
+            self.route = route
+            self.fresh = fresh
+            self.connected = connected
+            self.hasRecentProgramEnqueue = hasRecentProgramEnqueue
+        }
+    }
+
+    public struct Result: Equatable {
+        public let camerasVerified: Bool
+        public let outputVerified: Bool
+        public let changedRoute: Bool
+    }
+
+    private var began: Double?
+    private var latest: Double?
+    private var route: [String] = []
+    private var cameras = true
+    private var output = true
+    private var changedRoute = false
+    public init() {}
+
+    public mutating func sample(at now: Double, _ o: Observation) -> Result? {
+        guard now.isFinite, latest.map({ now > $0 }) ?? true else { return nil }
+        if began == nil { began = now; route = o.route }
+        if let latest, now - latest > 1.0 { cameras = false; output = false }
+        latest = now
+        changedRoute = changedRoute || route != o.route
+        cameras = cameras && !o.route.isEmpty && Set(o.route).isSubset(of: Set(o.fresh))
+        output = output && o.connected && o.hasRecentProgramEnqueue
+        guard let began, now - began >= 5 else { return nil }
+        return Result(camerasVerified: !changedRoute && cameras, outputVerified: !changedRoute && output,
+                      changedRoute: changedRoute)
+    }
 }
 
 // MARK: C09 session lifecycle
@@ -415,9 +499,11 @@ public struct RecoveryAdvice: Equatable {
             return RecoveryAdvice(callSees: "The call sees the last picture from the stopped camera, held still.",
                                   fix: .reconnect(t.staleSources), fixTitle: t.staleSources.count == 1 ? "Reconnect This Camera" : "Reconnect These Cameras")
         case .fallbackCard:
-            return RecoveryAdvice(callSees: "The call sees the plain card, nothing private.", fix: .reconnect(t.staleSources), fixTitle: "Reconnect")
+            return RecoveryAdvice(callSees: "DexCast sends a slate instead of changing cameras.",
+                                  fix: t.staleSources.isEmpty ? nil : .reconnect(t.staleSources),
+                                  fixTitle: t.staleSources.isEmpty ? nil : "Reconnect Same Camera")
         case .noCameras:
-            return RecoveryAdvice(callSees: "The call sees black.", fix: .pickCamera, fixTitle: "Pick a Camera")
+            return RecoveryAdvice(callSees: "DexCast sends a slate until you select a camera.", fix: .pickCamera, fixTitle: "Pick a Camera")
         case .paused:
             return RecoveryAdvice(callSees: "The call sees its own “camera off” picture.", fix: .resumeOutput, fixTitle: "Resume Output")
         case .waitingForFrames, .connecting, .notTakingFrames:
