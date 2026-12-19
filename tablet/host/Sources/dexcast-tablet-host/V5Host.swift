@@ -602,14 +602,21 @@ enum HostCommands {
             Status.emit(["event": "cast-target", "window": 0])
             server.restartSession(reason: "display")
         case .extend(let on):
-            setExtend(on)
-            server.restartSession(reason: on ? "extend" : "mirror")
+            if server.options.requestsCaptureApproval { server.setRequestedExtend(on) }
+            else {
+                setExtend(on)
+                server.restartSession(reason: on ? "extend" : "mirror")
+            }
         case .record(let on):
             server.setRecording(on)
         case .forgetTablet:
             server.forgetTablet()
         case .marker(let name):
             server.addMarker(name)
+        case .approveShare(let id):
+            server.approveShare(id)
+        case .stopShare:
+            server.stopSharing()
         }
     }
 

@@ -12,6 +12,7 @@ final class LookPanelController: NSObject, NSWindowDelegate {
     var canMatchColor: (Int) -> Bool = { _ in false }
     private let matchButton = NSButton(title: "Match color to main", target: nil, action: nil)
     var apply: (Int, TileLook) -> Void = { _, _ in }
+    var onHueAnimation: (Int, HueMotion?) -> Void = { _, _ in }
     var title: (Int) -> String = { "Tile \($0)" }
     /// v8.10: the tile's framing, so this panel and the ⋯ menu show and set the same one Framing choice.
     var framing: (Int) -> MixFraming? = { _ in nil }
@@ -91,6 +92,10 @@ final class LookPanelController: NSObject, NSWindowDelegate {
 
         // v8.10: four clear groups, each with its own reset; every slider has a ↺ to put just that one back.
         group(root, "Color and mixing", rows: Self.colorRows, reset: ("Reset color", #selector(resetColor)))
+        root.addArrangedSubview(line([fixed(label("Hue motion · Draft")), buttons([
+            ("Slow Drift", #selector(slowHue)), ("Keyframes…", #selector(editHueMotion)),
+            ("Stop / Reset", #selector(stopHueMotion)),
+        ])]))
         matchButton.target = self
         matchButton.action = #selector(matchColorClicked)
         matchButton.font = .systemFont(ofSize: 12)
@@ -227,6 +232,61 @@ final class LookPanelController: NSObject, NSWindowDelegate {
         case "cropTop": l.cropTop = v
         case "cropBottom": l.cropBottom = v
         default: break
+        }
+    }
+
+    @objc private func slowHue() { onHueAnimation(slot, .slowDrift); sync() }
+    @objc private func stopHueMotion() { onHueAnimation(slot, nil); sync() }
+
+    @objc private func editHueMotion() {
+        guard let panel else { return }
+        let selectedSlot = slot
+        let current = look(slot).hueMotion ?? .slowDrift
+        let keyField = NSTextField(string: current.keys.map { "\($0.fraction):\($0.degrees)" }.joined(separator: ", "))
+        let durationField = NSTextField(string: String(current.duration))
+        keyField.setAccessibilityLabel("Fraction and angle pairs")
+        durationField.setAccessibilityLabel("Duration in seconds")
+        let repeatBox = NSButton(checkboxWithTitle: "Repeat", target: nil, action: nil)
+        repeatBox.state = current.repeating ? .on : .off
+        let curve = NSPopUpButton()
+        curve.addItems(withTitles: ["Smooth", "Linear"])
+        curve.selectItem(at: current.curve == .smooth ? 0 : 1)
+        curve.setAccessibilityLabel("Easing")
+        let controls = NSStackView(views: [
+            label("Keyframes: fraction:degrees (0–1, up to ±30°)"), keyField,
+            label("Duration: 2–120 seconds"), durationField, repeatBox, curve,
+        ])
+        controls.orientation = .vertical; controls.alignment = .leading
+        keyField.widthAnchor.constraint(equalToConstant: 340).isActive = true
+        durationField.widthAnchor.constraint(equalToConstant: 110).isActive = true
+        let sheet = NSAlert()
+        sheet.messageText = "Program hue in Draft"
+        sheet.informativeText = "Start at 0 and end at 1. Repeating curves need matching endpoint angles. Go Live is separate."
+        sheet.accessoryView = controls
+        sheet.addButton(withTitle: "Preview"); sheet.addButton(withTitle: "Cancel")
+        sheet.beginSheetModal(for: panel) { [weak self] response in
+            guard let self, response == .alertFirstButtonReturn, self.slot == selectedSlot else { return }
+            let fields = keyField.stringValue.split(separator: ",", omittingEmptySubsequences: false)
+            let keys = fields.compactMap { part -> HueMotion.Key? in
+                let values = part.split(separator: ":", omittingEmptySubsequences: false)
+                guard values.count == 2,
+                      let time = Double(values[0].trimmingCharacters(in: .whitespaces)),
+                      let angle = Double(values[1].trimmingCharacters(in: .whitespaces)) else { return nil }
+                return HueMotion.Key(time, angle)
+            }
+            guard let duration = Double(durationField.stringValue.trimmingCharacters(in: .whitespaces)),
+                  keys.count == fields.count,
+                  let motion = HueMotion(duration: duration, repeating: repeatBox.state == .on,
+                                         curve: curve.indexOfSelectedItem == 1 ? .linear : .smooth, keys: keys) else {
+                DispatchQueue.main.async {
+                    let problem = NSAlert()
+                    problem.messageText = "Hue keyframes not applied"
+                    problem.informativeText = "Use increasing fractions from 0 to 1, angles within ±30°, and a duration of 2–120 seconds."
+                    if panel.attachedSheet == nil { problem.beginSheetModal(for: panel) }
+                }
+                return
+            }
+            self.onHueAnimation(selectedSlot, motion); self.sync()
         }
     }
 

@@ -39,6 +39,8 @@ public enum ControlMessage: Equatable {
     case deviceHealth(DeviceHealth)
     case hello(Hello)
     case welcome(Welcome)
+    /// Mac → viewer: pairing accepted, but desktop capture has not been approved. Never carries media endpoints.
+    case sharePending
     case reject(reason: String)
     case select(mode: ViewMode, stream: UInt8)
     case keyframe(stream: UInt8)
@@ -233,6 +235,7 @@ public enum ControlMessage: Equatable {
         case .deviceHealth(let h): e.type = "deviceHealth"; e.deviceHealth = h
         case .hello(let h): e.type = "hello"; e.hello = h
         case .welcome(let w): e.type = "welcome"; e.welcome = w
+        case .sharePending: e.type = "sharePending"
         case .reject(let r): e.type = "reject"; e.reason = r
         case .select(let m, let s): e.type = "select"; e.mode = m; e.stream = s
         case .keyframe(let s): e.type = "keyframe"; e.stream = s
@@ -286,6 +289,7 @@ public enum ControlMessage: Equatable {
         case "deviceHealth": return .deviceHealth((e.deviceHealth ?? DeviceHealth()).sanitized)
         case "hello": return .hello(try need(e.hello, "hello"))
         case "welcome": return .welcome(try need(e.welcome, "welcome"))
+        case "sharePending": return .sharePending
         case "reject": return .reject(reason: e.reason ?? "")
         case "select": return .select(mode: try need(e.mode, "mode"), stream: e.stream ?? 0)
         case "keyframe": return .keyframe(stream: try need(e.stream, "stream"))

@@ -244,6 +244,8 @@ public enum HostCommand: Equatable {
     case extend(Bool)             // "extend on|off"
     case record(Bool)             // "record on|off"
     case forgetTablet             // "forget"
+    case approveShare(UUID)       // "share approve <local-request-id>"
+    case stopShare                // "share stop"
     case marker(String?)          // "marker" or "marker Some name" (Q43, while recording)
 
     public static func parse(_ line: String) -> HostCommand? {
@@ -259,6 +261,10 @@ public enum HostCommand: Equatable {
         case "extend": return onOff(arg).map { .extend($0) }
         case "record": return onOff(arg).map { .record($0) }
         case "forget": return .forgetTablet
+        case "share":
+            if p.count == 2 && arg == "stop" { return .stopShare }
+            guard p.count == 3, arg == "approve", let id = UUID(uuidString: p[2]) else { return nil }
+            return .approveShare(id)
         case "marker":
             let name = p.dropFirst().joined(separator: " ")
             return .marker(name.isEmpty ? nil : name)
@@ -273,9 +279,37 @@ public enum HostCommand: Equatable {
         case .extend(let on): return "extend \(on ? "on" : "off")"
         case .record(let on): return "record \(on ? "on" : "off")"
         case .forgetTablet: return "forget"
+        case .approveShare(let id): return "share approve \(id.uuidString)"
+        case .stopShare: return "share stop"
         case .marker(let n): return n.map { "marker \($0)" } ?? "marker"
         }
     }
+}
+
+/// One authenticated socket may be waiting for a local, single-use capture grant.
+public struct LocalShareApproval {
+    public static let timeout: Double = 120
+    private var request: (id: UUID, expires: Double)?
+    public init() {}
+
+    public mutating func issue(_ id: UUID, now: Double) -> Bool {
+        guard request == nil, now.isFinite else { return false }
+        request = (id, now + Self.timeout)
+        return true
+    }
+
+    public func expired(now: Double) -> Bool {
+        guard let request else { return false }
+        return !now.isFinite || now >= request.expires
+    }
+
+    public mutating func permit(_ id: UUID, now: Double) -> Bool {
+        guard let request, request.id == id, !expired(now: now) else { return false }
+        self.request = nil
+        return true
+    }
+
+    public mutating func revoke() { request = nil }
 }
 
 /// File names for recordings: "DexCast Mac 2026-12-03 19.51.07.mov".

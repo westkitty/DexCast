@@ -46,7 +46,10 @@ final class PixelDecoder {
     private let lock = NSLock()
     private var session: VTDecompressionSession?
     let out: LatestFrame
-    init(out: LatestFrame) { self.out = out }
+    private let decoded: ((CVPixelBuffer, CFTimeInterval) -> Void)?
+    init(out: LatestFrame, decoded: ((CVPixelBuffer, CFTimeInterval) -> Void)? = nil) {
+        self.out = out; self.decoded = decoded
+    }
 
     func decode(_ sb: CMSampleBuffer) {
         lock.lock(); defer { lock.unlock() }
@@ -58,6 +61,7 @@ final class PixelDecoder {
                                                        infoFlagsOut: nil) { [weak self] st, _, image, _, _ in
             guard st == noErr, let pb = image else { return }
             self?.out.put(pb)
+            self?.decoded?(pb, CACurrentMediaTime())
         }
         if status == kVTInvalidSessionErr { invalidateLocked() }
     }
@@ -119,7 +123,9 @@ final class AndroidCameraSource: MixerSource {
     var viewerLabel = "Webcam Mixer on " + (Host.current().localizedName ?? "Mac")
     private var session: ViewerSession?
     private let layer = AVSampleBufferDisplayLayer()   // unused: frames go to the pixel decoder
-    private lazy var pixel = PixelDecoder(out: frame)
+    private lazy var pixel = PixelDecoder(out: frame) { [id = self.id] buffer, time in
+        MicRoute.shared.observePrivateClapVideo(from: id, buffer: buffer, decodedAt: time)
+    }
 
     init(bonjour: String) {
         self.bonjour = bonjour

@@ -12,8 +12,12 @@ final class TabletMirrorController: ObservableObject {
 
     @Published var running = false
     @Published var pairCode = "—"
-    @Published var statusLine = "Stopped"
+    @Published var statusLine = "Not connected"
     @Published var clientName = ""
+    @Published private(set) var pendingShare: UUID?
+    @Published private(set) var sharing = false
+    @Published private(set) var startingShare = false
+    private var shareRequestInFlight: UUID?
     @Published var mode = ""
     @Published var streamLines: [String] = []
     @Published var lastError = ""
@@ -27,8 +31,8 @@ final class TabletMirrorController: ObservableObject {
     }
 
     // ---- v5
-    /// Start "Cast to Tablet" when DexCast opens, so the tablet can wake-and-connect any time.
-    @Published var autoStart = UserDefaults.standard.object(forKey: "tabletAutoStart") as? Bool ?? true {
+    /// Connect only; never starts screen/audio capture. Existing explicit preferences keep their value.
+    @Published var autoStart = UserDefaults.standard.object(forKey: "tabletAutoStart") as? Bool ?? false {
         didSet { UserDefaults.standard.set(autoStart, forKey: "tabletAutoStart") }
     }
     /// nil = whole display; otherwise the CGWindowID being cast.
@@ -65,7 +69,7 @@ final class TabletMirrorController: ObservableObject {
     }
 
     func toggleRecording() {
-        guard running else { recordingNote = "Start Cast to Tablet first."; return }
+        guard sharing else { recordingNote = "Start sharing before recording."; return }
         sendCommand("record \(recording ? "off" : "on")")
     }
 
@@ -135,6 +139,29 @@ final class TabletMirrorController: ObservableObject {
 
     func toggle() { running ? stop() : start() }
 
+    /// Called only by the local Start Sharing button, never by startup, a routine, or network status.
+    func startSharing() {
+        guard let request = pendingShare, !sharing, !startingShare else { return }
+        pendingShare = nil
+        startingShare = true
+        shareRequestInFlight = request
+        statusLine = "Starting share to \(clientName)…"
+        sendCommand("share approve \(request.uuidString)")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self] in
+            guard let self, self.shareRequestInFlight == request, self.startingShare else { return }
+            // A dead or slow startup must not turn into a late unexpected share.
+            self.stopSharing()
+            self.lastError = "Sharing did not start in time. Reconnect and try again."
+        }
+    }
+
+    func stopSharing() {
+        guard sharing || startingShare else { return }
+        shareRequestInFlight = nil
+        statusLine = "Stopping sharing…"
+        sendCommand("share stop")
+    }
+
     func start() {
         guard process == nil else { return }
         guard let path = helperPath else {
@@ -144,7 +171,8 @@ final class TabletMirrorController: ObservableObject {
         }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: path)
-        var args = ["--managed", "--codec", codec]
+        // The extra capability flag guarantees a legacy helper fails closed instead of immediately starting capture.
+        var args = ["--managed", "--connect-first", "--codec", codec]
         if let wid = castWindowID { args += ["--window", String(wid)] }
         else if extend { args.append("--extend") }
         if !sendAudio { args.append("--no-audio") }
@@ -158,10 +186,13 @@ final class TabletMirrorController: ObservableObject {
         let err = Pipe()
         let errLog = ChildStderrLog(label: "tablet host")
         p.standardError = err
-        out.fileHandleForReading.readabilityHandler = { [weak self] h in
+        out.fileHandleForReading.readabilityHandler = { [weak self, weak p] h in
             let d = h.availableData
             guard !d.isEmpty else { return }
-            DispatchQueue.main.async { self?.consume(d) }
+            DispatchQueue.main.async {
+                guard let self, let p, self.process === p else { return }
+                self.consume(d)
+            }
         }
         // Drain stderr continuously so a chatty host can never block on a full pipe.
         err.fileHandleForReading.readabilityHandler = { h in
@@ -169,28 +200,34 @@ final class TabletMirrorController: ObservableObject {
         }
         p.terminationHandler = { [weak self] proc in
             DispatchQueue.main.async {
-                guard let self = self else { return }
                 out.fileHandleForReading.readabilityHandler = nil
                 err.fileHandleForReading.readabilityHandler = nil
+                guard let self, self.process === proc else { return }
                 self.process = nil
+                self.buffer.removeAll(keepingCapacity: true)
                 self.stdinPipe = nil
                 self.recording = false
                 self.running = false
                 self.clientName = ""
+                self.pendingShare = nil
+                self.shareRequestInFlight = nil
+                self.startingShare = false
+                self.sharing = false
                 self.streamLines = []
                 self.pairCode = "—"
                 if proc.terminationStatus != 0 && self.lastError.isEmpty {
                     self.lastError = "Tablet host exited (code \(proc.terminationStatus))."
                 }
-                self.statusLine = "Stopped"
+                self.statusLine = "Not connected"
             }
         }
         do {
             lastError = ""
             try p.run()
+            buffer.removeAll(keepingCapacity: true)
             process = p
             running = true
-            statusLine = "Starting…"
+            statusLine = "Opening a connection. Nothing is being shared."
         } catch {
             lastError = "Couldn't start tablet host: \(error.localizedDescription)"
         }
@@ -232,14 +269,39 @@ final class TabletMirrorController: ObservableObject {
         switch event {
         case "listening":
             pairCode = j["pairCode"] as? String ?? "—"
-            statusLine = "Waiting for the tablet"
-        case "client-connected":
+            statusLine = "Waiting for the tablet. Nothing is being shared."
+        case "client-authenticated":
+            guard !sharing, let raw = j["approvalID"] as? String, let request = UUID(uuidString: raw) else { return }
             clientName = j["name"] as? String ?? "Tablet"
-            statusLine = "Mirroring to \(clientName) (\(j["transport"] as? String ?? "udp"))"
+            pendingShare = request
+            startingShare = false
+            lastError = ""
+            statusLine = "Connected to \(clientName). Not sharing."
+        case "share-starting":
+            guard shareRequestInFlight != nil else { return }
+            statusLine = "Starting share to \(clientName)…"
+        case "client-connected":
+            // An unrequested success is not an authorization, even if a buggy helper reports it.
+            guard shareRequestInFlight != nil else { stop(); return }
+            shareRequestInFlight = nil
+            pendingShare = nil
+            startingShare = false
+            sharing = true
+            clientName = j["name"] as? String ?? "Tablet"
+            statusLine = "Share started. Waiting for tablet frames."
         case "client-disconnected":
             clientName = ""
+            pendingShare = nil
+            shareRequestInFlight = nil
+            startingShare = false
+            sharing = false
+            recording = false
+            viewerLine = ""
             streamLines = []
-            statusLine = "Waiting for the tablet"
+            statusLine = "Waiting for the tablet. Nothing is being shared."
+            if j["reason"] as? String == "approval-expired" {
+                lastError = "The connection timed out before sharing started. Connect again on the tablet."
+            }
         case "pairing-rejected":
             lastError = j["reason"] as? String == "unknown device"
                 ? "This device needs to pair again. Enter the code shown here on the Android device."
@@ -272,6 +334,9 @@ final class TabletMirrorController: ObservableObject {
             trustedTabletName = ""
         case "viewer-stats":
             let fps = j["fps"] as? Double ?? 0
+            if sharing {
+                statusLine = fps > 0 ? "Tablet reports receiving your share" : "Share started. Waiting for tablet frames."
+            }
             let lat = j["latencyMs"] as? Double ?? -1
             let loss = j["lossPct"] as? Double ?? 0
             viewerLine = String(format: "Tablet sees %.0f fps, %@, %.1f%% loss", fps, lat >= 0 ? String(format: "%.0f ms", lat) : "– ms", loss)
@@ -356,8 +421,8 @@ struct TabletView: View {
                            status: tablet.running ? (tablet.clientName.isEmpty ? "warn" : "ok") : "idle")
                 StatusCard(title: "Pairing code", value: tablet.running ? tablet.pairCode : "—", icon: "key.fill",
                            status: tablet.running ? "ok" : "idle")
-                StatusCard(title: "Showing", value: tablet.mode.isEmpty ? "—" : tablet.mode, icon: "rectangle.split.2x1",
-                           status: tablet.clientName.isEmpty ? "idle" : "ok")
+                StatusCard(title: "Sharing", value: tablet.sharing ? (tablet.mode.isEmpty ? "Starting video" : tablet.mode) : "Off",
+                           icon: "rectangle.split.2x1", status: tablet.sharing ? "ok" : "idle")
             }
 
             // C22: name what goes where before starting.
@@ -365,14 +430,33 @@ struct TabletView: View {
                 .font(.system(size: 12)).foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityLabel("Before you start: " + destinationSummary)
-            Button(action: tablet.toggle) {
-                Label(tablet.running ? "Stop casting" : "Start casting",
-                      systemImage: tablet.running ? "stop.fill" : "play.fill")
-                    .frame(minHeight: 36)
-                    .contentShape(Rectangle())
+            HStack(spacing: 8) {
+                if !tablet.running {
+                    Button(action: tablet.start) {
+                        Label("Connect", systemImage: "link")
+                            .frame(minHeight: 36)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .help("Pair with an Android tablet without capturing the screen or audio")
+                } else {
+                    if tablet.sharing || tablet.startingShare {
+                        Button(action: tablet.stopSharing) { Label("Stop Sharing", systemImage: "stop.fill") }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.red)
+                    } else {
+                        Button(action: tablet.startSharing) {
+                            Label("Start Sharing", systemImage: "play.fill")
+                                .frame(minHeight: 36)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(tablet.pendingShare == nil)
+                        .help("Available after the Android tablet is authenticated")
+                    }
+                    Button("Disconnect", action: tablet.stop)
+                }
             }
-            .buttonStyle(.borderedProminent)
-            .tint(tablet.running ? .red : .accentColor)
 
             DisclosureGroup("Connection options") {
                 VStack(alignment: .leading, spacing: 10) {
@@ -410,9 +494,10 @@ struct TabletView: View {
                 Button(action: { tablet.toggleRecording() }) {
                     Label(tablet.recording ? "Stop Recording" : "Record", systemImage: tablet.recording ? "stop.circle.fill" : "record.circle")
                 }
+                .disabled(!tablet.sharing)
                 Button("Show Recordings") { TabletMirrorController.openRecordings() }
-                Toggle("Start when DexCast opens", isOn: $tablet.autoStart)
-                    .help("Keeps Cast to Tablet ready so opening the tablet app wakes the Mac and connects.")
+                Toggle("Connect when DexCast opens (no sharing)", isOn: $tablet.autoStart)
+                    .help("Wait for a paired tablet without capturing the desktop or audio.")
             }
             HStack(spacing: 10) {
                 if tablet.accessibilityGranted {

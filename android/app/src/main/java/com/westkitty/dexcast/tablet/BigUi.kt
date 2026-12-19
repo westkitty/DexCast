@@ -1,11 +1,9 @@
 package com.westkitty.dexcast.tablet
 
 import android.content.Context
-import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
-import android.graphics.drawable.RippleDrawable
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.ViewGroup
@@ -34,12 +32,13 @@ class BigUi(private val c: Context) {
         setStroke(dp(1), stroke)
     }
 
-    fun studioAction(title: String, detail: String = "", primary: Boolean = false, danger: Boolean = false, onClick: () -> Unit) = Button(c).apply {
+    fun studioAction(title: String, detail: String = "", primary: Boolean = false, danger: Boolean = false, onClick: () -> Unit): Button = StudioPressButton(c).apply {
+        val palette = StudioAppearance.current(c).palette(c)
         text = if (detail.isBlank()) title else "$title\n$detail"
         if (detail.isNotBlank()) {
             val span = android.text.SpannableString(text)
             span.setSpan(android.text.style.StyleSpan(Typeface.BOLD), 0, title.length, 0)
-            span.setSpan(android.text.style.ForegroundColorSpan(STUDIO_MUTED), title.length + 1, span.length, 0)
+            span.setSpan(android.text.style.ForegroundColorSpan(if (danger) Color.WHITE else palette.ink), title.length + 1, span.length, 0)
             span.setSpan(android.text.style.RelativeSizeSpan(0.9f), title.length + 1, span.length, 0)
             text = span
         }
@@ -51,15 +50,8 @@ class BigUi(private val c: Context) {
         minimumHeight = dp(if (detail.isBlank()) 56 else 84)
         minHeight = minimumHeight
         setPadding(dp(14), dp(12), dp(14), dp(12))
-        background = RippleDrawable(
-            ColorStateList.valueOf(0x2AFFFFFF),
-            when {
-                danger -> studioSurface(STUDIO_DANGER_SURFACE, STUDIO_DANGER)
-                primary -> studioSurface(STUDIO_ACCENT_SURFACE, STUDIO_ACCENT)
-                else -> studioSurface()
-            },
-            null,
-        )
+        useGlass(danger = danger)
+        if (primary) typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
         setOnClickListener { onClick() }
     }
 

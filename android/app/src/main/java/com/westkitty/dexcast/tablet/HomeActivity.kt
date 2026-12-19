@@ -92,14 +92,15 @@ class HomeActivity : Activity() {
         )
         topBar.addView(identityCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
 
-        val moreBtn = Button(this).apply {
+        val moreBtn = StudioPressButton(this).apply {
             text = "Tools"
             isAllCaps = false
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
             setTextColor(Color.rgb(225, 235, 240))
             background = pillDrawable(Color.rgb(42, 46, 56), Color.rgb(84, 96, 112))
-            minHeight = ui.dp(44)
-            minimumHeight = ui.dp(44)
+            useGlass()
+            minHeight = ui.dp(48)
+            minimumHeight = ui.dp(48)
             setPadding(ui.dp(16), ui.dp(8), ui.dp(16), ui.dp(8))
             setOnClickListener { openToolsMenu(this) }
         }
@@ -277,6 +278,7 @@ class HomeActivity : Activity() {
         popup.menu.add(0, 3, 2, "Mac connection & pairing")
         popup.menu.add(0, 4, 3, "Rename this device")
         popup.menu.add(0, 5, 4, "Network & IP info")
+        popup.menu.add(0, 6, 5, "Appearance · ${StudioAppearance.current(this).title}")
         popup.setOnMenuItemClickListener { item ->
             when (item.itemId) {
                 1 -> act(HomeMenu.Action.PHONE_TABLET)
@@ -284,6 +286,20 @@ class HomeActivity : Activity() {
                 3 -> act(HomeMenu.Action.MAC_VIEWER)
                 4 -> showRenameDialog()
                 5 -> showNetworkInfoDialog()
+                6 -> {
+                    val themes = StudioAppearance.entries
+                    AlertDialog.Builder(this)
+                        .setTitle("DexCast appearance")
+                        .setSingleChoiceItems(themes.map { it.title }.toTypedArray(),
+                            themes.indexOf(StudioAppearance.current(this))) { dialog, choice ->
+                            StudioAppearance.save(this, themes[choice])
+                            (anchor as? StudioPressButton)?.useGlass()
+                            anchor.announceForAccessibility("${themes[choice].title} appearance")
+                            dialog.dismiss()
+                        }
+                        .setNegativeButton("Cancel", null)
+                        .show()
+                }
             }
             true
         }

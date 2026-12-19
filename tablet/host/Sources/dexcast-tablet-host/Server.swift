@@ -61,6 +61,17 @@ final class MirrorServer {
     private var udpListener: NWListener?
     private var tcpVideoListener: NWListener?
     private var session: ClientSession?
+    private struct PendingShare {
+        let request: UUID
+        let control: NWConnection
+        let hello: ControlMessage.Hello
+        let trustToken: String
+    }
+    // The same serial queue owns the authenticated socket, consent gate, and capture session.
+    private var pendingShare: PendingShare?
+    private var shareApproval = LocalShareApproval()
+    private var desiredExtend: Bool
+    private var startActivity: Task<Void, Never>?
     private var statsTimer: DispatchSourceTimer?
     private var listeningCount = 0
     private var mixerRequestInFlight = false
@@ -76,6 +87,7 @@ final class MirrorServer {
 
     init(options: HostOptions) {
         self.options = options
+        self.desiredExtend = options.extend
         self.gate = PairingGate(code: options.pairCode)
         let saved = HostTrustFile.load()
         self.trust = DeviceTrust(token: saved?.token, previous: saved?.previousTokens ?? [], capacity: 8)
@@ -143,7 +155,13 @@ final class MirrorServer {
 
     func stop() {
         q.sync {
+            pendingShare?.control.cancel()
+            pendingShare = nil
+            shareApproval.revoke()
+            startActivity?.cancel()
+            startActivity = nil
             session?.stop()
+            session?.control.cancel()
             session = nil
             controlListener?.cancel()
             udpListener?.cancel()
@@ -170,6 +188,13 @@ final class MirrorServer {
     private func acceptControl(_ c: NWConnection) {
         guard isLAN(c) else { c.cancel(); return }
         var deframer = StreamDeframer(width: .u32, maxMessage: 64 * 1024)
+        c.stateUpdateHandler = { [weak self, weak c] state in
+            guard let self, let c else { return }
+            switch state {
+            case .failed, .cancelled: self.controlClosed(c)
+            default: break
+            }
+        }
         c.start(queue: q)
         func receive() {
             c.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { [weak self] data, _, done, err in
@@ -181,7 +206,7 @@ final class MirrorServer {
                         }
                     } catch {
                         Status.log("bad control message: \(error)")
-                        c.cancel()
+                        self.controlClosed(c)
                         return
                     }
                 }
@@ -201,6 +226,11 @@ final class MirrorServer {
     }
 
     private func controlClosed(_ c: NWConnection) {
+        if let pending = pendingShare, pending.control === c {
+            pendingShare = nil
+            shareApproval.revoke()
+            Status.emit(["event": "client-disconnected", "name": pending.hello.name, "reason": "approval-cancelled"])
+        }
         if remoteControl === c {
             remoteControl = nil
             RemoteInput.forget()
@@ -208,22 +238,35 @@ final class MirrorServer {
         }
         if let s = session, s.control === c {
             Status.emit(["event": "client-disconnected", "name": s.clientName])
+            startActivity?.cancel()
+            startActivity = nil
+            if options.requestsCaptureApproval { recordWanted = false; RemoteInput.forget() }
             s.finishRecording()
             s.stop()
             session = nil
             endActivity()
+            removeUnusedVirtualDisplay()
         }
         c.cancel()
     }
 
     private func handle(_ m: ControlMessage, on c: NWConnection) {
         if let r = remoteControl, r === c { handleRemote(m, on: c); return }
+        if options.requestsCaptureApproval {
+            // An authenticated-but-unapproved peer may remain connected, but gets neither media nor input.
+            if pendingShare?.control === c { return }
+            if session?.control === c && session?.readyForMixerControls == false { return }
+        }
         switch m {
         case .hello(let h):
             switch Proto15B.classify(h) {
             case .remote: acceptRemote(h, on: c); return
             case .unsupported: send(.reject(reason: "Unsupported protocol \(h.proto)"), on: c, thenClose: true); return
             case .viewer: break
+            }
+            if options.requestsCaptureApproval && (pendingShare != nil || session != nil) {
+                send(.reject(reason: "The Mac already has another connected tablet. Disconnect it before pairing another."), on: c, thenClose: true)
+                return
             }
             let issued: String
             switch trust.accept(deviceToken: h.deviceToken, pairCode: h.pairCode, gate: gate, now: ProcessInfo.processInfo.systemUptime) {
@@ -242,32 +285,20 @@ final class MirrorServer {
                 Status.emit(["event": "pairing-rejected", "name": h.name, "reason": "unknown device"])
                 send(.reject(reason: "unknown device"), on: c, thenClose: true); return
             }
-            // v5 wake-and-connect: a trusted tablet opening its app turns the Mac display on.
-            if h.wake == true { PowerControl.wakeDisplay() }
-            session?.finishRecording()
-            session?.stop()
-            let s = ClientSession(control: c, hello: h, options: options, trustToken: issued)
-            session = s
-            beginActivity()
-            Task {
-                do {
-                    let welcome = try await s.start()
-                    self.q.async {
-                        guard self.session === s else { return }
-                        self.send(.welcome(welcome), on: c)
-                        self.send(.state(mode: s.mode, stream: s.primaryStream), on: c)
-                        s.readyForMixerControls = true
-                        self.syncMixer(for: s)
-                        if self.recordWanted { s.startRecording() }
-                        Status.emit(["event": "client-connected", "name": h.name, "transport": h.transport.rawValue,
-                                     "displays": welcome.displays.count])
-                    }
-                } catch {
-                    self.q.async {
-                        self.send(.reject(reason: "Host could not start capture: \(error.localizedDescription)"), on: c, thenClose: true)
-                        if self.session === s { self.session = nil; self.endActivity() }
-                    }
+            if options.requestsCaptureApproval {
+                let request = UUID()
+                guard shareApproval.issue(request, now: ProcessInfo.processInfo.systemUptime) else {
+                    c.cancel()
+                    return
                 }
+                pendingShare = PendingShare(request: request, control: c, hello: h, trustToken: issued)
+                send(.sharePending, on: c)
+                // The approval identifier never crosses the network and applies only to this socket.
+                Status.emit(["event": "client-authenticated", "name": h.name, "transport": h.transport.rawValue,
+                             "approvalID": request.uuidString])
+            } else {
+                if h.wake == true { PowerControl.wakeDisplay() }
+                beginViewer(h, on: c, trustToken: issued)
             }
         case .mixerCommand(let command):
             guard let s = session, s.control === c, s.readyForMixerControls, s.supportsMixerControls,
@@ -320,12 +351,95 @@ final class MirrorServer {
             PowerControl.wakeDisplay()
         case .displayMode(let extend):
             guard let s = session, s.control === c else { return }
-            DispatchQueue.main.async {
-                HostCommands.setExtend(extend)
-                self.restartSession(reason: extend ? "extend" : "mirror")
+            if options.requestsCaptureApproval { setRequestedExtend(extend) }
+            else {
+                DispatchQueue.main.async {
+                    HostCommands.setExtend(extend)
+                    self.restartSession(reason: extend ? "extend" : "mirror")
+                }
             }
         default:
             break
+        }
+    }
+
+    func approveShare(_ id: UUID) {
+        q.async {
+            guard self.options.requestsCaptureApproval, let pending = self.pendingShare, pending.request == id,
+                  self.shareApproval.permit(id, now: ProcessInfo.processInfo.systemUptime) else { return }
+            self.pendingShare = nil
+            Status.emit(["event": "share-starting", "name": pending.hello.name])
+            self.beginViewer(pending.hello, on: pending.control, trustToken: pending.trustToken)
+        }
+    }
+
+    /// Only read by the host stdin command; no tablet control type can mint a local approval.
+    func stopSharing() { restartSession(reason: "Sharing stopped on the Mac") }
+
+    func setRequestedExtend(_ on: Bool) {
+        q.async {
+            self.desiredExtend = on
+            self.restartSession(reason: on ? "Extend selected; start sharing again" : "Mirror selected; start sharing again")
+        }
+    }
+
+    private func beginViewer(_ h: ControlMessage.Hello, on c: NWConnection, trustToken: String) {
+        startActivity?.cancel()
+        session?.finishRecording()
+        session?.stop()
+        let s = ClientSession(control: c, hello: h, options: options, trustToken: trustToken)
+        session = s
+        let extend = desiredExtend && CastSelection.windowID == nil
+        startActivity = Task {
+            do {
+                if self.options.requestsCaptureApproval {
+                    try await MainActor.run {
+                        guard self.q.sync(execute: { self.session === s }) else { throw CancellationError() }
+                        guard CGPreflightScreenCaptureAccess() else {
+                            _ = CGRequestScreenCaptureAccess()
+                            Status.emit(["event": "needs-permission", "permission": "screen-recording"])
+                            throw NSError(domain: "dexcast", code: 1, userInfo: [NSLocalizedDescriptionKey:
+                                "Allow Screen & System Audio Recording on the Mac, then reconnect and start sharing again."])
+                        }
+                        guard self.q.sync(execute: { self.session === s }) else { throw CancellationError() }
+                        HostCommands.setExtend(extend)
+                    }
+                }
+                try Task.checkCancellation()
+                let welcome = try await s.start()
+                self.q.async {
+                    guard self.session === s else { return }
+                    self.startActivity = nil
+                    s.readyForMixerControls = true
+                    self.send(.welcome(welcome), on: c)
+                    self.send(.state(mode: s.mode, stream: s.primaryStream), on: c)
+                    self.beginActivity()
+                    self.syncMixer(for: s)
+                    if self.recordWanted { s.startRecording() }
+                    Status.emit(["event": "client-connected", "name": h.name, "transport": h.transport.rawValue,
+                                 "displays": welcome.displays.count])
+                }
+            } catch {
+                self.q.async {
+                    guard self.session === s else { return }
+                    self.startActivity = nil
+                    self.send(.reject(reason: "Host could not start capture: \(error.localizedDescription)"), on: c, thenClose: true)
+                    s.stop()
+                    self.session = nil
+                    self.endActivity()
+                    self.removeUnusedVirtualDisplay()
+                    Status.emit(["event": "client-disconnected", "name": h.name, "reason": "capture-start-failed"])
+                }
+            }
+        }
+    }
+
+    private func removeUnusedVirtualDisplay() {
+        guard options.requestsCaptureApproval else { return }
+        DispatchQueue.main.async {
+            guard self.q.sync(execute: { self.session == nil }) else { return }
+            VirtualTabletDisplay.destroy()
+            DisplayCatalog.preferredID = nil
         }
     }
 
@@ -346,7 +460,10 @@ final class MirrorServer {
         case .unknownDevice:
             send(.reject(reason: "unknown device"), on: c, thenClose: true); return
         }
-        if let old = remoteControl, old !== c { old.cancel() }
+        if let old = remoteControl, old !== c {
+            old.cancel()
+            RemoteInput.forget()
+        }
         remoteControl = c
         let b = CGDisplayBounds(CGMainDisplayID())
         let name = Host.current().localizedName ?? "Mac"
@@ -360,6 +477,8 @@ final class MirrorServer {
 
     private func handleRemote(_ m: ControlMessage, on c: NWConnection) {
         guard Proto15B.allowedFromRemote(m) else { return }
+        // This path is only for the separately authenticated existing remote-control session.
+        // Its owner-approved input access is independent of screen-share viewer approval.
         switch m {
         case .ping(let t): send(.pong(clientUs: t, hostUs: HostClock.nowUs()), on: c)
         case .pad(let dx, let dy): RemoteInput.pad(dx: dx, dy: dy)
@@ -384,10 +503,14 @@ final class MirrorServer {
             guard let s = self.session else { return }
             let c = s.control
             self.send(.restart(reason: reason), on: c)
+            self.startActivity?.cancel()
+            self.startActivity = nil
+            if self.options.requestsCaptureApproval { self.recordWanted = false; RemoteInput.forget() }
             s.finishRecording()
             s.stop()
             self.session = nil
             self.endActivity()
+            self.removeUnusedVirtualDisplay()
             Status.emit(["event": "client-disconnected", "name": s.clientName, "reason": reason])
             self.q.asyncAfter(deadline: .now() + 0.3) { c.cancel() }
         }
@@ -395,6 +518,7 @@ final class MirrorServer {
 
     func setRecording(_ on: Bool) {
         q.async {
+            if self.options.requestsCaptureApproval && self.session?.readyForMixerControls != true { return }
             self.recordWanted = on
             guard let s = self.session else {
                 if on { Status.emit(["event": "recording", "on": false, "message": "Recording starts when the tablet is watching."]) }
@@ -414,6 +538,12 @@ final class MirrorServer {
 
     func forgetTablet() {
         q.async {
+            if let pending = self.pendingShare {
+                self.controlClosed(pending.control)
+            }
+            if self.options.requestsCaptureApproval, let active = self.session {
+                self.controlClosed(active.control)
+            }
             self.trust.forget()
             HostTrustFile.forget()
             Status.emit(["event": "tablet-forgotten"])
@@ -427,7 +557,7 @@ final class MirrorServer {
         c.start(queue: q)
         c.receiveMessage { [weak self] data, _, _, _ in
             guard let self = self, let data = data, let token = ClientHello.decode(data),
-                  let s = self.session, s.token == token else { c.cancel(); return }
+                  let s = self.session, s.readyForMixerControls, s.token == token else { c.cancel(); return }
             s.attach(sink: UDPSink(c), fecGroup: self.options.fecGroup)
             self.keepReadingUDP(c)
         }
@@ -445,7 +575,7 @@ final class MirrorServer {
         c.start(queue: q)
         c.receive(minimumIncompleteLength: ClientHello.size, maximumLength: ClientHello.size) { [weak self] data, _, _, _ in
             guard let self = self, let data = data, let token = ClientHello.decode(data),
-                  let s = self.session, s.token == token else { c.cancel(); return }
+                  let s = self.session, s.readyForMixerControls, s.token == token else { c.cancel(); return }
             let sink = TCPSink(c)
             sink.onDrop = { [weak s] in s?.noteDroppedFrame() }
             s.attach(sink: sink, fecGroup: 0)
@@ -455,7 +585,19 @@ final class MirrorServer {
     // MARK: Housekeeping
 
     private func emitStats() {
-        guard let s = session else { return }
+        if let pending = pendingShare {
+            if shareApproval.expired(now: ProcessInfo.processInfo.systemUptime) {
+                pendingShare = nil
+                shareApproval.revoke()
+                send(.reject(reason: "The Mac did not start sharing. Connect again when ready."), on: pending.control, thenClose: true)
+                Status.emit(["event": "client-disconnected", "name": pending.hello.name, "reason": "approval-expired"])
+            } else {
+                // Existing Android clients ignore this type but their pre-welcome read timeout stays alive.
+                send(.sharePending, on: pending.control)
+            }
+            return
+        }
+        guard let s = session, s.readyForMixerControls else { return }
         Status.emit(s.stats())
         syncMixer(for: s)
     }
@@ -504,6 +646,17 @@ final class ClientSession {
 
     private let lock = NSLock()
     private var pipelines: [UInt8: DisplayPipeline] = [:]
+    private var stopped = false
+    private func canStart() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return !stopped
+    }
+    private func remember(_ pipeline: DisplayPipeline, stream: UInt8) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard !stopped else { return false }
+        pipelines[stream] = pipeline
+        return true
+    }
     private var active: Set<UInt8> = [0]
     private(set) var mode: ControlMessage.ViewMode = .single
     private(set) var primaryStream: UInt8 = 0
@@ -530,6 +683,8 @@ final class ClientSession {
     }
 
     func start() async throws -> ControlMessage.Welcome {
+        try Task.checkCancellation()
+        guard canStart() else { throw CancellationError() }
         let displays = try await DisplayCatalog.load()
         guard !displays.isEmpty else { throw NSError(domain: "dexcast", code: 1,
                                                      userInfo: [NSLocalizedDescriptionKey: "No displays found"]) }
@@ -541,10 +696,16 @@ final class ClientSession {
                                     bitrate: options.bitrateSingle, keyframeIntervalSeconds: options.keyframeIntervalSeconds) {
                 [weak self] frame in self?.deliver(frame)
             }
-            lock.lock(); pipelines[d.stream] = p; lock.unlock()
+            try Task.checkCancellation()
+            guard remember(p, stream: d.stream) else { throw CancellationError() }
             // With --no-warm only the shown screen is captured; others start on demand.
-            if options.warmStandby || d.stream == 0 { try await p.start() }
+            if options.warmStandby || d.stream == 0 {
+                try await p.start()
+                if Task.isCancelled || !canStart() { p.stop(); throw CancellationError() }
+            }
         }
+        try Task.checkCancellation()
+        guard canStart() else { throw CancellationError() }
         audioDisplay = displays.first?.scDisplay
         if hello.audio == true && options.audio { setAudio(true) }
         if let t = tuner { apply(t.level) }
@@ -642,6 +803,7 @@ final class ClientSession {
 
     func setAudio(_ on: Bool, forRecorder: Bool = false) {
         lock.lock()
+        guard !stopped else { lock.unlock(); return }
         if !forRecorder { tabletWantsAudio = on }
         let keep = on || (recorder != nil && audioForRecorder)
         let existing = audioCapture
@@ -652,8 +814,11 @@ final class ClientSession {
         let cap = HostAudioCapture { [weak self] pkt in self?.sendAudio(pkt) }
         lock.lock(); audioCapture = cap; lock.unlock()
         Task {
-            do { try await cap.start(display: d) }
-            catch { Status.log("audio capture failed: \(error.localizedDescription)") }
+            guard self.canStart() else { return }
+            do {
+                try await cap.start(display: d)
+                if !self.canStart() { cap.stop() }
+            } catch { Status.log("audio capture failed: \(error.localizedDescription)") }
         }
     }
 
@@ -675,6 +840,7 @@ final class ClientSession {
 
     func stop() {
         lock.lock()
+        stopped = true
         let ps = Array(pipelines.values)
         pipelines.removeAll()
         let s = sink
@@ -718,7 +884,11 @@ final class ClientSession {
             if options.warmStandby || !added.contains(id) {
                 p.requestKeyframe()
             } else {
-                Task { try? await p.start(); p.requestKeyframe() }
+                Task {
+                    guard self.canStart() else { return }
+                    try? await p.start()
+                    if self.canStart() { p.requestKeyframe() } else { p.stop() }
+                }
             }
         }
         Status.emit(["event": "selected", "mode": newMode.rawValue, "stream": Int(target)])
