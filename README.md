@@ -63,6 +63,12 @@ Easiest install, from the Mac with the tablet plugged in by USB:
 
 Without a cable: copy `app-debug.apk` to the tablet (Quick Share, Google Drive…), open it in **My Files**, and allow **Install unknown apps** for My Files when Android asks.
 
+### Camera and permission setup
+
+Open **Camera and sharing setup** on DexCast Home. **Request Screen Recording** uses the normal system consent prompt without starting a cast. If the existing app is missing from the list, use **Open Screen Recording Settings** and add the installed DexCast under Screen & System Audio Recording. Quit and reopen if macOS asks, then reconnect and choose **Start Sharing** yourself. Pairing alone does not need this grant.
+
+**Show yourself in a call** distinguishes a physical webcam from OBS Virtual Camera, which is the output. If the Mac has no webcam, open **Use as a webcam** on Android, tap **Allow camera access**, then **Start front camera (selfie)**. On the Mac, **Open Mixer → Add Android camera**. The Android feed does not need Mac camera consent. Use **Open DexCast permissions** if Android is no longer showing its pop-up.
+
 ### Connect
 1. In DexCast Tablet, tap your Mac under **Macs found on this Wi-Fi** (or type the Mac's IP), enter the pairing code, tap **Connect**.
 2. While mirroring: **swipe left/right** = the other screen · **double-tap** = both screens · **tap** = buttons (MacBook screen / External monitor / Both / Stats / Disconnect). The green overlay shows encode, network, decode and switch times.

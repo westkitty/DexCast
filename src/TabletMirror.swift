@@ -41,6 +41,19 @@ final class TabletMirrorController: ObservableObject {
     @Published var recording = false
     @Published var recordingNote = ""
     @Published var accessibilityGranted = AXIsProcessTrusted()
+    @Published private(set) var screenAccessGranted = CGPreflightScreenCaptureAccess()
+
+    func refreshScreenAccess() {
+        screenAccessGranted = CGPreflightScreenCaptureAccess()
+    }
+
+    /// Only reached from an explicit setup action. Never starts sharing.
+    func requestScreenAccess() {
+        refreshScreenAccess()
+        guard !screenAccessGranted else { return }
+        screenAccessGranted = CGRequestScreenCaptureAccess()
+        if !screenAccessGranted { CaptureSetup.openScreenSettings() }
+    }
     @Published var trustedTabletName = ""
     @Published var viewerLine = ""
     @Published var autoLine = ""
@@ -142,6 +155,11 @@ final class TabletMirrorController: ObservableObject {
     /// Called only by the local Start Sharing button, never by startup, a routine, or network status.
     func startSharing() {
         guard let request = pendingShare, !sharing, !startingShare else { return }
+        refreshScreenAccess()
+        guard screenAccessGranted else {
+            lastError = "Screen Recording is off. Request it above, then choose Start Sharing again."
+            return
+        }
         pendingShare = nil
         startingShare = true
         shareRequestInFlight = request
@@ -313,7 +331,8 @@ final class TabletMirrorController: ObservableObject {
                     lastError = "To control the Mac from the tablet (touch, S Pen, gestures), allow DexCast in System Settings → Privacy & Security → Accessibility."
                 }
             } else {
-                lastError = "Allow Screen Recording for DexCast in System Settings → Privacy & Security, then start again."
+                refreshScreenAccess()
+                lastError = "Use Request Screen Recording above. After macOS grants access, reconnect if needed and choose Start Sharing."
             }
         case "recording":
             recording = j["on"] as? Bool ?? false
@@ -425,6 +444,8 @@ struct TabletView: View {
                            icon: "rectangle.split.2x1", status: tablet.sharing ? "ok" : "idle")
             }
 
+            CaptureSetupPanel(showScreen: true, showCamera: false)
+
             // C22: name what goes where before starting.
             Text(destinationSummary)
                 .font(.system(size: 12)).foregroundColor(.secondary)
@@ -451,8 +472,8 @@ struct TabletView: View {
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.borderedProminent)
-                        .disabled(tablet.pendingShare == nil)
-                        .help("Available after the Android tablet is authenticated")
+                        .disabled(tablet.pendingShare == nil || !tablet.screenAccessGranted)
+                        .help("Requires an authenticated Android device and Mac Screen Recording access")
                     }
                     Button("Disconnect", action: tablet.stop)
                 }
