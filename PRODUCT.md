@@ -9,6 +9,14 @@ everyday words, short lines, few words on screen and one clear action per step (
 
 **Mode:** Operate (a tool used during a live call). Familiar native controls beat novelty; the picture leads.
 
+## Android device inventory
+
+| Device | Model | Status | Roles from the existing app |
+|---|---|---|---|
+| Samsung Galaxy S21 | SM-G996U | Existing target; current physical verification is not implied here | Camera source, screen share/receive, and remote control where permitted |
+| Samsung Galaxy Tab S9 Ultra | SM-X910 | Existing target; current physical verification is not implied here | Camera source, screen share/receive, and remote control where permitted |
+| Samsung Galaxy Tab S6 Wi-Fi | SM-T860 | Source-compatible by platform/device-class requirements; physical verification pending | Screen share/receive and remote control; camera source where permission and hardware allow |
+
 ## Surfaces
 | Surface | Code | Mode | Job |
 |---|---|---|---|
