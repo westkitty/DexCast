@@ -128,6 +128,7 @@ struct HomeView: View {
                            icon: "rectangle.3.group", disabled: nil) { webcam.openWindow() }
             }
             if let run = runner.run { RoutineProgress(run: run, runner: runner) }
+            CaptureSetupPanel(openMixer: { webcam.openWindow() })
             SetupReadinessView()
             DisclosureGroup("Routines") {
                 VStack(alignment: .leading, spacing: 8) {
@@ -308,16 +309,11 @@ struct SetupReadinessView: View {
     @AppStorage("setupSeenOK") private var seenRaw = ""
 
     private var checks: [SetupCheck] {
-        let st = webcam.outputState
         return [
             SetupCheck(id: "virtual-camera", title: "Output camera for calls",
                        ok: webcam.needsSetup ? false : (webcam.outputReady ? true : nil),
                        nextStep: webcam.running ? "Install OBS Studio once and start its Virtual Camera one time (see the Webcam page)."
                                                 : "Start the webcam mix once so DexCast can check."),
-            SetupCheck(id: "mixer-camera-permission", title: "Camera permission for the Webcam Mixer",
-                       ok: st == "waitingForPermission" ? false : (st == "sendingFresh" ? true : nil),
-                       nextStep: "Allow DexCast Viewer in System Settings ▸ Privacy & Security ▸ Camera.",
-                       settingsURL: "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera"),
             SetupCheck(id: "accessibility", title: "Let a tablet click and type on this Mac (optional)",
                        ok: tablet.accessibilityGranted,
                        nextStep: "Allow DexCast in System Settings ▸ Privacy & Security ▸ Accessibility.",
