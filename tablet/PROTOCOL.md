@@ -383,3 +383,25 @@ The Mac screen host can retain pairing tokens for several Android devices while
 serving one screen-viewing session at a time. Pairing a new device keeps the
 existing devices' tokens. The existing Forget action clears the Mac screen
 host's saved pairings. Phone remotes use their separate trust file.
+
+
+
+## DexCast Direct ready request (optional, separate from the video protocol)
+
+An opt-in Android connected-device foreground service advertises `_dexready._tcp` as
+`DexCast <MODEL>` on a dynamically bound TCP port. The receiver sends one line containing
+a fresh 32-byte random nonce encoded as 64 lowercase hex characters. The already-paired
+Mac responds with one line containing HMAC-SHA256 (lowercase hex), using the ASCII
+64-hex-character native share token as its key and ASCII `DexCast.DirectReady.v1:`
+followed by the nonce as its message. The tablet checks its currently trusted Mac tokens;
+invalid, truncated, overlong and untrusted responses are rejected. Successful proof returns
+`OK\n` and may post a rate-limited notification to request screen sharing. The token itself
+is not sent on this endpoint. There is no screen data, input control, capture permission
+or remote-start command on this endpoint. The user must tap the notification and approve
+Android's screen capture prompt. Disabling the ready switch stops the listener.
+
+The viewer still uses `_dexshare._tcp` and the normal share handshake for actual video.
+It prefers live discovery, falls back to the last authenticated address and port, and
+backs off between retry cycles. Multiple matching legacy model advertisements are
+treated as ambiguous rather than selecting randomly. Existing installations have per-model
+trust files: same-model devices still require disambiguation (only one sharing at a time).

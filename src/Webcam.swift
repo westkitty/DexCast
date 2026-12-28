@@ -251,6 +251,7 @@ struct WebcamPanel: View {
                         .foregroundStyle(.secondary)
                 }
             }
+            CaptureSetupPanel(showScreen: false, showCamera: true, openMixer: { mixer.openWindow() })
             Text("What Zoom gets").font(.system(size: 15, weight: .bold))
             Picker("Camera for Zoom", selection: modeBinding) {
                 Text("Off").tag("off")

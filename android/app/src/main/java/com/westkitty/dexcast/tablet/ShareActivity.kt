@@ -15,6 +15,7 @@ import android.os.Looper
 import android.provider.Settings
 import android.util.TypedValue
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -35,6 +36,8 @@ class ShareActivity : Activity() {
     private var lastSentClip: String? = null
     private lateinit var forgetButton: Button
     private lateinit var overlayButton: Button
+    private lateinit var readySwitch: android.widget.CheckBox
+    private var capturePending = false
 
     private val tick = object : Runnable {
         override fun run() { refresh(); main.postDelayed(this, 1000) }
@@ -71,6 +74,24 @@ class ShareActivity : Activity() {
             "While sharing stays on, the Mac can disconnect and come back without a new prompt.", 16f, Color.rgb(180, 180, 180)))
         startButton = button("Start sharing") { toggle() }
         form.addView(startButton)
+        readySwitch = android.widget.CheckBox(this).apply {
+            text = "Always ready for my paired Mac (asks before sharing)"
+            textSize = 18f
+            isChecked = DirectReadyService.enabled(this@ShareActivity)
+            setTextColor(Color.WHITE)
+            setOnCheckedChangeListener { _, checked ->
+                try {
+                    DirectReadyService.setEnabled(this@ShareActivity, checked)
+                    if (checked && Build.VERSION.SDK_INT >= 33 &&
+                        checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
+                        requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_READY_NOTIFY)
+                } catch (_: Exception) {
+                    DirectReadyService.setEnabled(this@ShareActivity, false)
+                    isChecked = false
+                }
+            }
+        }
+        form.addView(readySwitch)
         form.addView(button("Forget this Mac") {
             ShareService.forget(this)
             refresh()
@@ -123,9 +144,25 @@ class ShareActivity : Activity() {
     override fun onResume() {
         super.onResume()
         main.post(tick)
+        if (DirectReadyService.enabled(this)) {
+            try { startForegroundService(Intent(this, DirectReadyService::class.java)) } catch (_: Exception) {}
+        }
+        if (intent.getBooleanExtra(EXTRA_DIRECT_REQUEST, false)) {
+            intent.removeExtra(EXTRA_DIRECT_REQUEST)
+            if (!ShareService.running && !capturePending) toggle()
+        }
         // Coming back from the "Display over other apps" screen: show the toolbar now if it was just allowed.
         if (ShareService.running) startService(Intent(this, ShareService::class.java).setAction(ShareService.ACTION_OVERLAY))
     }
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.getBooleanExtra(EXTRA_DIRECT_REQUEST, false)) {
+            intent.removeExtra(EXTRA_DIRECT_REQUEST)
+            if (!ShareService.running && !capturePending) toggle()
+        }
+    }
+
     override fun onPause() { main.removeCallbacks(tick); super.onPause() }
 
     private fun toggle() {
@@ -133,6 +170,8 @@ class ShareActivity : Activity() {
             startService(Intent(this, ShareService::class.java).setAction(ShareService.ACTION_STOP))
             return
         }
+        if (capturePending) return
+        capturePending = true
         val wanted = mutableListOf<String>()
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
             wanted += Manifest.permission.POST_NOTIFICATIONS
@@ -153,7 +192,8 @@ class ShareActivity : Activity() {
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == REQ_NOTIFY && !ShareService.running) askCapture()   // capture works either way
+        if (requestCode == REQ_NOTIFY && !ShareService.running) askCapture()
+        else if (requestCode == REQ_NOTIFY) capturePending = false   // capture works either way
     }
 
     @Deprecated("Activity result API is not used in this dependency-free app")
@@ -161,7 +201,9 @@ class ShareActivity : Activity() {
         @Suppress("DEPRECATION")
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode != REQ_CAPTURE) return
+        capturePending = false
         if (resultCode != RESULT_OK || data == null) { ShareService.status = "Screen capture wasn't allowed"; refresh(); return }
+        getSystemService(android.app.NotificationManager::class.java)?.cancel(DirectReadyService.REQUEST_ID)
         startForegroundService(Intent(this, ShareService::class.java)
             .putExtra(ShareService.EXTRA_RESULT_CODE, resultCode)
             .putExtra(ShareService.EXTRA_DATA, data))
@@ -186,6 +228,9 @@ class ShareActivity : Activity() {
         inputText.text = if (on) "Input control: ON" else "Input control: OFF (the Mac can watch but not control)"
         inputText.setTextColor(if (on) Color.rgb(120, 230, 140) else Color.rgb(255, 170, 60))
         val paired = ShareService.isPaired(this)
+        // Keep the sharing setup screen awake while visible; Android still controls other apps' timeout.
+        if (ShareService.running) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         startButton.text = if (ShareService.running) "Stop sharing" else "Start sharing"
         forgetButton.visibility = if (paired) android.view.View.VISIBLE else android.view.View.GONE
         statusText.text = listOf(ShareService.status, ShareService.detail.takeIf { ShareService.running } ?: "")
@@ -215,6 +260,8 @@ class ShareActivity : Activity() {
     } catch (_: Exception) { emptyList() }
 
     companion object {
+        const val EXTRA_DIRECT_REQUEST = "dexcast.direct.request"
+        private const val REQ_READY_NOTIFY = 419
         private const val REQ_CAPTURE = 41
         private const val REQ_NOTIFY = 42
     }

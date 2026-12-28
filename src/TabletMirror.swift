@@ -41,6 +41,19 @@ final class TabletMirrorController: ObservableObject {
     @Published var recording = false
     @Published var recordingNote = ""
     @Published var accessibilityGranted = AXIsProcessTrusted()
+    @Published private(set) var screenAccessGranted = CGPreflightScreenCaptureAccess()
+
+    func refreshScreenAccess() {
+        screenAccessGranted = CGPreflightScreenCaptureAccess()
+    }
+
+    /// Only reached from an explicit setup action. Never starts sharing.
+    func requestScreenAccess() {
+        refreshScreenAccess()
+        guard !screenAccessGranted else { return }
+        screenAccessGranted = CGRequestScreenCaptureAccess()
+        if !screenAccessGranted { CaptureSetup.openScreenSettings() }
+    }
     @Published var trustedTabletName = ""
     @Published var viewerLine = ""
     @Published var autoLine = ""
@@ -142,6 +155,11 @@ final class TabletMirrorController: ObservableObject {
     /// Called only by the local Start Sharing button, never by startup, a routine, or network status.
     func startSharing() {
         guard let request = pendingShare, !sharing, !startingShare else { return }
+        refreshScreenAccess()
+        guard screenAccessGranted else {
+            lastError = "Screen Recording is off. Request it above, then choose Start Sharing again."
+            return
+        }
         pendingShare = nil
         startingShare = true
         shareRequestInFlight = request
@@ -313,7 +331,8 @@ final class TabletMirrorController: ObservableObject {
                     lastError = "To control the Mac from the tablet (touch, S Pen, gestures), allow DexCast in System Settings → Privacy & Security → Accessibility."
                 }
             } else {
-                lastError = "Allow Screen Recording for DexCast in System Settings → Privacy & Security, then start again."
+                refreshScreenAccess()
+                lastError = "Use Request Screen Recording above. After macOS grants access, reconnect if needed and choose Start Sharing."
             }
         case "recording":
             recording = j["on"] as? Bool ?? false
@@ -425,6 +444,8 @@ struct TabletView: View {
                            icon: "rectangle.split.2x1", status: tablet.sharing ? "ok" : "idle")
             }
 
+            CaptureSetupPanel(showScreen: true, showCamera: false)
+
             // C22: name what goes where before starting.
             Text(destinationSummary)
                 .font(.system(size: 12)).foregroundColor(.secondary)
@@ -451,8 +472,8 @@ struct TabletView: View {
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.borderedProminent)
-                        .disabled(tablet.pendingShare == nil)
-                        .help("Available after the Android tablet is authenticated")
+                        .disabled(tablet.pendingShare == nil || !tablet.screenAccessGranted)
+                        .help("Requires an authenticated Android device and Mac Screen Recording access")
                     }
                     Button("Disconnect", action: tablet.stop)
                 }
@@ -654,9 +675,10 @@ final class TabletViewerController: ObservableObject {
         let trusted = TrustedTabletRecord.load(deviceKey)
         let want: String? = deviceKey
         // v8.3: only THIS device's name counts; another phone/tablet appearing never triggers it.
-        let present = !deviceKey.isEmpty && visibleNames.contains { TabletViewers.model($0) == TabletViewers.model(deviceKey) }
+        let matching = visibleNames.filter { TabletViewers.model($0) == TabletViewers.model(deviceKey) }
+        let present = !deviceKey.isEmpty && matching.count == 1
         tabletVisible = present
-        if !present { suppressedUntilGone = false; return }
+        if !present { if matching.isEmpty { suppressedUntilGone = false }; return }
         // Never auto-open while the Webcam Mixer is watching this same device (v8.3: other devices are fine).
         if autoConnect, let trusted, trusted.requiresPairing != true, process == nil, !suppressedUntilGone,
            !WebcamMixerController.shared.uses(deviceKey) {   // v8.5: the mixer (Zoom's camera) has it
@@ -748,18 +770,22 @@ final class TabletViewerController: ObservableObject {
         p.standardOutput = out
         p.standardError = err
         // Read on a dedicated queue and hop to main, so a full pipe can't stall the helper.
+        buffer.removeAll(); errBuffer.removeAll()
+        generation += 1
+        let gen = generation
         let q = DispatchQueue(label: "dexcast.viewer.stdio")
         func pump(_ fh: FileHandle, errStream: Bool) {
             fh.readabilityHandler = { [weak self] h in
                 let d = h.availableData
                 if d.isEmpty { h.readabilityHandler = nil; return }
-                q.async { DispatchQueue.main.async { self?.consume(d, stderr: errStream) } }
+                q.async { DispatchQueue.main.async {
+                    guard let self, self.generation == gen, self.process != nil else { return }
+                    self.consume(d, stderr: errStream)
+                } }
             }
         }
         pump(out.fileHandleForReading, errStream: false)
         pump(err.fileHandleForReading, errStream: true)
-        generation += 1
-        let gen = generation
         p.terminationHandler = { [weak self] proc in
             DispatchQueue.main.async {
                 guard let self = self, self.generation == gen else { return }
@@ -834,6 +860,11 @@ final class TabletViewerController: ObservableObject {
                 let dest = j["host"] as? String ?? ""
                 statusLine = dest == "bonjour" || dest.isEmpty ? "Looking for the tablet…" : "Connecting to \(dest)…"
             case "viewer-browsing": statusLine = "Looking for the tablet on this Wi-Fi…"
+            case "viewer-authenticated":
+                statusLine = "Paired — waiting for screen video…"
+                lastError = ""
+                code = ""
+                refreshPairing()
             case "viewer-connected":
                 statusLine = "Viewing \(j["name"] as? String ?? "tablet")"
                 lastError = ""
@@ -846,7 +877,8 @@ final class TabletViewerController: ObservableObject {
             case "viewer-resolved":
                 if let ip = j["host"] as? String, !ip.isEmpty {
                     UserDefaults.standard.set(ip, forKey: k("tabletViewerLastIP"))
-                    if host.trimmingCharacters(in: .whitespaces).isEmpty { host = ip }
+                    host = ip
+                    UserDefaults.standard.set(ip, forKey: k("tabletViewerHost"))
                 }
                 if let b = j["bonjour"] as? String, !b.isEmpty { /* helper also saved it */ _ = b }
                 refreshPairing()
@@ -856,8 +888,12 @@ final class TabletViewerController: ObservableObject {
                     appendLog("fallback to \(ip) (\(j["reason"] as? String ?? ""))")
                 }
             case "viewer-waiting":
+                stats = ""
+                lastError = ""
                 statusLine = j["message"] as? String ?? "Waiting for the tablet"
             case "viewer-disconnected":
+                stats = ""
+                lastError = ""
                 statusLine = "Reconnecting… (\(j["reason"] as? String ?? "lost connection"))"
             case "viewer-replaced":
                 statusLine = "\(displayName) is now showing on \(j["by"] as? String ?? "another viewer")"
@@ -906,7 +942,7 @@ struct TabletViewerPanel: View {
                     Text("View Tablet")
                         .font(.system(size: 22, weight: .black))
                     Text(viewer.paired
-                         ? "Paired with \(viewer.displayName). Press View — no code or IP needed, even after quitting DexCast."
+                         ? "Paired with \(viewer.displayName). Press View; DexCast finds it and reconnects automatically. No Wireless debugging."
                          : "First time: share \(viewer.displayName), type the code it shows once, then View. After that it's just the button.")
                         .font(.system(size: 12))
                         .foregroundColor(.secondary)
@@ -971,7 +1007,7 @@ struct TabletViewerPanel: View {
                     .frame(maxHeight: 120)
                 }
             }
-            Text("Tablet → Mac, step by step: 1) On the tablet open DexCast → \"Share this screen to my Mac\" → Start sharing (approve Entire screen). 2) Here, type the 6-digit code shown on the tablet (first time only), leave Tablet IP blank, press View Tablet. Do NOT type this Mac's own address. Want the Mac's screen on the tablet instead? Switch the picker above to Mac → Tablet. Esc or right-click = Back, ⌘⇧H = Home, ⌘⇧R = Recents.")
+            Text("On the tablet, open DexCast → Share this screen → Start sharing (approve Entire screen). Pair once with its DexCast code. After a network drop, leave this window open: DexCast reconnects on its own. If Android ends capture, grant screen sharing again. Esc or right-click = Back, ⌘⇧H = Home, ⌘⇧R = Recents.")
                 .font(.system(size: 11))
                 .foregroundColor(.secondary)
         }

@@ -154,6 +154,10 @@
             </intent-filter>
         </receiver>
         <service
+            android:name=".DirectReadyService"
+            android:exported="false"
+            android:foregroundServiceType="connectedDevice" />
+        <service
             android:name=".ShareService"
             android:exported="false"
             android:foregroundServiceType="mediaProjection|camera|microphone" />

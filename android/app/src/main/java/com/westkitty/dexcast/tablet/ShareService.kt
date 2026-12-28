@@ -13,6 +13,11 @@ import android.content.pm.ServiceInfo
 import android.hardware.display.DisplayManager
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
@@ -40,6 +45,18 @@ class ShareService : Service() {
     private var wifiLock: WifiManager.WifiLock? = null
     private var nsd: NsdManager? = null
     private var nsdListener: NsdManager.RegistrationListener? = null
+    private var wifiCallback: ConnectivityManager.NetworkCallback? = null
+    private var discoveryRetries = 0
+    private var ending = false
+    private val retryDiscovery = Runnable { if (!ending && server != null) advertise() }
+    private val refreshDiscovery = Runnable {
+        if (!ending && server != null) {
+            discoveryRetries = 0
+            clearAdvertisement()
+            main.removeCallbacks(retryDiscovery)
+            main.postDelayed(retryDiscovery, 800)
+        }
+    }
     private val main = Handler(Looper.getMainLooper())
     private var audio: AudioCapture? = null
     private var mic: MicCapture? = null
@@ -251,7 +268,13 @@ class ShareService : Service() {
             cameraLive = false
             val pm = getSystemService(android.os.PowerManager::class.java)
             wakeLock = pm.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "dexcast:camera").apply { acquire(4 * 60 * 60 * 1000L) }
-        } else enc.start(p!!)
+        } else {
+            enc.start(p!!)
+            // The foreground capture stays available while the viewer reconnects. A partial wake
+            // lock keeps the encoder/network alive, never forces the physical display on or off.
+            val pm = getSystemService(android.os.PowerManager::class.java)
+            wakeLock = pm.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "dexcast:screen").apply { acquire() }
+        }
         encoder = enc; server = srv
         // 0.9.5: release a share server left over from an earlier session so it can't hold the ports.
         activeServer?.stop(); activeServer = null
@@ -268,6 +291,7 @@ class ShareService : Service() {
         val wifiMode = if (Build.VERSION.SDK_INT >= 29) WifiManager.WIFI_MODE_FULL_LOW_LATENCY else WifiManager.WIFI_MODE_FULL_HIGH_PERF
         wifiLock = wm.createWifiLock(wifiMode, "dexcast-share").apply { acquire() }
         advertise()
+        watchSharingNetwork()
         syncOverlay()
     }
 
@@ -519,21 +543,78 @@ class ShareService : Service() {
         worker.execute { recordNote = r.finish()?.let { "Saved Movies/DexCast/$it" } ?: "Nothing recorded" }
     }
 
+    /** Re-advertise the actual bound port after Wi-Fi changes; keep the authorized capture alive. */
+    private fun watchSharingNetwork() {
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            private val links = mutableMapOf<Network, Set<String>>()
+            override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) {
+                val addresses = properties.linkAddresses.map { it.address.hostAddress.orEmpty() }.toSet()
+                if (links.put(network, addresses) != addresses) changed()
+            }
+            override fun onLost(network: Network) {
+                links.remove(network)
+                changed()
+            }
+            private fun changed() { main.post {
+                if (!ending) {
+                    main.removeCallbacks(refreshDiscovery)
+                    main.postDelayed(refreshDiscovery, 1_500)
+                }
+            } }
+        }
+        try {
+            cm.registerNetworkCallback(NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build(), callback)
+            wifiCallback = callback
+        } catch (e: Exception) { Log.w(TAG, "Could not watch Wi-Fi changes", e) }
+    }
+
+    private fun clearAdvertisement() {
+        val listener = nsdListener
+        nsdListener = null
+        try { if (listener != null) nsd?.unregisterService(listener) } catch (_: Exception) {}
+    }
+
+    private fun retryAdvertisement() {
+        if (ending || server == null) return
+        val seconds = listOf(1L, 2L, 4L, 8L, 15L, 30L)
+        val delay = seconds[discoveryRetries.coerceAtMost(seconds.lastIndex)]
+        discoveryRetries = (discoveryRetries + 1).coerceAtMost(seconds.lastIndex)
+        main.removeCallbacks(retryDiscovery)
+        main.postDelayed(retryDiscovery, delay * 1_000)
+    }
+
     private fun advertise() {
+        if (ending || nsdListener != null) return
+        val bound = server?.boundControlPort?.takeIf { it > 0 } ?: return
         val m = getSystemService(NsdManager::class.java) ?: return
         val info = NsdServiceInfo().apply {
             serviceName = "DexCast ${Build.MODEL ?: "Tablet"}"
             serviceType = ShareDefaults.SERVICE_TYPE
-            // 0.9.5: advertise the port actually bound (may be a fallback port if 47110 was busy).
-            port = server?.boundControlPort?.takeIf { it > 0 } ?: ShareDefaults.CONTROL_PORT
+            port = bound
         }
         val l = object : NsdManager.RegistrationListener {
-            override fun onServiceRegistered(i: NsdServiceInfo) {}
-            override fun onRegistrationFailed(i: NsdServiceInfo, e: Int) { Log.w(TAG, "mDNS registration failed $e") }
+            override fun onServiceRegistered(i: NsdServiceInfo) { main.post {
+                if (nsdListener === this && !ending) discoveryRetries = 0
+            } }
+            override fun onRegistrationFailed(i: NsdServiceInfo, e: Int) { main.post {
+                if (nsdListener === this && !ending) {
+                    Log.w(TAG, "mDNS registration failed $e; retrying")
+                    clearAdvertisement()
+                    retryAdvertisement()
+                }
+            } }
             override fun onServiceUnregistered(i: NsdServiceInfo) {}
-            override fun onUnregistrationFailed(i: NsdServiceInfo, e: Int) {}
+            override fun onUnregistrationFailed(i: NsdServiceInfo, e: Int) { Log.w(TAG, "mDNS unregistration failed $e") }
         }
-        try { m.registerService(info, NsdManager.PROTOCOL_DNS_SD, l); nsd = m; nsdListener = l } catch (_: Exception) {}
+        nsd = m
+        nsdListener = l
+        try { m.registerService(info, NsdManager.PROTOCOL_DNS_SD, l) }
+        catch (e: Exception) {
+            nsdListener = null
+            Log.w(TAG, "mDNS registration could not start", e)
+            retryAdvertisement()
+        }
     }
 
     private fun fail(msg: String) {
@@ -542,6 +623,13 @@ class ShareService : Service() {
     }
 
     override fun onDestroy() {
+        ending = true
+        main.removeCallbacks(refreshDiscovery)
+        main.removeCallbacks(retryDiscovery)
+        wifiCallback?.let { callback ->
+            try { getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(callback) } catch (_: Exception) {}
+        }
+        wifiCallback = null
         main.removeCallbacks(healthTick)
         main.removeCallbacks(retryCamera)
         running = false
@@ -551,8 +639,8 @@ class ShareService : Service() {
         peerViewer = null
         main.removeCallbacks(overlayTick)
         overlay?.hide(); overlay = null
-        if (!status.startsWith("Couldn't") && !status.startsWith("No screen")) status = "Stopped"
-        try { nsdListener?.let { nsd?.unregisterService(it) } } catch (_: Exception) {}
+        if (!status.startsWith("Couldn't") && !status.startsWith("No screen") && !status.startsWith("Screen capture ended")) status = "Stopped"
+        clearAdvertisement()
         try { displayListener?.let { getSystemService(DisplayManager::class.java)?.unregisterDisplayListener(it) } } catch (_: Exception) {}
         recorder?.let { r -> recorder = null; recording = false; recordNote = r.finish()?.let { "Saved Movies/DexCast/$it" } ?: "" }
         audio?.stop(); audio = null
