@@ -19,6 +19,8 @@ struct ViewerOptions {
     var cameraControls = false
     var host: String?
     var port: UInt16 = ShareDefaults.controlPort
+    /// The address came from the last connection, not from the person: only tried after looking on the network.
+    var hostRemembered = false
     var pairCode = ""
     var trust = ""
     var bonjourName = ""
@@ -81,7 +83,10 @@ struct ViewerOptions {
             if let saved = saved, DeviceToken.isWellFormed(saved.token) {
                 if saved.requiresPairing != true { o.trust = saved.token }
                 if o.host == nil, let h = saved.host, !h.isEmpty { o.host = h }
-                if o.host == saved.host, let port = saved.port, port > 0 { o.port = port }
+                if o.host != nil, o.host == saved.host, o.port == ShareDefaults.controlPort {
+                    o.port = saved.rememberedPort(camera: false) ?? 0
+                    o.hostRemembered = true
+                }
                 if o.bonjourName.isEmpty { o.bonjourName = saved.bonjour ?? "" }
             }
         }
@@ -98,6 +103,15 @@ func describeHost(_ h: NWEndpoint.Host) -> String {
     case .ipv4(let a): return "\(a)"
     case .ipv6(let a): return "\(a)"
     @unknown default: return "\(h)"
+    }
+}
+
+extension NWBrowser.Result {
+    /// Screen or camera, from a `bonjourWithTXTRecord` search.
+    var shareKind: ShareKind {
+        guard case .service(let name, _, _, _) = endpoint else { return .unknown }
+        if case .bonjour(let txt) = metadata { return .of(bonjour: name, txt: txt["kind"]) }
+        return .of(bonjour: name, txt: nil)
     }
 }
 
@@ -206,6 +220,8 @@ final class ViewerSession {
     private let cancelLock = NSLock()
     private var canceled: Set<String> = []
     private var lastProgress: [String: Date] = [:]
+    /// A picture that was showing has ended (a notice), or a picture is showing again (nil).
+    var onPictureLost: ((LostNotice?) -> Void)?
     private(set) var connected = false
     private var lossMeter = LossMeter()
     let audio = ViewerAudio()
@@ -225,6 +241,8 @@ final class ViewerSession {
     private var lastKeyframeAsk = Date.distantPast
     private var firstFrame = false
     private var videoStartedAt = Date.distantPast
+    private var gap = VideoGap()
+    private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
     private var tabletName = "tablet"
     /// v8.3: the Bonjour name of the device this session is for (its pairing record's key).
     private var deviceKey: String?
@@ -235,6 +253,10 @@ final class ViewerSession {
     private var isCachedAttempt = false
     private var explicitFirstAttempt = false
     private var ambiguousDiscovery = false
+    /// The device answers on this network but shares only the other kind (screen or camera).
+    private var onlyOtherKind = false
+    private var shares: [(name: String, kind: ShareKind, endpoint: NWEndpoint)] = []
+    private var settling = false
     private var readyRequest: DirectReadyRequest?
     private var lastReadyRequest = Date.distantPast
     private var generation = 0
@@ -256,7 +278,7 @@ final class ViewerSession {
             let port = p ?? opts.port
             if port > 0 {
                 hostTarget = (h, port); lastKnownIP = h; lastKnownPort = port
-                explicitFirstAttempt = opts.trust.isEmpty && !opts.pairCode.isEmpty
+                explicitFirstAttempt = opts.trust.isEmpty && !opts.pairCode.isEmpty && !opts.hostRemembered
             }
         case .ownAddress(let a):
             Status.emit(["event": "error", "message": "\(a) is this Mac's own address. Leave the Tablet IP blank (DexCast finds the tablet itself) or type the address shown on the tablet."])
@@ -279,6 +301,7 @@ final class ViewerSession {
         generation += 1
         isCachedAttempt = false
         ambiguousDiscovery = false
+        onlyOtherKind = false
         if explicitFirstAttempt, let t = hostTarget {
             explicitFirstAttempt = false
             connect(to: .hostPort(host: NWEndpoint.Host(t.host), port: NWEndpoint.Port(rawValue: t.port)!))
@@ -289,39 +312,30 @@ final class ViewerSession {
     }
 
     private func fallback() -> Bool {
-        guard !ambiguousDiscovery, !direct.trust.isEmpty, let ip = lastKnownIP, let port = lastKnownPort,
+        // A device seen sharing only the other kind has nothing for us; its old port may now belong to that share.
+        guard !ambiguousDiscovery, !onlyOtherKind,
+              !direct.trust.isEmpty || (opts.hostRemembered && !direct.code.isEmpty), let ip = lastKnownIP, let port = lastKnownPort,
               port > 0, rejectedFallback != "\(ip):\(port)" else { return false }
-        isCachedAttempt = true
+        isCachedAttempt = !direct.trust.isEmpty   // with a typed code, a refusal must reach the person
         Status.emit(["event": "viewer-fallback", "host": ip, "reason": "trying the last authenticated address"])
         connect(to: .hostPort(host: NWEndpoint.Host(ip), port: NWEndpoint.Port(rawValue: port)!))
         return true
     }
 
     private func browse() {
-        title("looking for the tablet on this Wi-Fi…")
+        title(opts.cameraControls ? "looking for its camera on this Wi-Fi…" : "looking for the tablet on this Wi-Fi…")
         Status.emit(["event": "viewer-browsing"])
-        let b = NWBrowser(for: .bonjour(type: ShareDefaults.serviceType, domain: nil), using: .tcp)
+        let b = NWBrowser(for: .bonjourWithTXTRecord(type: ShareDefaults.serviceType, domain: nil), using: .tcp)
         browser = b
         let gen = generation
+        shares = []; settling = false
         b.browseResultsChangedHandler = { [weak self] results, _ in
             guard let self = self, gen == self.generation, self.control == nil else { return }
-            let want = self.opts.bonjourName
-            let candidates = results.compactMap { r -> (String, NWBrowser.Result)? in
-                if case .service(let name, _, _, _) = r.endpoint { return (name, r) }
-                return nil
+            self.shares = results.compactMap { r in
+                guard case .service(let name, _, _, _) = r.endpoint else { return nil }
+                return (name, r.shareKind, r.endpoint)
             }
-            self.ambiguousDiscovery = candidates.filter {
-                want.isEmpty || DeviceKey.model(fromBonjour: $0.0).caseInsensitiveCompare(DeviceKey.model(fromBonjour: want)) == .orderedSame
-            }.count > 1
-            guard let index = DirectReconnect.serviceIndex(names: candidates.map { $0.0 }, wanted: want) else { return }
-            let r = candidates[index].1
-            self.browser?.cancel(); self.browser = nil
-            if case .service(let name, _, _, _) = r.endpoint {
-                self.tabletName = name
-                self.deviceKey = name
-                Status.emit(["event": "viewer-resolved", "bonjour": name])
-            }
-            self.connect(to: r.endpoint)
+            self.chooseShare(settled: false)
         }
         b.start(queue: queue)
         queue.asyncAfter(deadline: .now() + 8) { [weak self] in
@@ -329,14 +343,48 @@ final class ViewerSession {
             self.browser?.cancel(); self.browser = nil
             self.requestScreenSharingIfReady()
             if !self.fallback() {
-                let message = self.ambiguousDiscovery
-                    ? "More than one matching device is sharing. Stop sharing on the other one before proceeding."
-                    : "Waiting for the tablet. On it, open DexCast → Share this screen → Start sharing (Entire screen). No Wireless debugging needed."
+                let message = self.waitingMessage()
                 self.title(message)
                 Status.emit(["event": "viewer-waiting", "message": message])
                 self.scheduleRetry()
             }
         }
+    }
+
+    private func chooseShare(settled: Bool) {
+        guard browser != nil, control == nil else { return }
+        let choice = ShareChoice.pick(shares.map { ($0.name, $0.kind) }, wanted: opts.bonjourName, camera: opts.cameraControls)
+        ambiguousDiscovery = choice == .ambiguous
+        onlyOtherKind = choice == .otherKind
+        let index: Int
+        switch choice {
+        case .take(let i): index = i
+        case .settle(let i) where settled: index = i
+        case .settle:
+            guard !settling else { return }
+            settling = true
+            let gen = generation
+            queue.asyncAfter(deadline: .now() + 1) { [weak self] in
+                guard let self, gen == self.generation else { return }
+                self.settling = false
+                self.chooseShare(settled: true)
+            }
+            return
+        default: return
+        }
+        browser?.cancel(); browser = nil
+        let share = shares[index]
+        tabletName = DeviceKey.model(fromBonjour: share.name)
+        deviceKey = DeviceKey.canonical(share.name)
+        Status.emit(["event": "viewer-resolved", "bonjour": share.name])
+        connect(to: share.endpoint)
+    }
+
+    private func waitingMessage() -> String {
+        if ambiguousDiscovery { return "More than one matching device is sharing. Stop sharing on the other one before proceeding." }
+        if opts.cameraControls { return "Waiting for its camera. On it, open DexCast → Use as a webcam → Start." }
+        if onlyOtherKind { return "It is sharing only its camera. To see its screen too, open DexCast on it → Share this screen → Start sharing." }
+        return "Waiting for the tablet. On it, open DexCast → Share this screen → Start sharing (Entire screen). No Wireless debugging needed."
     }
 
     private func requestScreenSharingIfReady() {
@@ -458,7 +506,9 @@ final class ViewerSession {
                     }
                 } catch { self.lost("bad data from tablet"); return }
             }
-            if done || err != nil { self.lost("tablet closed the connection"); return }
+            if done || err != nil {
+                self.lost("tablet closed the connection", closedByDevice: err == nil || Self.closedByPeer(err)); return
+            }
             self.receiveControl(c)
         }
     }
@@ -476,6 +526,13 @@ final class ViewerSession {
                 let name = d.name
                 DispatchQueue.main.async { self.onVideoSize?(size); self.onRemoteName?(name) }
             }
+            // A remembered address may have been handed to the device's other share since. Don't settle on that one.
+            let isCamera = DeviceKey.namesCamera(tabletName)
+            if isCachedAttempt, isCamera != opts.cameraControls {
+                rejectCachedEndpoint()
+                lost("old address is now the device's other share")
+                return
+            }
             // v8.3: whose pairing is this? The device's own name decides, not the address we dialed.
             if !opts.bonjourName.isEmpty, !DeviceKey.sameDevice(bonjour: opts.bonjourName, screenName: tabletName) {
                 if isCachedAttempt {
@@ -490,7 +547,7 @@ final class ViewerSession {
             }
             let key: String = {
                 if let k = deviceKey, DeviceKey.sameDevice(bonjour: k, screenName: tabletName) { return k }
-                if !opts.bonjourName.isEmpty { return opts.bonjourName }
+                if !opts.bonjourName.isEmpty { return DeviceKey.canonical(opts.bonjourName) }
                 return DeviceKey.bonjour(forScreenName: tabletName)
             }()
             deviceKey = key
@@ -510,7 +567,8 @@ final class ViewerSession {
                 Status.emit(["event": "viewer-resolved", "host": lastKnownIP ?? ""])
             }
             if DeviceToken.isWellFormed(direct.trust) {
-                store.remember(bonjour: key, token: direct.trust, host: lastKnownIP, name: tabletName, port: lastKnownPort)
+                store.remember(bonjour: key, token: direct.trust, host: lastKnownIP, name: DeviceKey.model(fromScreenName: tabletName),
+                               port: lastKnownPort, camera: isCamera)
                 Status.emit(["event": "viewer-trusted", "name": tabletName, "bonjour": key, "host": lastKnownIP ?? ""])
             }
             tabletFeatures = w.features ?? []
@@ -519,6 +577,7 @@ final class ViewerSession {
             // v5: auto-tune runs on the tablet (it knows its encoder); old tablets keep the fixed preset.
             if autoQuality && tabletFeatures.contains("autotune") { send(.autoQuality(fallback: preset)) }
             firstFrame = false
+            gap = VideoGap()
             videoStartedAt = Date()
             Status.emit(["event": opts.cameraControls ? "viewer-connected" : "viewer-authenticated", "name": tabletName, "codec": w.codec])
             startVideo(host: host, port: UInt16(w.udpPort))
@@ -828,11 +887,13 @@ final class ViewerSession {
                     case .frame(let f):
                         if !self.firstFrame {
                             self.firstFrame = true
+                            DispatchQueue.main.async { self.onPictureLost?(nil) }
                             if !self.opts.cameraControls { Status.emit(["event": "viewer-connected", "name": self.tabletName]) }
                         }
                         self.reconnect.reset()
                         self.direct.receivedFrame()
                         self.framesThisSecond += 1
+                        self.gap.frame(at: self.now)
                         self.lossMeter.delivered()
                         self.decoder.decode(f.data, ptsUs: Int64(f.captureUs))
                     case .needKeyframe:
@@ -841,7 +902,7 @@ final class ViewerSession {
                 }
             }
             if err == nil { self.receiveVideo(v) }
-            else if self.connected { self.lost("video connection lost") }
+            else if self.connected { self.lost("video connection lost", closedByDevice: Self.closedByPeer(err)) }
         }
     }
 
@@ -873,15 +934,33 @@ final class ViewerSession {
                 if elapsed >= 15 { self.lost("no video received"); return }
                 if elapsed >= 3 { self.askKeyframe() }
             }
+            if self.firstFrame && !self.opts.cameraControls {
+                switch self.gap.tick(at: self.now, canRefresh: self.tabletFeatures.contains(VideoGap.feature)) {
+                case .none: break
+                case .ask: self.askKeyframe()
+                case .reconnect: self.lost("the picture stopped"); return
+                }
+            }
             let mbps = Double(self.bytesThisSecond) * 8 / 1_000_000
             let rtt = self.rttMs.map { String(format: " · RTT %.0f ms", $0) } ?? ""
-            if self.firstFrame { self.title("\(self.framesThisSecond) fps · " + String(format: "%.1f", mbps) + " Mbps" + rtt) }
+            if self.firstFrame {
+                switch self.gap.state {
+                case .live: self.title("\(self.framesThisSecond) fps · " + String(format: "%.1f", mbps) + " Mbps" + rtt)
+                case .still: self.title("connected · picture not changing")
+                case .paused: self.title("picture paused, getting it back…")
+                }
+            }
             // v4 status light: latency is half the control round trip (the two clocks aren't synced).
             let loss = self.lossMeter.take(totalLost: self.reassembler.framesLost)
             let lat = self.rttMs.map { $0 / 2 }
             let fps = Double(self.framesThisSecond)
-            let light = StatusLight.grade(fps: fps, latencyMs: lat, lossPct: loss)
-            let summary = StatusLight.summary(fps: fps, latencyMs: lat, lossPct: loss)
+            // A still screen sends almost nothing; grade the link, not the missing frames.
+            let watching = self.firstFrame && !self.opts.cameraControls
+            let still = watching && self.gap.state == .still
+            let paused = watching && self.gap.state == .paused
+            let light: StatusLight = paused ? .red : StatusLight.grade(fps: still ? 60 : fps, latencyMs: lat, lossPct: loss)
+            let summary = paused ? "Picture paused, getting it back…"
+                : still ? "Connected · picture not changing" : StatusLight.summary(fps: fps, latencyMs: lat, lossPct: loss)
             self.send(.stats(fps: fps, latencyMs: lat, lossPct: loss))
             DispatchQueue.main.async { self.onStats?(light, summary) }
             Status.emit(["event": "viewer-stats", "fps": self.framesThisSecond, "mbps": mbps, "rttMs": self.rttMs ?? -1])
@@ -954,8 +1033,18 @@ final class ViewerSession {
         lost("connection failed: \(e)")
     }
 
-    private func lost(_ why: String) {
+    /// The device answered, but nothing is listening there any more: sharing ended, not the network.
+    private static func closedByPeer(_ e: NWError?) -> Bool {
+        guard case .posix(let code)? = e else { return false }
+        return code == .ECONNRESET || code == .ECONNREFUSED
+    }
+
+    private func lost(_ why: String, closedByDevice: Bool = false) {
         guard !stopped, !noRetry else { return }
+        if firstFrame {
+            let notice = LostNotice(device: tabletName, closedByDevice: closedByDevice)
+            DispatchQueue.main.async { self.onPictureLost?(notice) }
+        }
         Status.emit(["event": "viewer-disconnected", "reason": why])
         teardown()
         DispatchQueue.main.async { self.onPhoneReset?(false) }   // the phone's list is no longer current
@@ -1252,6 +1341,43 @@ final class ViewerDecoder {
     }
 }
 
+/// Black screen with a message, shown over the last picture once it has ended.
+final class LostCover: NSView {
+    let detail = NSTextField(wrappingLabelWithString: "")
+
+    init() {
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor.black.cgColor
+        let heading = NSTextField(labelWithString: LostNotice.title)
+        heading.font = .boldSystemFont(ofSize: 28)
+        heading.textColor = .white
+        detail.font = .systemFont(ofSize: 16)
+        detail.textColor = NSColor(white: 0.8, alpha: 1)
+        detail.alignment = .center
+        detail.isSelectable = false
+        let stack = NSStackView(views: [heading, detail])
+        stack.orientation = .vertical
+        stack.spacing = 10
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.centerXAnchor.constraint(equalTo: centerXAnchor),
+            stack.centerYAnchor.constraint(equalTo: centerYAnchor),
+            stack.widthAnchor.constraint(lessThanOrEqualToConstant: 460),
+            stack.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor, constant: -32).withPriority(.defaultHigh),
+        ])
+    }
+
+    required init?(coder: NSCoder) { fatalError("not used") }
+    /// Clicks and dropped files still go to the screen view underneath.
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+private extension NSLayoutConstraint {
+    func withPriority(_ p: NSLayoutConstraint.Priority) -> NSLayoutConstraint { priority = p; return self }
+}
+
 /// The video view: shows the tablet and turns mouse/keyboard into touch and text messages.
 final class TabletScreenView: NSView {
     let displayLayer = AVSampleBufferDisplayLayer()
@@ -1268,6 +1394,17 @@ final class TabletScreenView: NSView {
     private var lastMove = Date.distantPast
     private var scroll = ScrollAccumulator()
     private var scrollTimer: Timer?
+    private let lostCover = LostCover()
+
+    /// Covers the last picture, so a frozen frame never looks live. nil shows the picture again.
+    func showLost(_ notice: LostNotice?) {
+        lostCover.isHidden = notice == nil
+        guard let notice else { return }
+        lostCover.detail.stringValue = notice.detail
+        NSAccessibility.post(element: NSApp as Any, notification: .announcementRequested,
+                             userInfo: [.announcement: "\(LostNotice.title). \(notice.detail)",
+                                        .priority: NSAccessibilityPriorityLevel.high.rawValue])
+    }
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -1276,6 +1413,10 @@ final class TabletScreenView: NSView {
         displayLayer.videoGravity = .resizeAspect
         displayLayer.backgroundColor = NSColor.black.cgColor
         layer?.addSublayer(displayLayer)
+        lostCover.frame = bounds
+        lostCover.autoresizingMask = [.width, .height]
+        lostCover.isHidden = true
+        addSubview(lostCover)
         scrollTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in self?.flushScroll() }
         registerForDraggedTypes([.fileURL])
         layer?.borderWidth = 0
@@ -1494,6 +1635,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                 NSApp.terminate(nil)
             }
         }
+        session.onPictureLost = { [weak self] notice in self?.view.showLost(notice) }
         view.onInput = { [weak self] m in self?.sendInput(m) }
         view.onKey = { [weak self] k in self?.sendKey(k) }
         view.localShortcuts = localShortcutKeys()

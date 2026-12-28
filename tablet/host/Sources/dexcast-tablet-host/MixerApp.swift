@@ -552,6 +552,7 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     private var choices: [MixerChoice] = []
     private var androids: [String: AndroidCameraSource] = [:]
     private var discovered: Set<String> = []
+    private var lastGone: [String: CFTimeInterval] = [:]
     private var browser: NWBrowser?
     private var statusTimer: Timer?
     /// v8.8: "Adjust this feed" panel (colour + transform), opened from a tile's ⋯ menu.
@@ -1364,7 +1365,7 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
                     items[idx].fix = "Close other apps using this camera, check it is connected, then reconnect it"
                 } else if id.hasPrefix("android:") && status == "connected" {
                     items[idx].detail = "Device connected, but no current camera frames"
-                    items[idx].fix = "Open DexCast Camera on this device; check its camera permission, then reconnect"
+                    items[idx].fix = "On this device, open DexCast → Use as a webcam; check its camera permission, then reconnect"
                 }
             }
         }
@@ -1700,8 +1701,31 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         // v8.3.1: runs on main (AndroidCameraSource guarantees it); the alert is shown asynchronously, so the
         // network queue that asked is never blocked, and the session restarts with the code afterwards.
         s.onNeedsCode = { [weak self] name in UIGuard.main { self?.requestCode(for: s, name: name) } }
+        s.onTurn = { [weak self, weak s] upright in if let s { self?.deviceTurned(s.id, upright: upright) } }
         androids[bonjour] = s
         return s
+    }
+
+    /// The window of a phone or tablet follows how it is held: tall when upright, wide when sideways.
+    private func deviceTurned(_ id: String, upright: Bool) {
+        guard scene.layout == .pip else { return }
+        var s = scene, changed = false
+        for slot in s.slots.indices where s.slots[slot] == id {
+            guard let i = PipEditor.inset(ofSlot: slot, in: s) else { continue }
+            changed = PipEditor.setPortrait(&s, inset: i, upright) || changed
+        }
+        guard changed else { return }
+        scene = s
+        applyScene(recordUndo: false)
+    }
+
+    @objc private func portraitItem(_ item: NSMenuItem) {
+        guard let info = item.representedObject as? [String: Any], let slot = info["slot"] as? Int, let on = info["on"] as? Bool,
+              let i = PipEditor.inset(ofSlot: slot, in: scene) else { return }
+        var s = scene
+        guard PipEditor.setPortrait(&s, inset: i, on) else { NSSound.beep(); return }
+        scene = s
+        applyScene()
     }
 
     private func defaultScene() {
@@ -2150,6 +2174,9 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             var list = savedAndroid()
             if !list.contains(bonjour) { list.append(bonjour); UserDefaults.standard.set(list, forKey: Self.androidKey) }
             rebuildChoices()
+            // A running source is left alone by applyScene, so one that stopped has to be restarted here.
+            let age = src.frame.latest().map { CACurrentMediaTime() - $0.time }
+            if mixer.sources[src.id] != nil, MixerResume.onPick(gaveUp: src.gaveUp, frameAge: age) { mixer.restart(src) }
         }
         TileAssign.assign(&scene, slot: slot, source: id)
         if let id = id { devices.used(id); saveDevices() }
@@ -2161,7 +2188,7 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         let menu = NSMenu()
         let names = discovered.sorted()
         if names.isEmpty {
-            let i = NSMenuItem(title: "No camera found. On the phone/tablet: DexCast → Camera → Start.", action: nil, keyEquivalent: "")
+            let i = NSMenuItem(title: "No camera found. On the phone or tablet: DexCast → Use as a webcam → Start.", action: nil, keyEquivalent: "")
             i.isEnabled = false
             menu.addItem(i)
         }
@@ -2258,7 +2285,8 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         guard let r = tileRect(slot: slot) else { return }
         let src = sourceSize(slot: slot) ?? (16, 9)
         editLook(slot, save: done) { l in
-            let mode = LookGeometry.mode(l, framing: self.scene.framing[slot], sourcePrefersFill: true)
+            let mode = LookGeometry.mode(l, framing: self.scene.framing[slot],
+                                         sourcePrefersFill: LookGeometry.cameraFills(sourceW: src.0, sourceH: src.1, in: r))
             LookGeometry.zoom(&l, factor: factor, at: x, y, sourceW: src.0, sourceH: src.1, in: r, mode: mode)
         }
         overlay.showZoomBadge(slot: slot, zoom: scene.look(slot).zoom)
@@ -2560,23 +2588,44 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     // MARK: Android cameras
 
     private func browseAndroid() {
-        let b = NWBrowser(for: .bonjour(type: ShareDefaults.serviceType, domain: nil), using: .tcp)
+        let b = NWBrowser(for: .bonjourWithTXTRecord(type: ShareDefaults.serviceType, domain: nil), using: .tcp)
         b.browseResultsChangedHandler = { [weak self] results, _ in
+            // Cameras, and shares from older apps that don't say what they are. Never a device's screen.
             let names = results.compactMap { r -> String? in
-                if case .service(let name, _, _, _) = r.endpoint { return name }
+                if case .service(let name, _, _, _) = r.endpoint, r.shareKind != .screen { return name }
                 return nil
             }
-            DispatchQueue.main.async { self?.discovered = Set(names) }
+            DispatchQueue.main.async { self?.devicesSeen(Set(names.map { self?.knownName($0) ?? $0 })) }
         }
         b.start(queue: .main)
         browser = b
+    }
+
+    /// The name this device is saved under, so its tile and pairing are found whichever way it is advertised.
+    private func knownName(_ bonjour: String) -> String {
+        let model = DeviceKey.model(fromBonjour: bonjour)
+        return savedAndroid().first { DeviceKey.model(fromBonjour: $0) == model } ?? DeviceKey.canonical(bonjour)
+    }
+
+    /// A device that left the network and came back is sharing anew: reconnect its tile if it had stopped.
+    private func devicesSeen(_ names: Set<String>) {
+        let now = CACurrentMediaTime()
+        for gone in discovered.subtracting(names) { lastGone[gone] = now }
+        for name in names.subtracting(discovered) {
+            guard let src = androids[name], mixer.sources[src.id] != nil,
+                  MixerResume.onAppear(gaveUp: src.gaveUp, refused: src.refused, goneFor: lastGone[name].map { now - $0 })
+            else { continue }
+            Status.emit(["event": "mixer-source-reconnect", "source": src.id])
+            mixer.restart(src)
+        }
+        discovered = names
     }
 
     @objc private func addAndroid(_ sender: NSButton) {
         let menu = NSMenu()
         let names = discovered.sorted()
         if names.isEmpty {
-            let i = NSMenuItem(title: "No camera found. On the phone/tablet: DexCast → Camera → Start.", action: nil, keyEquivalent: "")
+            let i = NSMenuItem(title: "No camera found. On the phone or tablet: DexCast → Use as a webcam → Start.", action: nil, keyEquivalent: "")
             i.isEnabled = false
             menu.addItem(i)
         }
@@ -2982,6 +3031,10 @@ extension MixerAppDelegate: NSMenuDelegate {
                 addMenuItem(st, m.label, #selector(restackItem(_:)), info: ["slot": slot, "move": m.rawValue], enabled: can)
             }
             let i = NSMenuItem(title: "Arrange (layer \(pos.index) of \(pos.count))", action: nil, keyEquivalent: ""); i.submenu = st; menu.addItem(i)
+        }
+        if scene.layout == .pip, let i = PipEditor.inset(ofSlot: slot, in: scene), let r = MixEdit.pipRects(scene)[safe: i] {
+            let tall = PipEditor.isPortrait(r)
+            addMenuItem(menu, "Portrait Window", #selector(portraitItem(_:)), info: ["slot": slot, "on": !tall], checked: tall, enabled: !locked)
         }
         // Q24 align every other window to this one.
         if scene.layout == .pip, PipEditor.inset(ofSlot: slot, in: scene) != nil {
@@ -4726,7 +4779,8 @@ final class MixerEditOverlay: NSView {
             var look = panLook
             if let r = tileRect(slot, in: working) {
                 let src = sourceSize?(slot) ?? (16, 9)
-                let mode = LookGeometry.mode(look, framing: working.framing[slot], sourcePrefersFill: true)
+                let mode = LookGeometry.mode(look, framing: working.framing[slot],
+                                             sourcePrefersFill: LookGeometry.cameraFills(sourceW: src.0, sourceH: src.1, in: r))
                 LookGeometry.pan(&look, dx: dx, dy: dy, sourceW: src.0, sourceH: src.1, in: r, mode: mode)
             }
             working.setLook(slot, look)

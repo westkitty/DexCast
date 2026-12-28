@@ -160,7 +160,11 @@
         <service
             android:name=".ShareService"
             android:exported="false"
-            android:foregroundServiceType="mediaProjection|camera|microphone" />
+            android:foregroundServiceType="mediaProjection" />
+        <service
+            android:name=".CameraShareService"
+            android:exported="false"
+            android:foregroundServiceType="camera|microphone" />
         <service
             android:name=".InputService"
             android:exported="false"

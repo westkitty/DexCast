@@ -78,11 +78,25 @@ class PeerActivity : Activity() {
     private var lastReply: PeerReply? = null
     private var senderNote = ""
     private var lastHomeStatus: HomeStatus? = null
-    private data class HomeStatus(val running: Boolean, val viewer: String?, val camera: Boolean,
-                                  val live: Boolean, val lens: String, val code: String, val discoveryNote: String)
+    private data class HomeStatus(val screen: List<Any?>, val camera: List<Any?>, val discoveryNote: String)
 
-    private fun homeStatus() = HomeStatus(ShareService.running, ShareService.peerViewer, ShareService.cameraOn,
-        ShareService.cameraLive, ShareService.cameraFacing, ShareService.pairCode, NsdProblems.text())
+    private fun homeStatus(): HomeStatus {
+        fun of(s: ShareState) = listOf(s.running, s.forPeer, s.peerViewer, s.viewerName, s.cameraLive, s.cameraFacing, s.pairCode)
+        return HomeStatus(of(ShareService.screen), of(ShareService.cam), NsdProblems.text())
+    }
+
+    /** The share the person picked here (screen or camera). The other one may be running for the Mac. */
+    private var chosen: ShareState? = null
+
+    /** The running share this screen is about, or null. One that only serves the Mac doesn't count. */
+    private fun peerShare(): ShareState? {
+        chosen?.takeIf { it.running }?.let { return it }
+        val on = listOf(ShareService.screen, ShareService.cam).filter { it.running }
+        return on.firstOrNull { it.peerViewer != null } ?: on.firstOrNull { it.forPeer }
+    }
+
+    private fun serviceOf(share: ShareState) =
+        if (share === ShareService.cam) CameraShareService::class.java else ShareService::class.java
 
     // ---- receiver view state (the session itself lives in PeerReceiver)
     @Volatile private var decoder: VideoDecoder? = null
@@ -94,7 +108,9 @@ class PeerActivity : Activity() {
 
     private val tick = object : Runnable {
         override fun run() {
-            if (pendingInvite && ShareService.running && target() != null) { pendingInvite = false; sendInvite() }
+            if (pendingInvite && chosen?.let { it.running && it.forPeer } == true && target() != null) { pendingInvite = false; sendInvite() }
+            // Once it has stopped, a later start for the Mac isn't ours.
+            if (!pendingInvite && chosen?.running == false) chosen = null
             if (screen == Screen.HOME && lastHomeStatus != homeStatus()) render()
             main.postDelayed(this, 1000)
         }
@@ -168,7 +184,7 @@ class PeerActivity : Activity() {
     override fun onResume() {
         super.onResume()
         // Coming back from Accessibility settings: tell a watching device whether touch works now.
-        if (ShareService.running) Thread { ShareService.sendPeerControlStatus() }.start()
+        if (ShareService.screen.running || ShareService.cam.running) Thread { ShareService.sendPeerControlStatus() }.start()
         render()
     }
 
@@ -311,25 +327,27 @@ class PeerActivity : Activity() {
 
     private fun renderHome() {
         val t = target()
-        val casting = ShareService.running
+        val share = peerShare()
+        val casting = share != null
+        val castingCamera = share != null && share === ShareService.cam
         lastHomeStatus = homeStatus()
         form.addView(label("Phone and tablet", 36f).apply { typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL) })
-        val watching = ShareService.peerViewer
+        val watching = share?.peerViewer
         val status = when {
-            casting && watching != null -> (if (ShareService.cameraOn) "Your camera is showing on $watching." else "Your screen is showing on $watching.")
+            casting && watching != null -> (if (castingCamera) "Your camera is showing on $watching." else "Your screen is showing on $watching.")
             casting && lastReply?.accepted == true -> "If ${t?.name ?: "the other device"} asks to pair again, enter this code:"
             casting -> "Sharing is on. Waiting for ${t?.name ?: "the other device"} to show it."
             t != null -> "Found ${t.name}."
             else -> "Looking nearby…\nOpen Phone ↔ Tablet on both devices. Use the same Wi-Fi."
         }
         form.addView(label(status, 24f, if (t != null || casting) GOOD else NOTE))
-        if (casting && watching == null && lastReply?.accepted == true && ShareService.pairCode.isNotEmpty())
-            form.addView(label(ShareService.pairCode, 64f, CODE_COLOR).apply { typeface = Typeface.MONOSPACE })
+        if (casting && watching == null && lastReply?.accepted == true && !share?.pairCode.isNullOrEmpty())
+            form.addView(label(share?.pairCode.orEmpty(), 64f, CODE_COLOR).apply { typeface = Typeface.MONOSPACE })
 
         // The one primary action.
         val primary = when {
-            casting -> bigButton(StudioPresentation.STOP_CASTING, DANGER) {
-                startService(Intent(this, ShareService::class.java).setAction(ShareService.ACTION_STOP))
+            share != null -> bigButton(StudioPresentation.stopShareLabel(castingCamera), DANGER) {
+                startService(Intent(this, serviceOf(share)).setAction(ShareService.ACTION_STOP))
                 lastReply = null; senderNote = ""
                 main.postDelayed({ render() }, 300)
             }
@@ -347,12 +365,14 @@ class PeerActivity : Activity() {
         if (!casting && t != null) form.addView(smallButton("Cast my camera to ${t.name}") { startCameraCasting() }.apply {
             isEnabled = !inviting; alpha = if (isEnabled) 1f else 0.5f
         }, full())
-        if (casting && ShareService.cameraOn) {
-            val which = CameraPlan.label(ShareService.cameraFacing.ifEmpty { CameraPlan.BACK })
-            form.addView(if (ShareService.cameraLive) label("● CAMERA ON — $which", 24f, Color.rgb(255, 90, 90))
+        if (!casting && t != null) for (busy in listOf(ShareService.screen, ShareService.cam)) if (busy.running)
+            StudioPresentation.movesFrom(busy === ShareService.cam, busy.viewerName, t.name)?.let { form.addView(label(it, 18f, SOFT)) }
+        if (share != null && castingCamera) {
+            val which = CameraPlan.label(share.cameraFacing.ifEmpty { CameraPlan.BACK })
+            form.addView(if (share.cameraLive) label("● CAMERA ON — $which", 24f, Color.rgb(255, 90, 90))
                          else label("○ Camera ready (off until ${t?.name ?: "the other device"} shows it) — $which", 22f, NOTE))
             form.addView(smallButton("Flip camera (front ↔ back)") {
-                startService(Intent(this, ShareService::class.java).setAction(ShareService.ACTION_FLIP_CAMERA))
+                startService(Intent(this, CameraShareService::class.java).setAction(ShareService.ACTION_FLIP_CAMERA))
                 main.postDelayed({ render() }, 500)
             }, full())
         }
@@ -467,7 +487,8 @@ class PeerActivity : Activity() {
     private fun startCasting() {
         val t = target() ?: return
         targetId = t.id
-        if (ShareService.running) { sendInvite(); return }
+        lastReply = null
+        if (ShareService.screen.running) { chosen = ShareService.screen; sendInvite(); return }
         val wanted = mutableListOf<String>()
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
             wanted += Manifest.permission.POST_NOTIFICATIONS
@@ -486,6 +507,8 @@ class PeerActivity : Activity() {
     private fun startCameraCasting() {
         val t = target() ?: return
         targetId = t.id
+        lastReply = null
+        if (ShareService.cam.running) { chosen = ShareService.cam; sendInvite(); return }
         val wanted = mutableListOf<String>()
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) wanted += Manifest.permission.CAMERA
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
@@ -498,6 +521,7 @@ class PeerActivity : Activity() {
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             senderNote = "DexCast needs the camera permission. Allow it in Settings → Apps → DexCast → Permissions."; render(); return
         }
+        chosen = ShareService.cam
         CameraActivity.launch(this, CameraPlan.BACK, forPeer = true)
         senderNote = "Starting the camera…"
         pendingInvite = true
@@ -507,13 +531,13 @@ class PeerActivity : Activity() {
     private fun askCapture() {
         val mpm = getSystemService(MediaProjectionManager::class.java)
         @Suppress("DEPRECATION")
-        startActivityForResult(mpm.createScreenCaptureIntent(), REQ_CAPTURE)
+        startActivityForResult(mpm.wholeScreenCaptureIntent(), REQ_CAPTURE)
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == REQ_PERMS && castAfterPermissions) { castAfterPermissions = false; if (!ShareService.running) askCapture() }
-        if (requestCode == REQ_PERMS && cameraAfterPermissions) { cameraAfterPermissions = false; if (!ShareService.running) launchCamera() }
+        if (requestCode == REQ_PERMS && castAfterPermissions) { castAfterPermissions = false; if (!ShareService.screen.running) askCapture() }
+        if (requestCode == REQ_PERMS && cameraAfterPermissions) { cameraAfterPermissions = false; if (!ShareService.cam.running) launchCamera() }
         render()
     }
 
@@ -527,6 +551,7 @@ class PeerActivity : Activity() {
             .putExtra(ShareService.EXTRA_RESULT_CODE, resultCode)
             .putExtra(ShareService.EXTRA_DATA, data)
             .putExtra(ShareService.EXTRA_FOR_PEER, true))
+        chosen = ShareService.screen
         senderNote = "Starting…"
         pendingInvite = true
         render()
@@ -537,10 +562,13 @@ class PeerActivity : Activity() {
         val t = target()
         if (t == null) { senderNote = "Can't see your other device. Open DexCast Phone ↔ Tablet on it."; render(); return }
         if (inviting) return
+        // Each share has its own port; guessing one could open the other share.
+        val port = peerShare()?.activeServer?.boundControlPort?.takeIf { it > 0 }
+        if (port == null) { senderNote = "Sharing stopped. Press Cast to start again."; render(); return }
         inviting = true
         senderNote = "Asking ${t.name}…"
         render()
-        val invite = PeerInvite(myId, cleanPeerName(myName) ?: "Android", ShareService.activeServer?.boundControlPort?.takeIf { it > 0 } ?: ShareDefaults.CONTROL_PORT)
+        val invite = PeerInvite(myId, cleanPeerName(myName) ?: "Android", port)
         Thread {
             var err: String? = null
             val r = try { PeerLinkClient.invite(t.host, t.port, invite) } catch (e: Exception) { err = e.message ?: e.javaClass.simpleName; null }

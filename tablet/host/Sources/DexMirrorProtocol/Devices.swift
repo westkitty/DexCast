@@ -11,8 +11,16 @@ public enum DeviceKey {
         return t
     }
 
-    /// "DexCast SM-X910" or "DexCast SM-X910 (2)" (Bonjour renamed a clash) -> "SM-X910".
-    public static func model(fromBonjour b: String) -> String {
+    /// "DexCast SM-X910", "DexCast SM-X910 (2)" (Bonjour renamed a clash) or "DexCast SM-X910 camera" -> "SM-X910".
+    public static func model(fromBonjour b: String) -> String { model(fromScreenName: withoutClash(b)) }
+
+    /// The one name a device is known by, whichever of its shares was seen: "DexCast <MODEL>".
+    public static func canonical(_ bonjour: String) -> String { "DexCast " + model(fromBonjour: bonjour) }
+
+    /// True for a camera share's network or screen name.
+    public static func namesCamera(_ bonjour: String) -> Bool { withoutClash(bonjour).lowercased().hasSuffix(" camera") }
+
+    private static func withoutClash(_ b: String) -> String {
         var t = b.trimmingCharacters(in: .whitespaces)
         if t.hasPrefix("DexCast ") { t = String(t.dropFirst(8)) }
         if t.hasSuffix(")"), let open = t.range(of: " (", options: .backwards),
@@ -73,13 +81,20 @@ public struct DeviceTrustStore {
         DeviceKey.sameDevice(bonjour: t.bonjour, screenName: t.name)
     }
 
-    public func remember(bonjour: String, token: String? = nil, host: String? = nil, name: String? = nil, port: UInt16? = nil) {
+    public func remember(bonjour: String, token: String? = nil, host: String? = nil, name: String? = nil, port: UInt16? = nil, camera: Bool = false) {
         guard !bonjour.isEmpty else { return }
         let current = load(bonjour)
         guard let tok = token ?? current?.token, DeviceToken.isWellFormed(tok) else { return }
         let ip = (host?.isEmpty == false) ? host : current?.host
         let n = (name?.isEmpty == false) ? name : current?.name
-        try? ViewerTrustFile.save(TrustedTablet(token: tok, host: ip, bonjour: bonjour, name: n, port: port ?? current?.port), at: url(for: bonjour))
+        // Screen and camera are two shares on two ports. A port now used by one can't still belong to the other.
+        var screenPort = current?.port, cameraPort = current?.cameraPort
+        if let port {
+            if camera { cameraPort = port; if screenPort == port { screenPort = nil } }
+            else { screenPort = port; if cameraPort == port { cameraPort = nil } }
+        }
+        try? ViewerTrustFile.save(TrustedTablet(token: tok, host: ip, bonjour: bonjour, name: n, port: screenPort, cameraPort: cameraPort),
+                                  at: url(for: bonjour))
     }
 
     /// Keep the address and suppress migration of the same rejected legacy record.

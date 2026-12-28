@@ -36,9 +36,9 @@ class HomeActivity : Activity() {
     private lateinit var deviceLabelText: TextView
     private lateinit var macTargetText: TextView
     private lateinit var activeBanner: LinearLayout
-    private lateinit var activeStatusText: TextView
-    private lateinit var stopShareBtn: Button
-    private lateinit var stopWatchBtn: Button
+    private lateinit var screenRow: SessionRow
+    private lateinit var cameraRow: SessionRow
+    private lateinit var watchRow: SessionRow
     private lateinit var knobView: RadialRoleKnobView
     private lateinit var updateBanner: Button
     private var availableUpdate: ReleaseUpdate.ReleaseInfo? = null
@@ -127,28 +127,16 @@ class HomeActivity : Activity() {
             gravity = Gravity.CENTER_HORIZONTAL
         })
 
-        // Compact active-session bar (only shown while casting, camera live, or viewing)
+        // Compact active-session bar: one line and one stop button for each thing that is running.
         activeBanner = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+            orientation = LinearLayout.VERTICAL
             background = pillDrawable(Color.rgb(36, 42, 52), Color.rgb(92, 108, 128))
             setPadding(ui.dp(12), ui.dp(8), ui.dp(12), ui.dp(8))
             visibility = View.GONE
         }
-        activeStatusText = TextView(this).apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-            setTextColor(Color.WHITE)
-            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
-        }
-        stopShareBtn = compactDangerButton(StudioPresentation.STOP_CASTING) { act(HomeMenu.Action.STOP_SHARING) }
-        stopWatchBtn = compactDangerButton(StudioPresentation.STOP_VIEWING) { act(HomeMenu.Action.STOP_WATCHING) }
-        activeBanner.addView(activeStatusText, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        activeBanner.addView(stopShareBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-            marginStart = ui.dp(8)
-        })
-        activeBanner.addView(stopWatchBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-            marginStart = ui.dp(8)
-        })
+        screenRow = SessionRow(StudioPresentation.stopShareLabel(camera = false), HomeMenu.Action.STOP_SHARING)
+        cameraRow = SessionRow(StudioPresentation.stopShareLabel(camera = true), HomeMenu.Action.STOP_CAMERA)
+        watchRow = SessionRow(StudioPresentation.STOP_VIEWING, HomeMenu.Action.STOP_WATCHING)
         root.addView(activeBanner, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
             topMargin = ui.dp(10)
         })
@@ -203,14 +191,45 @@ class HomeActivity : Activity() {
         setStroke(ui.dp(1), stroke)
     }
 
+    /** One running session in the banner: what it is, and its own stop button. */
+    private inner class SessionRow(stopLabel: String, action: HomeMenu.Action) {
+        private val label = TextView(this@HomeActivity).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            setTextColor(Color.WHITE)
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        private val row = LinearLayout(this@HomeActivity).apply {
+            // Large text: the button goes under the words, so neither gets squeezed.
+            val stacked = resources.configuration.fontScale > 1.25f
+            orientation = if (stacked) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
+            gravity = if (stacked) Gravity.START else Gravity.CENTER_VERTICAL
+            setPadding(0, ui.dp(4), 0, ui.dp(4))
+            visibility = View.GONE
+            addView(label, if (stacked) LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                else LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            addView(compactDangerButton(stopLabel) { act(action) },
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    if (stacked) topMargin = ui.dp(4) else marginStart = ui.dp(8)
+                })
+        }
+        init { activeBanner.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)) }
+
+        /** Null hides the row. */
+        fun show(text: String?, color: Int = Color.WHITE) {
+            row.visibility = if (text == null) View.GONE else View.VISIBLE
+            if (text != null && label.text.toString() != text) label.text = text
+            label.setTextColor(color)
+        }
+    }
+
     private fun compactDangerButton(label: String, onClick: () -> Unit) = Button(this).apply {
         text = label
         isAllCaps = false
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
         setTextColor(Color.WHITE)
         background = pillDrawable(Color.rgb(138, 38, 46), Color.rgb(255, 120, 120))
-        minHeight = ui.dp(38)
-        minimumHeight = ui.dp(38)
+        minHeight = ui.dp(48)
+        minimumHeight = ui.dp(48)
         setPadding(ui.dp(12), ui.dp(4), ui.dp(12), ui.dp(4))
         setOnClickListener { onClick() }
     }
@@ -224,22 +243,11 @@ class HomeActivity : Activity() {
         val targetLabel = "Target: " + DeviceLabelFormatter.formatMacTarget(discoveredMacs, savedHost)
         if (macTargetText.text.toString() != targetLabel) macTargetText.text = targetLabel
 
-        val sharing = ShareService.running
-        val camera = ShareService.cameraOn
-        val liveCamera = ShareService.cameraLive
+        val cam = ShareService.cam
         val watching = PeerReceiver.active
-        if (!sharing && !watching) {
-            activeBanner.visibility = View.GONE
-            return
-        }
-
-        val source = PeerReceiver.source?.name
-        val destination = (ShareService.peerViewer ?: ShareService.viewerName).takeIf {
-            ShareService.activeServer?.hasViewer == true
-        }
-        val parts = ArrayList<String>(2)
-        if (sharing) parts += StudioPresentation.casting(true, camera, liveCamera, destination)
-        if (watching) {
+        screenRow.show(castingText(ShareService.screen, camera = false))
+        cameraRow.show(castingText(cam, camera = true), if (cam.cameraLive) BigUi.LIVE else Color.WHITE)
+        watchRow.show(if (!watching) null else {
             val watchState = when (PeerReceiver.state) {
                 PeerReceiver.State.IDLE -> StudioPresentation.Watch.OFF
                 PeerReceiver.State.NEED_CODE -> StudioPresentation.Watch.PAIRING
@@ -247,23 +255,24 @@ class HomeActivity : Activity() {
                 PeerReceiver.State.VIEWING -> StudioPresentation.Watch.VIEWING
                 PeerReceiver.State.LOST -> StudioPresentation.Watch.LOST
             }
-            parts += StudioPresentation.viewing(watchState, source)
-        }
-        val status = parts.joinToString("  ·  ")
-        if (activeStatusText.text.toString() != status) activeStatusText.text = status
-        activeStatusText.setTextColor(if (sharing && camera && liveCamera) BigUi.LIVE else Color.WHITE)
+            StudioPresentation.viewing(watchState, PeerReceiver.source?.name)
+        })
+        activeBanner.visibility = if (ShareService.screen.running || cam.running || watching) View.VISIBLE else View.GONE
+    }
 
-        val stopLabel = StudioPresentation.stopShareLabel(camera)
-        if (stopShareBtn.text.toString() != stopLabel) stopShareBtn.text = stopLabel
-        stopShareBtn.visibility = if (sharing) View.VISIBLE else View.GONE
-        stopWatchBtn.visibility = if (watching) View.VISIBLE else View.GONE
-        activeBanner.visibility = View.VISIBLE
+    /** The banner's words for one share, or null when it isn't running. */
+    private fun castingText(share: ShareState, camera: Boolean): String? {
+        if (!share.running) return null
+        val destination = (share.peerViewer ?: share.viewerName).takeIf { share.activeServer?.hasViewer == true }
+        return StudioPresentation.casting(true, camera, share.cameraLive, destination)
     }
 
     private fun launchRole(role: DeviceRole) {
         when (role) {
             DeviceRole.MIRROR_MACBOOK -> startActivity(Intent(this, MainActivity::class.java))
-            DeviceRole.CAST_TO_MACBOOK -> startActivity(Intent(this, ShareActivity::class.java))
+            // Once paired there is nothing to set up, so go straight to Android's own approval.
+            DeviceRole.CAST_TO_MACBOOK -> startActivity(Intent(this, ShareActivity::class.java)
+                .putExtra(ShareActivity.EXTRA_DIRECT_REQUEST, ShareService.isPaired(this)))
             DeviceRole.WEBCAM_FOR_MACBOOK -> startActivity(Intent(this, CameraActivity::class.java))
             DeviceRole.WEBCAM_MIXER -> startActivity(
                 Intent(this, MainActivity::class.java).putExtra(MainActivity.EXTRA_OPEN_MIXER, true),
@@ -401,6 +410,10 @@ class HomeActivity : Activity() {
                 startService(Intent(this, ShareService::class.java).setAction(ShareService.ACTION_STOP))
                 main.postDelayed({ render() }, 400)
             }
+            HomeMenu.Action.STOP_CAMERA -> {
+                startService(Intent(this, CameraShareService::class.java).setAction(ShareService.ACTION_STOP))
+                main.postDelayed({ render() }, 400)
+            }
             HomeMenu.Action.STOP_WATCHING -> { PeerReceiver.stop(); main.postDelayed({ render() }, 400) }
             HomeMenu.Action.PHONE_TABLET -> startActivity(Intent(this, PeerActivity::class.java))
             HomeMenu.Action.REMOTE -> startActivity(Intent(this, RemoteActivity::class.java))
@@ -418,7 +431,7 @@ class HomeActivity : Activity() {
 
 /** Pure: what the home screen offers (unit tested). */
 object HomeMenu {
-    enum class Action { STOP_SHARING, STOP_WATCHING, PHONE_TABLET, REMOTE, MAC_VIEWER, SHARE_TO_MAC, CAMERA }
+    enum class Action { STOP_SHARING, STOP_CAMERA, STOP_WATCHING, PHONE_TABLET, REMOTE, MAC_VIEWER, SHARE_TO_MAC, CAMERA }
     data class Item(val label: String, val action: Action, val hint: String = "", val primary: Boolean = false, val danger: Boolean = false)
 
     fun items(sharing: Boolean, watching: Boolean, camera: Boolean = false, cameraLive: Boolean = true): List<Item> {
