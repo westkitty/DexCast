@@ -187,7 +187,7 @@ class ShareActivity : Activity() {
     private fun askCapture() {
         val mpm = getSystemService(MediaProjectionManager::class.java)
         @Suppress("DEPRECATION")
-        startActivityForResult(mpm.createScreenCaptureIntent(), REQ_CAPTURE)
+        startActivityForResult(mpm.wholeScreenCaptureIntent(), REQ_CAPTURE)
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
