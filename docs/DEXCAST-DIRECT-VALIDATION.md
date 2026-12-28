@@ -21,3 +21,10 @@ Run on both Galaxy Tab S9 Ultra (SM-X910) and Tab S6 (SM-T860) with the same sig
 7. Put the viewing window on the attached second monitor and test reconnect without losing the window. No forced screen-off behavior; the setup activity stays awake while visible. Android controls physical display sleep in other apps.
 
 Known scope: native per-model trust preserved for migration; distinct same-model tablets require separate future stable per-install identity migration. No scrcpy rescue rewrite in this change. Android boot/service/notification policy can require opening DexCast again.
+
+## 0.9.9 combines Direct with the 0.9.8 permission setup
+
+- Mac Home, Webcam and Tablet Mirror include Camera and sharing setup. Request Screen Recording using the macOS consent dialog; pairing alone does not require that grant. Start sharing is a separate explicit action.
+- For a Mac without a physical webcam, open Use as a webcam on Android, allow camera access first, and choose Start front camera (selfie). Open Mixer on Mac and Add Android camera. The Mac's physical-camera permission is not required for an Android feed.
+- Android's Open DexCast permissions action opens the system's app permissions page if the camera prompt is unavailable. No permission button starts camera capture.
+- Mac, viewer and Android build version: 0.9.9 (24).

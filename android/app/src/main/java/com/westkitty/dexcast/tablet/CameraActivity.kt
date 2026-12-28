@@ -10,6 +10,8 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.net.Uri
+import android.provider.Settings
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.LinearLayout
@@ -69,7 +71,7 @@ class CameraActivity : Activity() {
             ShareService.peerViewer, ShareService.viewerName, ShareService.status, ShareService.detail,
             ShareService.pairCode, note, prefs.getBoolean("keepAwake", true), prefs.getBoolean("dim", false),
             prefs.getBoolean(MicPlan.PREF, false), ShareService.micLive, ShareService.muted, ShareService.micNote,
-            checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED).joinToString("\u0001")
+            cameraAllowed(), checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED).joinToString("\u0001")
         if (key == lastKey) return
         lastKey = key
         form.removeAllViews()
@@ -92,8 +94,14 @@ class CameraActivity : Activity() {
         val st = ShareService.status
         if (st.startsWith("Couldn't") || st.contains("camera", ignoreCase = true) && st != "Stopped")
             form.addView(ui.label(st, 20f, BigUi.NOTE))
-        form.addView(ui.bigButton("Start back camera") { start(CameraPlan.BACK) }, ui.full())
-        form.addView(ui.smallButton("Start front camera (selfie)") { start(CameraPlan.FRONT) }, ui.full())
+        if (!cameraAllowed()) {
+            form.addView(ui.label("Camera access is off. Allow access first; it won’t start the camera.", 20f, BigUi.NOTE))
+            form.addView(ui.bigButton("Allow camera access") { requestCameraOnly() }, ui.full())
+            form.addView(ui.smallButton("Open DexCast permissions") { openPermissions() }, ui.full())
+            return
+        }
+        form.addView(ui.bigButton("Start front camera (selfie)") { start(CameraPlan.FRONT) }, ui.full())
+        form.addView(ui.smallButton("Start back camera") { start(CameraPlan.BACK) }, ui.full())
     }
 
     private fun renderOn() {
@@ -156,10 +164,27 @@ class CameraActivity : Activity() {
         main.postDelayed({ render() }, 400)
     }
 
+    private fun cameraAllowed() = checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+
+    private fun openPermissions() {
+        startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)))
+    }
+
+    private fun requestCameraOnly() {
+        if (cameraAllowed()) { lastKey = null; render(); return }
+        val asked = prefs.getBoolean("cameraConsentAsked", false)
+        if (asked && !shouldShowRequestPermissionRationale(Manifest.permission.CAMERA)) {
+            openPermissions()
+            return
+        }
+        prefs.edit().putBoolean("cameraConsentAsked", true).apply()
+        requestPermissions(arrayOf(Manifest.permission.CAMERA), REQ_CAMERA_ONLY)
+    }
+
     private fun start(facing: String) {
         note = ""
+        if (!cameraAllowed()) { requestCameraOnly(); return }
         val wanted = mutableListOf<String>()
-        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) wanted += Manifest.permission.CAMERA
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
             wanted += Manifest.permission.POST_NOTIFICATIONS
         if (wanted.isNotEmpty()) { pendingFacing = facing; requestPermissions(wanted.toTypedArray(), REQ_PERMS); return }
@@ -176,6 +201,14 @@ class CameraActivity : Activity() {
             }
             micChanged(); return
         }
+        if (requestCode == REQ_CAMERA_ONLY) {
+            note = if (cameraAllowed()) "Camera access is ready. Choose front or back to start."
+                else "Camera stays off. Use Open DexCast permissions if Android doesn’t show a prompt."
+            lastKey = null
+            main.post { render() }
+            return
+        }
+        if (requestCode != REQ_PERMS) return
         val f = pendingFacing ?: return
         pendingFacing = null
         if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) launch(this, f, forPeer = false)
@@ -186,6 +219,7 @@ class CameraActivity : Activity() {
     companion object {
         private const val REQ_PERMS = 81
         private const val REQ_MIC = 82
+        private const val REQ_CAMERA_ONLY = 83
         /** Starts the camera share (from an activity in the foreground, as Android requires for camera services). */
         fun launch(a: Activity, facing: String, forPeer: Boolean) {
             a.startForegroundService(Intent(a, ShareService::class.java)
