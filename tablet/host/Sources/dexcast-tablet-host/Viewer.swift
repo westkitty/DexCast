@@ -81,6 +81,7 @@ struct ViewerOptions {
             if let saved = saved, DeviceToken.isWellFormed(saved.token) {
                 if saved.requiresPairing != true { o.trust = saved.token }
                 if o.host == nil, let h = saved.host, !h.isEmpty { o.host = h }
+                if o.host == saved.host, let port = saved.port, port > 0 { o.port = port }
                 if o.bonjourName.isEmpty { o.bonjourName = saved.bonjour ?? "" }
             }
         }
@@ -97,6 +98,83 @@ func describeHost(_ h: NWEndpoint.Host) -> String {
     case .ipv4(let a): return "\(a)"
     case .ipv6(let a): return "\(a)"
     @unknown default: return "\(h)"
+    }
+}
+
+/// A separate, bounded, LAN-only request to a paired Android foreground ready service.
+/// It can ask Android to notify the user, but never starts capture or sends the device token.
+private final class DirectReadyRequest {
+    private let queue: DispatchQueue
+    private let wanted: String
+    private let trust: String
+    private var browser: NWBrowser?
+    private var connection: NWConnection?
+    private var finished = false
+    private let complete: (Bool) -> Void
+
+    init(queue: DispatchQueue, wanted: String, trust: String, complete: @escaping (Bool) -> Void) {
+        self.queue = queue; self.wanted = wanted; self.trust = trust; self.complete = complete
+    }
+
+    func start() {
+        guard DeviceToken.isWellFormed(trust), !wanted.isEmpty else { finish(false); return }
+        let b = NWBrowser(for: .bonjour(type: "_dexready._tcp", domain: nil), using: .tcp)
+        browser = b
+        b.browseResultsChangedHandler = { [weak self] results, _ in
+            guard let self, !self.finished, self.connection == nil else { return }
+            let choices = results.compactMap { r -> (String, NWEndpoint)? in
+                if case .service(let name, _, _, _) = r.endpoint { return (name, r.endpoint) }
+                return nil
+            }
+            guard let index = DirectReconnect.serviceIndex(names: choices.map { $0.0 }, wanted: self.wanted) else { return }
+            self.browser?.cancel(); self.browser = nil
+            self.connect(choices[index].1)
+        }
+        b.stateUpdateHandler = { [weak self] state in
+            if case .failed = state { self?.finish(false) }
+        }
+        b.start(queue: queue)
+        queue.asyncAfter(deadline: .now() + 6) { [weak self] in self?.finish(false) }
+    }
+
+    private func connect(_ endpoint: NWEndpoint) {
+        let c = NWConnection(to: endpoint, using: .tcp)
+        connection = c
+        c.stateUpdateHandler = { [weak self, weak c] state in
+            guard let self, let c, !self.finished else { return }
+            switch state {
+            case .ready:
+                guard case .hostPort(let host, _)? = c.currentPath?.remoteEndpoint,
+                      LANGuard.isLocal(describeHost(host)) else { self.finish(false); return }
+                c.receive(minimumIncompleteLength: 65, maximumLength: 65) { [weak self, weak c] data, _, _, error in
+                    guard let self, let c, !self.finished, error == nil, let data,
+                          data.count == 65, data.last == 10 else { self?.finish(false); return }
+                    let nonce = String(decoding: data.dropLast(), as: UTF8.self)
+                    guard DeviceToken.isWellFormed(nonce) else { self.finish(false); return }
+                    let key = SymmetricKey(data: Data(self.trust.utf8))
+                    let mac = HMAC<SHA256>.authenticationCode(for: Data(("DexCast.DirectReady.v1:" + nonce).utf8), using: key)
+                    let response = mac.map { String(format: "%02x", $0) }.joined() + "\n"
+                    c.send(content: Data(response.utf8), completion: .contentProcessed { [weak self, weak c] err in
+                        guard let self, let c, !self.finished, err == nil else { self?.finish(false); return }
+                        c.receive(minimumIncompleteLength: 3, maximumLength: 3) { [weak self] bytes, _, _, error in
+                            self?.finish(error == nil && bytes == Data("OK\n".utf8))
+                        }
+                    })
+                }
+            case .failed: self.finish(false)
+            default: break
+            }
+        }
+        c.start(queue: queue)
+    }
+
+    func cancel() { finish(false) }
+    private func finish(_ accepted: Bool) {
+        guard !finished else { return }
+        finished = true
+        browser?.cancel(); browser = nil
+        connection?.cancel(); connection = nil
+        complete(accepted)
     }
 }
 
@@ -145,10 +223,20 @@ final class ViewerSession {
     private var timers: [DispatchSourceTimer] = []
     private var lastControlRx = Date()
     private var lastKeyframeAsk = Date.distantPast
+    private var firstFrame = false
+    private var videoStartedAt = Date.distantPast
     private var tabletName = "tablet"
     /// v8.3: the Bonjour name of the device this session is for (its pairing record's key).
     private var deviceKey: String?
     private var lastKnownIP: String?
+    private var lastKnownPort: UInt16?
+    private var rejectedFallback: String?
+    private var direct: DirectReconnect
+    private var isCachedAttempt = false
+    private var explicitFirstAttempt = false
+    private var ambiguousDiscovery = false
+    private var readyRequest: DirectReadyRequest?
+    private var lastReadyRequest = Date.distantPast
     private var generation = 0
     private var stopped = false
     /// Set when we must not reconnect (wrong pairing code). A new click of View Tablet starts a fresh process.
@@ -161,10 +249,15 @@ final class ViewerSession {
     init(opts: ViewerOptions, decoder: ViewerDecoder) {
         self.opts = opts
         self.decoder = decoder
+        self.direct = DirectReconnect(code: opts.pairCode, trust: opts.trust)
         self.lastKnownIP = nil
         switch ViewerHostInput.parse(opts.host ?? "", ownAddresses: Self.localAddresses()) {
         case .host(let h, let p):
-            hostTarget = (h, p ?? opts.port); lastKnownIP = h
+            let port = p ?? opts.port
+            if port > 0 {
+                hostTarget = (h, port); lastKnownIP = h; lastKnownPort = port
+                explicitFirstAttempt = opts.trust.isEmpty && !opts.pairCode.isEmpty
+            }
         case .ownAddress(let a):
             Status.emit(["event": "error", "message": "\(a) is this Mac's own address. Leave the Tablet IP blank (DexCast finds the tablet itself) or type the address shown on the tablet."])
         case .invalid:
@@ -179,29 +272,29 @@ final class ViewerSession {
 
     /// What to connect to when a tablet address was typed (or remembered). Nil = find it with Bonjour.
     private var hostTarget: (host: String, port: UInt16)?
-    private var triedBonjour = false
-    private var gotReady = false
     private var reconnect = ReconnectPolicy()
 
     private func begin() {
-        guard !stopped else { return }
+        guard !stopped, !noRetry else { return }
         generation += 1
-        gotReady = false
-        if !triedBonjour, let t = hostTarget {
+        isCachedAttempt = false
+        ambiguousDiscovery = false
+        if explicitFirstAttempt, let t = hostTarget {
+            explicitFirstAttempt = false
             connect(to: .hostPort(host: NWEndpoint.Host(t.host), port: NWEndpoint.Port(rawValue: t.port)!))
-            // A stale or wrong address must not leave the Mac on "Connecting" forever: after 6 s look for the
-            // tablet with Bonjour instead (it follows the tablet if its address changed).
-            let gen = generation
-            queue.asyncAfter(deadline: .now() + 6) { [weak self] in
-                guard let self = self, gen == self.generation, !self.gotReady, !self.stopped else { return }
-                Status.emit(["event": "viewer-fallback", "host": t.host, "reason": "no answer from \(t.host):\(t.port) in 6 s; searching with Bonjour"])
-                self.triedBonjour = true
-                self.control?.cancel(); self.control = nil
-                self.begin()
-            }
         } else {
+            // Never keep dialing an old DHCP address before looking for a new advertisement.
             browse()
         }
+    }
+
+    private func fallback() -> Bool {
+        guard !ambiguousDiscovery, !direct.trust.isEmpty, let ip = lastKnownIP, let port = lastKnownPort,
+              port > 0, rejectedFallback != "\(ip):\(port)" else { return false }
+        isCachedAttempt = true
+        Status.emit(["event": "viewer-fallback", "host": ip, "reason": "trying the last authenticated address"])
+        connect(to: .hostPort(host: NWEndpoint.Host(ip), port: NWEndpoint.Port(rawValue: port)!))
+        return true
     }
 
     private func browse() {
@@ -213,20 +306,15 @@ final class ViewerSession {
         b.browseResultsChangedHandler = { [weak self] results, _ in
             guard let self = self, gen == self.generation, self.control == nil else { return }
             let want = self.opts.bonjourName
-            let chosen: NWBrowser.Result? = {
-                if !want.isEmpty {
-                    // v8.3: only the device asked for. Never fall back to another DexCast device (that is how the
-                    // phone got the tablet's pairing on 0.8.x); keep browsing until this one appears.
-                    return results.first(where: {
-                        if case .service(let name, _, _, _) = $0.endpoint {
-                            return DeviceKey.model(fromBonjour: name).caseInsensitiveCompare(DeviceKey.model(fromBonjour: want)) == .orderedSame
-                        }
-                        return false
-                    })
-                }
-                return results.count == 1 ? results.first : nil   // first pairing with no name: only if unambiguous
-            }()
-            guard let r = chosen else { return }
+            let candidates = results.compactMap { r -> (String, NWBrowser.Result)? in
+                if case .service(let name, _, _, _) = r.endpoint { return (name, r) }
+                return nil
+            }
+            self.ambiguousDiscovery = candidates.filter {
+                want.isEmpty || DeviceKey.model(fromBonjour: $0.0).caseInsensitiveCompare(DeviceKey.model(fromBonjour: want)) == .orderedSame
+            }.count > 1
+            guard let index = DirectReconnect.serviceIndex(names: candidates.map { $0.0 }, wanted: want) else { return }
+            let r = candidates[index].1
             self.browser?.cancel(); self.browser = nil
             if case .service(let name, _, _, _) = r.endpoint {
                 self.tabletName = name
@@ -239,18 +327,33 @@ final class ViewerSession {
         queue.asyncAfter(deadline: .now() + 8) { [weak self] in
             guard let self = self, gen == self.generation, self.control == nil else { return }
             self.browser?.cancel(); self.browser = nil
-            switch ViewerPolicy.afterBrowseTimeout(lastKnownIP: self.lastKnownIP) {
-            case .fallback(let ip):
-                Status.emit(["event": "viewer-fallback", "host": ip, "reason": "bonjour-timeout"])
-                self.title("Bonjour timed out — trying last address \(ip)")
-                self.connect(to: .hostPort(host: NWEndpoint.Host(ip), port: NWEndpoint.Port(rawValue: self.opts.port)!))
-            default:
-                self.title("no tablet found — start sharing on the tablet")
-                Status.emit(["event": "error", "message": "No sharing tablet found on this Wi-Fi. On the tablet open DexCast → \"Share this screen to my Mac\" → Start. Or type the tablet's IP address (shown on the tablet)."])
-                // Keep looking: the tablet may start sharing a moment later.
+            self.requestScreenSharingIfReady()
+            if !self.fallback() {
+                let message = self.ambiguousDiscovery
+                    ? "More than one matching device is sharing. Stop sharing on the other one before proceeding."
+                    : "Waiting for the tablet. On it, open DexCast → Share this screen → Start sharing (Entire screen). No Wireless debugging needed."
+                self.title(message)
+                Status.emit(["event": "viewer-waiting", "message": message])
                 self.scheduleRetry()
             }
         }
+    }
+
+    private func requestScreenSharingIfReady() {
+        guard !opts.cameraControls, !ambiguousDiscovery, readyRequest == nil, !direct.trust.isEmpty,
+              Date().timeIntervalSince(lastReadyRequest) >= 60 else { return }
+        lastReadyRequest = Date()
+        let request = DirectReadyRequest(queue: queue, wanted: opts.bonjourName, trust: direct.trust) { [weak self] accepted in
+            guard let self else { return }
+            self.readyRequest = nil
+            if accepted && !self.connected && !self.stopped && !self.noRetry {
+                let message = "Your tablet is ready. Tap the DexCast notification and approve Entire screen if Android asks."
+                self.title(message)
+                Status.emit(["event": "viewer-waiting", "message": message])
+            }
+        }
+        readyRequest = request
+        request.start()
     }
 
     private func connect(to endpoint: NWEndpoint) {
@@ -263,7 +366,7 @@ final class ViewerSession {
         control = c
         let gen = generation
         c.stateUpdateHandler = { [weak self] state in
-            guard let self = self, gen == self.generation else { return }
+            guard let self = self, gen == self.generation, self.control === c, !self.noRetry else { return }
             switch state {
             case .ready: self.controlReady(c)
             case .failed(let e): self.failedToConnect(e)
@@ -276,6 +379,12 @@ final class ViewerSession {
             }
         }
         c.start(queue: queue)
+        // A TCP connection is not a stream. Both connect and hello/welcome have a hard deadline.
+        queue.asyncAfter(deadline: .now() + 8) { [weak self, weak c] in
+            guard let self, let c, gen == self.generation, self.control === c,
+                  !self.connected, !self.stopped, !self.noRetry else { return }
+            self.lost("tablet did not complete the handshake")
+        }
     }
 
     /// "Connection refused" etc. in words a person can act on.
@@ -316,24 +425,18 @@ final class ViewerSession {
     }
 
     private func controlReady(_ c: NWConnection) {
-        gotReady = true
         guard let host = remoteHost(c) else { lost("couldn't resolve the tablet's address"); return }
         let hs = describeHost(host)
         if case .name = host {} else if !LANGuard.isLocal(hs) {
             onFatal?("\(hs) isn't on your local network. DexCast only connects on the LAN.")
             stop(); return
         }
-        // Remember a usable IPv4 so a later Bonjour miss can fall back to it.
-        if case .ipv4 = host {
-            lastKnownIP = hs
-            Status.emit(["event": "viewer-resolved", "host": hs])
-        }
         lastControlRx = Date()
         let screen = NSScreen.main?.frame.size ?? CGSize(width: 2560, height: 1600)
         let scale = NSScreen.main?.backingScaleFactor ?? 2
         send(.hello(.init(proto: Proto14.helloProto,
-                          pairCode: opts.pairCode.isEmpty ? nil : opts.pairCode,
-                          deviceToken: opts.pairCode.isEmpty && !opts.trust.isEmpty ? opts.trust : nil,
+                          pairCode: direct.code.isEmpty ? nil : direct.code,
+                          deviceToken: direct.trust.isEmpty ? nil : direct.trust,
                           name: opts.viewerLabel ?? (Host.current().localizedName ?? "Mac"),
                           maxWidth: Int(screen.width * scale), maxHeight: Int(screen.height * scale),
                           maxFps: 120, transport: .udp,
@@ -363,6 +466,7 @@ final class ViewerSession {
     private func handle(_ m: ControlMessage, host: NWEndpoint.Host?) {
         switch m {
         case .welcome(let w):
+            guard !connected else { return }
             guard let t = UInt64(w.session), let host = host else { lost("bad welcome"); return }
             token = t
             decoder.codec = w.codec == "h264" ? .h264 : .hevc
@@ -374,6 +478,11 @@ final class ViewerSession {
             }
             // v8.3: whose pairing is this? The device's own name decides, not the address we dialed.
             if !opts.bonjourName.isEmpty, !DeviceKey.sameDevice(bonjour: opts.bonjourName, screenName: tabletName) {
+                if isCachedAttempt {
+                    rejectCachedEndpoint()
+                    lost("old address belongs to another device")
+                    return
+                }
                 noRetry = true
                 Status.emit(["event": "viewer-wrong-device", "wanted": opts.bonjourName, "found": tabletName])
                 onFatal?("Found \(tabletName) at that address, not \(DeviceKey.model(fromBonjour: opts.bonjourName)). Press View again; DexCast will look it up by name.")
@@ -386,22 +495,36 @@ final class ViewerSession {
             }()
             deviceKey = key
             let store = DeviceTrustStore()
-            if let t = w.trust, DeviceToken.isWellFormed(t) {
-                store.remember(bonjour: key, token: t, host: lastKnownIP, name: tabletName)
+            readyRequest?.cancel()
+            lastReadyRequest = .distantPast
+            direct.accepted(token: w.trust)
+            // Persist only the endpoint that completed authentication, including an advertised fallback port.
+            if case .ipv4 = host, let c = control {
+                lastKnownIP = describeHost(host)
+                if case .hostPort(_, let port) = c.currentPath?.remoteEndpoint ?? c.endpoint {
+                    lastKnownPort = port.rawValue
+                } else {
+                    lastKnownPort = nil
+                }
+                rejectedFallback = nil
+                Status.emit(["event": "viewer-resolved", "host": lastKnownIP ?? ""])
+            }
+            if DeviceToken.isWellFormed(direct.trust) {
+                store.remember(bonjour: key, token: direct.trust, host: lastKnownIP, name: tabletName, port: lastKnownPort)
                 Status.emit(["event": "viewer-trusted", "name": tabletName, "bonjour": key, "host": lastKnownIP ?? ""])
-            } else if !opts.trust.isEmpty {
-                store.remember(bonjour: key, token: opts.trust, host: lastKnownIP, name: tabletName)
             }
             tabletFeatures = w.features ?? []
             let notify = tabletFeatures.contains(PhoneNotify.feature)
             DispatchQueue.main.async { self.onPhoneReset?(notify) }   // the phone resends what is in its shade
             // v5: auto-tune runs on the tablet (it knows its encoder); old tablets keep the fixed preset.
             if autoQuality && tabletFeatures.contains("autotune") { send(.autoQuality(fallback: preset)) }
-            Status.emit(["event": "viewer-connected", "name": tabletName, "codec": w.codec])
+            firstFrame = false
+            videoStartedAt = Date()
+            Status.emit(["event": opts.cameraControls ? "viewer-connected" : "viewer-authenticated", "name": tabletName, "codec": w.codec])
             startVideo(host: host, port: UInt16(w.udpPort))
             startTimers()
             connected = true
-            title("connected")
+            title("waiting for video…")
         case .reject(let reason) where reason.hasPrefix(ShareReplaced.prefix):
             // v8.3: another viewer (the Webcam Mixer, another window) took this device. Don't take it back.
             noRetry = true
@@ -410,10 +533,16 @@ final class ViewerSession {
             onFatal?("\(tabletName) is now showing on \(by). This window stopped so they don't take turns.")
             stop()
         case .reject(let reason):
+            // A stale IP is not proof the intended device forgot us. Wait for its live service.
+            if isCachedAttempt && !connected {
+                rejectCachedEndpoint()
+                lost("last address rejected the connection; rediscovering")
+                return
+            }
             noRetry = true
             let pairAgain = reason.caseInsensitiveCompare("unknown device") == .orderedSame
-            if pairAgain, !opts.bonjourName.isEmpty, !opts.trust.isEmpty {
-                DeviceTrustStore().markPairingRequired(opts.bonjourName, rejectedToken: opts.trust)
+            if pairAgain, !opts.bonjourName.isEmpty, !direct.trust.isEmpty {
+                DeviceTrustStore().markPairingRequired(opts.bonjourName, rejectedToken: direct.trust)
             }
             Status.emit(["event": "pairing-rejected", "reason": reason])
             let message = pairAgain ? "Pair this device again. Open DexCast on it and enter the new 6-digit code." :
@@ -697,7 +826,12 @@ final class ViewerSession {
                 for ev in self.reassembler.push(d) {
                     switch ev {
                     case .frame(let f):
+                        if !self.firstFrame {
+                            self.firstFrame = true
+                            if !self.opts.cameraControls { Status.emit(["event": "viewer-connected", "name": self.tabletName]) }
+                        }
                         self.reconnect.reset()
+                        self.direct.receivedFrame()
                         self.framesThisSecond += 1
                         self.lossMeter.delivered()
                         self.decoder.decode(f.data, ptsUs: Int64(f.captureUs))
@@ -707,6 +841,7 @@ final class ViewerSession {
                 }
             }
             if err == nil { self.receiveVideo(v) }
+            else if self.connected { self.lost("video connection lost") }
         }
     }
 
@@ -733,9 +868,14 @@ final class ViewerSession {
         every(1.0) { [weak self] in
             guard let self = self else { return }
             self.sendVideoHello()   // keepalive; also re-opens the path after Wi-Fi hiccups
+            if !self.firstFrame && !self.opts.cameraControls {
+                let elapsed = Date().timeIntervalSince(self.videoStartedAt)
+                if elapsed >= 15 { self.lost("no video received"); return }
+                if elapsed >= 3 { self.askKeyframe() }
+            }
             let mbps = Double(self.bytesThisSecond) * 8 / 1_000_000
             let rtt = self.rttMs.map { String(format: " · RTT %.0f ms", $0) } ?? ""
-            self.title("\(self.framesThisSecond) fps · " + String(format: "%.1f", mbps) + " Mbps" + rtt)
+            if self.firstFrame { self.title("\(self.framesThisSecond) fps · " + String(format: "%.1f", mbps) + " Mbps" + rtt) }
             // v4 status light: latency is half the control round trip (the two clocks aren't synced).
             let loss = self.lossMeter.take(totalLost: self.reassembler.framesLost)
             let lat = self.rttMs.map { $0 / 2 }
@@ -795,6 +935,8 @@ final class ViewerSession {
         decoder.reset()
         audio.stop()
         connected = false
+        firstFrame = false
+        framesThisSecond = 0; bytesThisSecond = 0; rttMs = nil
         for (_, e) in incoming { try? e.fh.close(); try? FileManager.default.removeItem(at: e.part) }
         incoming = [:]
         DispatchQueue.main.async {
@@ -803,22 +945,17 @@ final class ViewerSession {
         }
     }
 
+    private func rejectCachedEndpoint() {
+        if let ip = lastKnownIP, let port = lastKnownPort { rejectedFallback = "\(ip):\(port)" }
+    }
+
     private func failedToConnect(_ e: NWError) {
-        let bonjour: Bool
-        if case .service = control?.endpoint { bonjour = true } else { bonjour = false }
-        switch ViewerPolicy.afterDisconnect(pairingRejected: noRetry, bonjourEndpoint: bonjour, lastKnownIP: lastKnownIP) {
-        case .fallback(let ip):
-            Status.emit(["event": "viewer-fallback", "host": ip, "reason": "\(e)"])
-            control?.cancel(); control = nil
-            title("couldn't resolve the name — trying \(ip)")
-            connect(to: .hostPort(host: NWEndpoint.Host(ip), port: NWEndpoint.Port(rawValue: opts.port)!))
-        default:
-            lost("connection failed: \(e)")
-        }
+        // Fresh Bonjour on the next cycle, rather than staying in a failed NWConnection.
+        lost("connection failed: \(e)")
     }
 
     private func lost(_ why: String) {
-        guard !stopped else { return }
+        guard !stopped, !noRetry else { return }
         Status.emit(["event": "viewer-disconnected", "reason": why])
         teardown()
         DispatchQueue.main.async { self.onPhoneReset?(false) }   // the phone's list is no longer current
@@ -834,15 +971,15 @@ final class ViewerSession {
 
     private func scheduleRetry() {
         let gen = generation
-        let delay = opts.cameraControls ? reconnect.nextDelay() : 1
+        let delay = opts.cameraControls ? reconnect.nextDelay() : direct.nextDelay()
         queue.asyncAfter(deadline: .now() + delay) { [weak self] in
-            guard let self, gen == self.generation, self.control == nil, !self.stopped else { return }
+            guard let self, gen == self.generation, self.control == nil, !self.stopped, !self.noRetry else { return }
             self.begin()
         }
     }
 
     func stop() {
-        queue.async { self.stopped = true; self.teardown() }
+        queue.async { self.stopped = true; self.readyRequest?.cancel(); self.teardown() }
     }
 
     private func title(_ s: String) {

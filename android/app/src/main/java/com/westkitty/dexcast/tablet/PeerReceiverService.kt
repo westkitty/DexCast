@@ -204,6 +204,10 @@ class PeerBootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val a = intent.action
         if (a != Intent.ACTION_BOOT_COMPLETED && a != Intent.ACTION_MY_PACKAGE_REPLACED) return
+        if (DirectReadyService.enabled(context)) {
+            try { context.startForegroundService(Intent(context, DirectReadyService::class.java)) }
+            catch (e: Exception) { Log.w("DexCastDirect", "boot start refused", e) }
+        }
         if (!PeerReceiverService.alwaysReady(context)) return
         try { context.startForegroundService(Intent(context, PeerReceiverService::class.java)) }
         catch (e: Exception) { Log.w("DexPeerRx", "boot start refused", e) }

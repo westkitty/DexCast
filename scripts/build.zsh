@@ -78,6 +78,7 @@ if [ -f "$ROOT/tablet/host/Package.swift" ]; then
   <key>NSBonjourServices</key>
   <array>
     <string>_dexshare._tcp</string>
+    <string>_dexready._tcp</string>
   </array>
 </dict>
 </plist>
@@ -132,6 +133,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <array>
     <string>_dexmirror._tcp</string>
     <string>_dexshare._tcp</string>
+    <string>_dexready._tcp</string>
   </array>
   <key>CFBundleURLTypes</key>
   <array>

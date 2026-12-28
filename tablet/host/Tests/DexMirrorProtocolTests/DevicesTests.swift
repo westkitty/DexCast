@@ -13,6 +13,19 @@ final class DevicesTests: XCTestCase {
     }
     override func tearDown() { try? FileManager.default.removeItem(at: dir) }
 
+    func testDirectRemembersAdvertisedPortWithoutBreakingLegacyRecord() throws {
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let s = DeviceTrustStore(base: base), key = "DexCast SM-X910"
+        let token = String(repeating: "a", count: 64)
+        try ViewerTrustFile.save(TrustedTablet(token: token, host: "10.0.0.1", bonjour: key), at: s.url(for: key))
+        XCTAssertNil(s.load(key)?.port)
+        s.remember(bonjour: key, token: token, host: "10.0.0.2", port: 47118)
+        XCTAssertEqual(s.load(key)?.port, 47118)
+        XCTAssertEqual(s.load(key)?.host, "10.0.0.2")
+        XCTAssertEqual(s.load(key)?.token, token)
+    }
+
     func testReplacedViewerStopsInsteadOfFighting() {
         let r = ShareReplaced.reason(by: "DexCast Webcam Mixer")
         XCTAssertTrue(r.hasPrefix(ShareReplaced.prefix))

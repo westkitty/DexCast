@@ -135,6 +135,45 @@ public enum ViewerPolicy {
     }
 }
 
+/// DexCast Direct: deterministic retry and credential state for a single native viewer session.
+public struct DirectReconnect {
+    public private(set) var failures = 0
+    public private(set) var code: String
+    public private(set) var trust: String
+    public init(code: String, trust: String) {
+        self.trust = trust
+        self.code = trust.isEmpty ? code : ""
+    }
+
+    /// An accepted welcome upgrades this process immediately, not just the next launch.
+    public mutating func accepted(token: String?) {
+        if let token, DeviceToken.isWellFormed(token) {
+            trust = token
+            code = ""
+        }
+    }
+
+    /// Only useful video (not merely a TCP socket) resets recovery backoff.
+    public mutating func receivedFrame() { failures = 0 }
+    public mutating func nextDelay() -> Double {
+        let delays: [Double] = [1, 2, 4, 8, 15, 30]
+        let delay = delays[min(failures, delays.count - 1)]
+        failures = min(failures + 1, delays.count - 1)
+        return delay
+    }
+
+    /// Multiple services of the same model are not interchangeable. Prefer an exact name;
+    /// permit a collision-renamed legacy device only when there is exactly one candidate.
+    public static func serviceIndex(names: [String], wanted: String) -> Int? {
+        if wanted.isEmpty { return names.count == 1 ? 0 : nil }
+        let matching = names.indices.filter {
+            DeviceKey.model(fromBonjour: names[$0]).caseInsensitiveCompare(DeviceKey.model(fromBonjour: wanted)) == .orderedSame
+        }
+        // Legacy model-based trust cannot distinguish two devices of the same model.
+        return matching.count == 1 ? matching[0] : nil
+    }
+}
+
 /// Protocol 1.2 long-lived device token (32 random bytes, lowercase hex).
 public enum DeviceToken {
     public static let hexCount = 64
@@ -204,7 +243,9 @@ public struct TrustedTablet: Equatable, Codable {
     public var bonjour: String?
     public var name: String?
     public var requiresPairing: Bool?
-    public init(token: String, host: String? = nil, bonjour: String? = nil, name: String? = nil, requiresPairing: Bool? = nil) {
+    public var port: UInt16?
+    public init(token: String, host: String? = nil, bonjour: String? = nil, name: String? = nil, requiresPairing: Bool? = nil, port: UInt16? = nil) {
+        self.port = port
         self.token = token; self.host = host; self.bonjour = bonjour; self.name = name
         self.requiresPairing = requiresPairing
     }
@@ -250,7 +291,7 @@ public enum ViewerTrustFile {
         let ip = (host?.isEmpty == false) ? host : current?.host
         let b = (bonjour?.isEmpty == false) ? bonjour : current?.bonjour
         let n = (name?.isEmpty == false) ? name : current?.name
-        try? save(TrustedTablet(token: tok, host: ip, bonjour: b, name: n), at: file)
+        try? save(TrustedTablet(token: tok, host: ip, bonjour: b, name: n, port: current?.port), at: file)
     }
 }
 

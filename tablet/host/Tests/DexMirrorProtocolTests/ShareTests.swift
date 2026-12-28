@@ -9,6 +9,40 @@ final class ShareTests: XCTestCase {
         return try ControlMessage.parse(try d.push(framed).first!)
     }
 
+    func testDirectReconnectUpgradesPairingInSameProcess() {
+        var direct = DirectReconnect(code: "123456", trust: "")
+        XCTAssertEqual(direct.code, "123456")
+        direct.accepted(token: "invalid")
+        XCTAssertEqual(direct.code, "123456")
+        let token = String(repeating: "a", count: 64)
+        direct.accepted(token: token)
+        XCTAssertEqual(direct.trust, token)
+        XCTAssertTrue(direct.code.isEmpty)
+        direct.accepted(token: nil)
+        XCTAssertEqual(direct.trust, token)
+        XCTAssertTrue(direct.code.isEmpty)
+    }
+
+    func testDirectBackoffBoundedAndResetOnlyByFrame() {
+        var direct = DirectReconnect(code: "", trust: String(repeating: "a", count: 64))
+        var delays: [Double] = []
+        for _ in 0..<8 { delays.append(direct.nextDelay()) }
+        XCTAssertEqual(delays, [1, 2, 4, 8, 15, 30, 30, 30])
+        direct.accepted(token: nil)
+        XCTAssertEqual(direct.nextDelay(), 30)
+        direct.receivedFrame()
+        XCTAssertEqual(direct.nextDelay(), 1)
+    }
+
+    func testDirectDiscoveryDoesNotSelectOtherTabletOrAmbiguousModel() {
+        let s9 = "DexCast SM-X910", s6 = "DexCast SM-T860"
+        XCTAssertEqual(DirectReconnect.serviceIndex(names: [s6, s9], wanted: s9), 1)
+        XCTAssertNil(DirectReconnect.serviceIndex(names: [s6], wanted: s9))
+        XCTAssertNil(DirectReconnect.serviceIndex(names: [s9, s9 + " (2)"], wanted: s9))
+        XCTAssertEqual(DirectReconnect.serviceIndex(names: [s9 + " (2)"], wanted: s9), 0)
+        XCTAssertNil(DirectReconnect.serviceIndex(names: [s6, s9], wanted: ""))
+    }
+
     func testInputMessagesRoundTrip() throws {
         let msgs: [ControlMessage] = [
             .pointer(action: .down, x: 0.25, y: 0.75), .pointer(action: .move, x: 0, y: 1),

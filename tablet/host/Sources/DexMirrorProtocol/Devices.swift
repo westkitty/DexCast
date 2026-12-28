@@ -73,13 +73,13 @@ public struct DeviceTrustStore {
         DeviceKey.sameDevice(bonjour: t.bonjour, screenName: t.name)
     }
 
-    public func remember(bonjour: String, token: String? = nil, host: String? = nil, name: String? = nil) {
+    public func remember(bonjour: String, token: String? = nil, host: String? = nil, name: String? = nil, port: UInt16? = nil) {
         guard !bonjour.isEmpty else { return }
         let current = load(bonjour)
         guard let tok = token ?? current?.token, DeviceToken.isWellFormed(tok) else { return }
         let ip = (host?.isEmpty == false) ? host : current?.host
         let n = (name?.isEmpty == false) ? name : current?.name
-        try? ViewerTrustFile.save(TrustedTablet(token: tok, host: ip, bonjour: bonjour, name: n), at: url(for: bonjour))
+        try? ViewerTrustFile.save(TrustedTablet(token: tok, host: ip, bonjour: bonjour, name: n, port: port ?? current?.port), at: url(for: bonjour))
     }
 
     /// Keep the address and suppress migration of the same rejected legacy record.
