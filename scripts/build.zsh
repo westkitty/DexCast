@@ -10,6 +10,8 @@ RES="$APP/Contents/Resources"
 DESKTOP_APP="$HOME/Desktop/DexCast.app"
 
 echo "=== Building DexCast macOS App ==="
+# Match the bundle and Swift package minimum; swiftc otherwise defaults to the build machine OS.
+MACOS_TARGET="$(uname -m)-apple-macosx13.0"
 
 # 1. Clean previous build if any
 rm -rf "$APP"
@@ -17,11 +19,11 @@ mkdir -p "$MACOS" "$RES"
 
 # 2. Compile SwiftUI App & C-bridge
 echo "Compiling Objective-C display helper..."
-clang -c -framework Foundation -framework CoreGraphics "$ROOT/src/dexcast-virtual-display.m" -o "$ROOT/src/dexcast-virtual-display.o"
+clang -target "$MACOS_TARGET" -c -framework Foundation -framework CoreGraphics "$ROOT/src/dexcast-virtual-display.m" -o "$ROOT/src/dexcast-virtual-display.o"
 
 echo "Compiling Swift source..."
 # Confidence.swift is shared with the tablet host (unit tested there on Linux): output truth, readiness, lifecycle.
-xcrun swiftc -parse-as-library "$ROOT"/src/*.swift "$ROOT/tablet/host/Sources/DexMirrorProtocol/Confidence.swift" "$ROOT/tablet/host/Sources/DexMirrorProtocol/Routines.swift" "$ROOT/tablet/host/Sources/DexMirrorProtocol/ReleaseUpdate.swift" "$ROOT/src/dexcast-virtual-display.o" -o "$MACOS/DexCast" -framework SwiftUI -framework AppKit -framework IOKit -framework Carbon -framework ServiceManagement
+xcrun swiftc -target "$MACOS_TARGET" -parse-as-library "$ROOT"/src/*.swift "$ROOT/tablet/host/Sources/DexMirrorProtocol/Confidence.swift" "$ROOT/tablet/host/Sources/DexMirrorProtocol/Routines.swift" "$ROOT/tablet/host/Sources/DexMirrorProtocol/ReleaseUpdate.swift" "$ROOT/src/dexcast-virtual-display.o" -o "$MACOS/DexCast" -framework SwiftUI -framework AppKit -framework IOKit -framework Carbon -framework ServiceManagement
 
 # 2b. Build the low-latency tablet mirror host (optional: failure doesn't affect Fire Stick casting)
 if [ -f "$ROOT/tablet/host/Package.swift" ]; then
