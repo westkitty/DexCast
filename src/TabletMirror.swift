@@ -601,6 +601,25 @@ fileprivate struct TrustedTabletRecord: Codable {
     static func forget(_ key: String) { if !key.isEmpty { try? FileManager.default.removeItem(at: url(key)) } }
 }
 
+/// One share seen on the network. Mirrors ShareKind in DexMirrorProtocol (the app target doesn't link that package).
+fileprivate struct VisibleShare {
+    enum Kind { case screen, camera, unknown }
+    let name: String
+    let kind: Kind
+
+    init?(_ r: NWBrowser.Result) {
+        guard case .service(let name, _, _, _) = r.endpoint else { return nil }
+        self.name = name
+        var said: String?
+        if case .bonjour(let txt) = r.metadata { said = txt["kind"]?.lowercased() }
+        switch said {
+        case "screen": kind = .screen
+        case "camera": kind = .camera
+        default: kind = TabletViewers.namesCamera(name) ? .camera : .unknown
+        }
+    }
+}
+
 /// "Tablet → Mac": runs `dexcast-tablet-host view`, which opens a window showing the tablet's
 /// screen and sends clicks, drags, scrolls and typing back to it.
 final class TabletViewerController: ObservableObject {
@@ -640,7 +659,7 @@ final class TabletViewerController: ObservableObject {
     }
     @Published var tabletVisible = false
     private var browser: NWBrowser?
-    private var visibleNames: [String] = []
+    private var visibleShares: [VisibleShare] = []
     private var suppressedUntilGone = false
 
     init(deviceKey: String) {
@@ -654,13 +673,10 @@ final class TabletViewerController: ObservableObject {
 
     private func startBrowsing() {
         guard browser == nil else { return }
-        let b = NWBrowser(for: .bonjour(type: "_dexshare._tcp", domain: nil), using: .tcp)
+        let b = NWBrowser(for: .bonjourWithTXTRecord(type: "_dexshare._tcp", domain: nil), using: .tcp)
         b.browseResultsChangedHandler = { [weak self] results, _ in
-            let names = results.compactMap { r -> String? in
-                if case .service(let name, _, _, _) = r.endpoint { return name }
-                return nil
-            }
-            DispatchQueue.main.async { self?.visibleNames = names; self?.evaluateAutoConnect() }
+            let shares = results.compactMap(VisibleShare.init)
+            DispatchQueue.main.async { self?.visibleShares = shares; self?.evaluateAutoConnect() }
         }
         b.stateUpdateHandler = { [weak self] st in
             if case .failed = st { DispatchQueue.main.async { self?.browser = nil
@@ -675,13 +691,15 @@ final class TabletViewerController: ObservableObject {
         let trusted = TrustedTabletRecord.load(deviceKey)
         let want: String? = deviceKey
         // v8.3: only THIS device's name counts; another phone/tablet appearing never triggers it.
-        let matching = visibleNames.filter { TabletViewers.model($0) == TabletViewers.model(deviceKey) }
+        // A camera share is the Webcam Mixer's business and never opens this window.
+        let matching = visibleShares.filter { $0.kind != .camera && TabletViewers.model($0.name) == TabletViewers.model(deviceKey) }
         let present = !deviceKey.isEmpty && matching.count == 1
         tabletVisible = present
         if !present { if matching.isEmpty { suppressedUntilGone = false }; return }
-        // Never auto-open while the Webcam Mixer is watching this same device (v8.3: other devices are fine).
+        // The camera and the screen are separate shares, so the Webcam Mixer keeps the camera while this shows the
+        // screen. An older app has one share for both: never auto-open while the mixer is watching that device.
         if autoConnect, let trusted, trusted.requiresPairing != true, process == nil, !suppressedUntilGone,
-           !WebcamMixerController.shared.uses(deviceKey) {   // v8.5: the mixer (Zoom's camera) has it
+           matching[0].kind == .screen || !WebcamMixerController.shared.uses(deviceKey) {
             appendLog("auto-connect: \(want ?? "tablet") is sharing")
             start()
         }
@@ -1085,8 +1103,16 @@ final class TabletViewers: ObservableObject {
     private var visible: [String] = []
     private var browser: NWBrowser?
 
-    /// "DexCast SM-X910 (2)" -> "SM-X910" (mirrors DeviceKey.model(fromBonjour:)).
+    /// "DexCast SM-X910 (2)" or "DexCast SM-X910 camera" -> "SM-X910" (mirrors DeviceKey.model(fromBonjour:)).
     static func model(_ key: String) -> String {
+        let t = withoutClash(key)
+        return namesCamera(key) ? String(t.dropLast(7)).trimmingCharacters(in: .whitespaces) : t
+    }
+
+    /// The camera share of a device is advertised as "DexCast <MODEL> camera".
+    static func namesCamera(_ key: String) -> Bool { withoutClash(key).lowercased().hasSuffix(" camera") }
+
+    private static func withoutClash(_ key: String) -> String {
         var t = key.trimmingCharacters(in: .whitespaces)
         if t.hasPrefix("DexCast ") { t = String(t.dropFirst(8)) }
         if t.hasSuffix(")"), let open = t.range(of: " (", options: .backwards),
@@ -1146,7 +1172,7 @@ final class TabletViewers: ObservableObject {
     func refresh() {
         var seen: [String: String] = [:]   // model -> key
         for r in TrustedTabletRecord.all() { if let b = r.bonjour { seen[Self.model(b)] = b } }
-        for v in visible where seen[Self.model(v)] == nil { seen[Self.model(v)] = v }
+        for v in visible where seen[Self.model(v)] == nil { seen[Self.model(v)] = "DexCast " + Self.model(v) }
         keys = seen.values.sorted { Self.label($0) > Self.label($1) }   // "Tablet …" before "Phone …"
         for key in keys where TrustedTabletRecord.load(key) != nil { _ = controller(key) }   // each paired device auto-connects on its own
         if selected.isEmpty || !keys.contains(where: { Self.model($0) == Self.model(selected) }) { selected = keys.first ?? "" }

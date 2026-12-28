@@ -89,6 +89,7 @@ class ShareServer(
     /** v7 B: the share server's end of a phone<->tablet link. */
     private inner class ServerLink(private val v: Viewer, override val peerFeatures: Set<String>, override val isMac: Boolean = false) : PeerLink {
         override val peerName get() = v.name
+        override val secondary get() = this@ShareServer.cameraControls
         override fun send(o: JSONObject): Boolean = if (viewer !== v) false else try { this@ShareServer.send(v.out, o); true } catch (_: Exception) { false }
         override fun sendFile(name: String, size: Long, open: () -> InputStream): Boolean = viewer === v && this@ShareServer.sendFile(name, size, open)
     }

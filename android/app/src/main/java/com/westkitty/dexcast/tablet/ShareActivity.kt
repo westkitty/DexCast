@@ -143,7 +143,7 @@ class ShareActivity : Activity() {
             isChecked = prefs.getBoolean("overlay", true)
             setOnCheckedChangeListener { _, c ->
                 prefs.edit().putBoolean("overlay", c).apply()
-                if (ShareService.running) startService(Intent(this@ShareActivity, ShareService::class.java).setAction(ShareService.ACTION_OVERLAY))
+                if (ShareService.screen.running) startService(Intent(this@ShareActivity, ShareService::class.java).setAction(ShareService.ACTION_OVERLAY))
             }
         })
         overlayButton = button("Allow the floating toolbar") {
@@ -172,24 +172,24 @@ class ShareActivity : Activity() {
         }
         if (intent.getBooleanExtra(EXTRA_DIRECT_REQUEST, false)) {
             intent.removeExtra(EXTRA_DIRECT_REQUEST)
-            if (!ShareService.running && !capturePending) toggle()
+            if (!ShareService.screen.running && !capturePending) toggle()
         }
         // Coming back from the "Display over other apps" screen: show the toolbar now if it was just allowed.
-        if (ShareService.running) startService(Intent(this, ShareService::class.java).setAction(ShareService.ACTION_OVERLAY))
+        if (ShareService.screen.running) startService(Intent(this, ShareService::class.java).setAction(ShareService.ACTION_OVERLAY))
     }
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
         if (intent.getBooleanExtra(EXTRA_DIRECT_REQUEST, false)) {
             intent.removeExtra(EXTRA_DIRECT_REQUEST)
-            if (!ShareService.running && !capturePending) toggle()
+            if (!ShareService.screen.running && !capturePending) toggle()
         }
     }
 
     override fun onPause() { main.removeCallbacks(tick); super.onPause() }
 
     private fun toggle() {
-        if (ShareService.running) {
+        if (ShareService.screen.running) {
             startService(Intent(this, ShareService::class.java).setAction(ShareService.ACTION_STOP))
             return
         }
@@ -215,7 +215,7 @@ class ShareActivity : Activity() {
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == REQ_NOTIFY && !ShareService.running) askCapture()
+        if (requestCode == REQ_NOTIFY && !ShareService.screen.running) askCapture()
         else if (requestCode == REQ_NOTIFY) capturePending = false   // capture works either way
     }
 
@@ -225,12 +225,12 @@ class ShareActivity : Activity() {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode != REQ_CAPTURE) return
         capturePending = false
-        if (resultCode != RESULT_OK || data == null) { ShareService.status = "Not approved, so nothing is being shared."; refresh(); return }
+        if (resultCode != RESULT_OK || data == null) { ShareService.screen.status = "Not approved, so nothing is being shared."; refresh(); return }
         getSystemService(android.app.NotificationManager::class.java)?.cancel(DirectReadyService.REQUEST_ID)
         startForegroundService(Intent(this, ShareService::class.java)
             .putExtra(ShareService.EXTRA_RESULT_CODE, resultCode)
             .putExtra(ShareService.EXTRA_DATA, data))
-        ShareService.status = "Starting…"
+        ShareService.screen.status = "Starting…"
         refresh()
     }
 
@@ -242,13 +242,13 @@ class ShareActivity : Activity() {
         val t = clip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString() ?: return
         if (t.isNotEmpty() && t != lastSentClip) {
             lastSentClip = t
-            Thread { ShareService.activeServer?.sendControl(Control13.clipboard(t.take(Control13.MAX_CLIPBOARD))) }.start()
+            Thread { ShareService.screen.activeServer?.sendControl(Control13.clipboard(t.take(Control13.MAX_CLIPBOARD))) }.start()
         }
     }
 
     private fun refresh() {
         val on = InputService.enabled
-        val running = ShareService.running
+        val running = ShareService.screen.running
         val paired = ShareService.isPaired(this)
         set(inputText, if (on) "On: the Mac can tap and type here" else "Off: the Mac can watch but not control")
         inputText.setTextColor(if (on) Color.rgb(120, 230, 140) else Color.rgb(255, 190, 90))
@@ -256,23 +256,23 @@ class ShareActivity : Activity() {
         // Keep the sharing setup screen awake while visible; Android still controls other apps' timeout.
         if (running) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        set(statusText, ShareScreen.status(running, ShareService.status))
-        set(startButton, ShareScreen.button(running, ShareService.endedByAndroid))
+        set(statusText, ShareScreen.status(running, ShareService.screen.status))
+        set(startButton, ShareScreen.button(running, ShareService.screen.endedByAndroid))
         startButton.backgroundTintList = android.content.res.ColorStateList.valueOf(
             if (running) Color.rgb(255, 150, 140) else Color.rgb(0, 220, 255))
         show(promptText, !running)
         val code = ShareScreen.showCode(running, paired)
         show(codeHint, code); show(codeText, code)
         if (code) {
-            set(codeText, ShareService.pairCode)
-            codeText.contentDescription = "Pairing code " + ShareService.pairCode.toList().joinToString(" ")
+            set(codeText, ShareService.screen.pairCode)
+            codeText.contentDescription = "Pairing code " + ShareService.screen.pairCode.toList().joinToString(" ")
         }
         show(forgetButton, paired)
         show(recordButton, running)
-        set(recordButton, if (ShareService.recording) "■ Stop recording" else "● Record this screen")
+        set(recordButton, if (ShareService.screen.recording) "■ Stop recording" else "● Record this screen")
         show(overlayButton, !Settings.canDrawOverlays(this))
-        set(extraText, listOf(ShareService.detail, ShareService.viewerStats, ShareService.autoNote, ShareService.audioNote,
-            if (ShareService.muted) "Sound to the Mac: muted" else "", ShareService.overlayNote, ShareService.recordNote, ShareService.lastFile)
+        set(extraText, listOf(ShareService.screen.detail, ShareService.screen.viewerStats, ShareService.screen.autoNote, ShareService.screen.audioNote,
+            if (ShareService.screen.muted) "Sound to the Mac: muted" else "", ShareService.screen.overlayNote, ShareService.screen.recordNote, ShareService.screen.lastFile)
             .filter { it.isNotEmpty() && running }.joinToString("\n"))
         show(extraText, extraText.text.isNotEmpty())
         val address = localAddresses().joinToString(", ")

@@ -209,7 +209,7 @@ final class AndroidCameraSource: MixerSource {
         o.bonjourName = bonjour
         if let t = Self.savedTrust(bonjour) {
             if t.requiresPairing != true { o.trust = t.token }
-            o.host = t.host
+            if let port = t.rememberedPort(camera: true) { o.host = t.host; o.port = port; o.hostRemembered = true }
         }
         if !pairCode.isEmpty { o.pairCode = pairCode }
         o.viewerLabel = viewerLabel

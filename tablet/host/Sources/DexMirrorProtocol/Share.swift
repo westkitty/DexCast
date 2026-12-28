@@ -243,11 +243,20 @@ public struct TrustedTablet: Equatable, Codable {
     public var bonjour: String?
     public var name: String?
     public var requiresPairing: Bool?
+    /// Where the screen share last answered; `cameraPort` is the same for the camera share.
     public var port: UInt16?
-    public init(token: String, host: String? = nil, bonjour: String? = nil, name: String? = nil, requiresPairing: Bool? = nil, port: UInt16? = nil) {
-        self.port = port
+    public var cameraPort: UInt16?
+    public init(token: String, host: String? = nil, bonjour: String? = nil, name: String? = nil, requiresPairing: Bool? = nil, port: UInt16? = nil, cameraPort: UInt16? = nil) {
+        self.port = port; self.cameraPort = cameraPort
         self.token = token; self.host = host; self.bonjour = bonjour; self.name = name
         self.requiresPairing = requiresPairing
+    }
+
+    /// The port to try when the network lookup finds nothing, or nil when it could be the other share's.
+    public func rememberedPort(camera: Bool) -> UInt16? {
+        if camera { return cameraPort }
+        if let port, port > 0 { return port }
+        return cameraPort == ShareDefaults.controlPort ? nil : ShareDefaults.controlPort
     }
 }
 

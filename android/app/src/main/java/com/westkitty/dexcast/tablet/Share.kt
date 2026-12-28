@@ -240,6 +240,9 @@ class DeviceTrust(initial: String? = null) {
         }
     }
 
+    /** Loads saved viewers into an empty list; never replaces ones already here. */
+    @Synchronized fun restore(saved: String?) { if (tokens.isEmpty()) tokens = decode(saved).takeLast(MAX_TOKENS) }
+
     @Synchronized fun forget() { tokens = emptyList() }
     /** v8.3: forget one viewer (the one that sent "revoke"); the others stay paired. Null forgets everyone. */
     @Synchronized fun forget(token: String?) {

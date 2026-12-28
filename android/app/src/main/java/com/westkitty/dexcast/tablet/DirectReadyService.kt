@@ -189,8 +189,8 @@ class DirectReadyService : Service() {
         val nm = getSystemService(NotificationManager::class.java)
         val canNotify = nm.areNotificationsEnabled() &&
             nm.getNotificationChannel(REQUEST_CHANNEL)?.importance != NotificationManager.IMPORTANCE_NONE
-        if (!canNotify || ShareService.running) return
-        main.post { if (!ended && enabled(this) && !ShareService.running) showRequest() }
+        if (!canNotify || ShareService.screen.running) return
+        main.post { if (!ended && enabled(this) && !ShareService.screen.running) showRequest() }
         out.write("OK\n".toByteArray(Charsets.US_ASCII)); out.flush()
     }
 

@@ -18,6 +18,19 @@ class StudioPresentationTest {
         assertEquals("Casting screen to Air", StudioPresentation.casting(true, false, false, "Air"))
     }
 
+    @Test fun screenAndCameraHaveTheirOwnStopWords() {
+        assertEquals("Stop casting", StudioPresentation.stopShareLabel(false))
+        assertEquals("Stop camera", StudioPresentation.stopShareLabel(true))
+        assertEquals("Your screen is being shared too.", StudioPresentation.SCREEN_SHARED_TOO)
+    }
+
+    @Test fun castingABusyShareSaysItMoves() {
+        assertEquals("Your camera is showing on Air. Casting it moves it to Tab.", StudioPresentation.movesFrom(true, " Air ", "Tab"))
+        assertEquals("Your screen is showing on Air. Casting it moves it to Tab.", StudioPresentation.movesFrom(false, "Air", "Tab"))
+        assertNull(StudioPresentation.movesFrom(true, null, "Tab"))
+        assertNull(StudioPresentation.movesFrom(false, "  ", "Tab"))
+    }
+
     @Test fun viewingDoesNotConflatePairingOrReconnectWithAFeed() {
         assertEquals("Pairing with Air", StudioPresentation.viewing(StudioPresentation.Watch.PAIRING, "Air"))
         assertEquals("Reconnecting to Air", StudioPresentation.viewing(StudioPresentation.Watch.RECONNECTING, "Air"))

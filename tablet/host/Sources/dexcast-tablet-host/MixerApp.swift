@@ -1365,7 +1365,7 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
                     items[idx].fix = "Close other apps using this camera, check it is connected, then reconnect it"
                 } else if id.hasPrefix("android:") && status == "connected" {
                     items[idx].detail = "Device connected, but no current camera frames"
-                    items[idx].fix = "Open DexCast Camera on this device; check its camera permission, then reconnect"
+                    items[idx].fix = "On this device, open DexCast → Use as a webcam; check its camera permission, then reconnect"
                 }
             }
         }
@@ -2188,7 +2188,7 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         let menu = NSMenu()
         let names = discovered.sorted()
         if names.isEmpty {
-            let i = NSMenuItem(title: "No camera found. On the phone/tablet: DexCast → Camera → Start.", action: nil, keyEquivalent: "")
+            let i = NSMenuItem(title: "No camera found. On the phone or tablet: DexCast → Use as a webcam → Start.", action: nil, keyEquivalent: "")
             i.isEnabled = false
             menu.addItem(i)
         }
@@ -2588,16 +2588,23 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     // MARK: Android cameras
 
     private func browseAndroid() {
-        let b = NWBrowser(for: .bonjour(type: ShareDefaults.serviceType, domain: nil), using: .tcp)
+        let b = NWBrowser(for: .bonjourWithTXTRecord(type: ShareDefaults.serviceType, domain: nil), using: .tcp)
         b.browseResultsChangedHandler = { [weak self] results, _ in
+            // Cameras, and shares from older apps that don't say what they are. Never a device's screen.
             let names = results.compactMap { r -> String? in
-                if case .service(let name, _, _, _) = r.endpoint { return name }
+                if case .service(let name, _, _, _) = r.endpoint, r.shareKind != .screen { return name }
                 return nil
             }
-            DispatchQueue.main.async { self?.devicesSeen(Set(names)) }
+            DispatchQueue.main.async { self?.devicesSeen(Set(names.map { self?.knownName($0) ?? $0 })) }
         }
         b.start(queue: .main)
         browser = b
+    }
+
+    /// The name this device is saved under, so its tile and pairing are found whichever way it is advertised.
+    private func knownName(_ bonjour: String) -> String {
+        let model = DeviceKey.model(fromBonjour: bonjour)
+        return savedAndroid().first { DeviceKey.model(fromBonjour: $0) == model } ?? DeviceKey.canonical(bonjour)
     }
 
     /// A device that left the network and came back is sharing anew: reconnect its tile if it had stopped.
@@ -2618,7 +2625,7 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         let menu = NSMenu()
         let names = discovered.sorted()
         if names.isEmpty {
-            let i = NSMenuItem(title: "No camera found. On the phone/tablet: DexCast → Camera → Start.", action: nil, keyEquivalent: "")
+            let i = NSMenuItem(title: "No camera found. On the phone or tablet: DexCast → Use as a webcam → Start.", action: nil, keyEquivalent: "")
             i.isEnabled = false
             menu.addItem(i)
         }

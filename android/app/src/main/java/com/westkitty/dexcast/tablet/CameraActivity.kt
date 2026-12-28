@@ -35,7 +35,7 @@ class CameraActivity : Activity() {
     override fun onUserInteraction() {
         super.onUserInteraction()
         lastTouch = android.os.SystemClock.uptimeMillis()
-        applyPower(ShareService.running && ShareService.cameraOn)
+        applyPower(ShareService.cam.running && ShareService.cam.cameraOn)
     }
 
     /** Q41: only this window's brightness and keep-on flag; restored when the window goes away. */
@@ -62,15 +62,15 @@ class CameraActivity : Activity() {
     }
 
     private fun render() {
-        val camOn = ShareService.running && ShareService.cameraOn
+        val camOn = ShareService.cam.running && ShareService.cam.cameraOn
         // Keep the screen on while the camera streams from this screen (some phones pause the camera when asleep).
         applyPower(camOn)
         // v8.9: rebuild only when something shown changes. Rebuilding every second reset TalkBack focus and could
         // swallow a tap that landed between two rebuilds.
-        val key = listOf(camOn, ShareService.running, ShareService.cameraLive, ShareService.cameraFacing,
-            ShareService.peerViewer, ShareService.viewerName, ShareService.status, ShareService.detail,
-            ShareService.pairCode, note, prefs.getBoolean("keepAwake", true), prefs.getBoolean("dim", false),
-            prefs.getBoolean(MicPlan.PREF, false), ShareService.micLive, ShareService.muted, ShareService.micNote,
+        val key = listOf(camOn, ShareService.cam.running, ShareService.screen.running, ShareService.cam.cameraLive, ShareService.cam.cameraFacing,
+            ShareService.cam.peerViewer, ShareService.cam.viewerName, ShareService.cam.status, ShareService.cam.detail,
+            ShareService.cam.pairCode, note, prefs.getBoolean("keepAwake", true), prefs.getBoolean("dim", false),
+            prefs.getBoolean(MicPlan.PREF, false), ShareService.cam.micLive, ShareService.cam.muted, ShareService.cam.micNote,
             cameraAllowed(), checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED).joinToString("\u0001")
         if (key == lastKey) return
         lastKey = key
@@ -78,12 +78,9 @@ class CameraActivity : Activity() {
         form.addView(ui.title("Use as a webcam").apply { isAccessibilityHeading = true })
         when {
             camOn -> renderOn()
-            ShareService.running -> {
-                form.addView(ui.label("This screen is being shared right now. Stop that first to use the camera.", 22f, BigUi.NOTE))
-                form.addView(ui.bigButton(StudioPresentation.STOP_CASTING, BigUi.DANGER) { stopShare() }, ui.full())
-            }
             else -> renderOff()
         }
+        if (ShareService.screen.running) form.addView(ui.label(StudioPresentation.SCREEN_SHARED_TOO, 20f, BigUi.SOFT))
         if (note.isNotEmpty()) form.addView(ui.label(note, 20f, BigUi.NOTE))
     }
 
@@ -91,7 +88,7 @@ class CameraActivity : Activity() {
         form.addView(ui.label("Use this device's camera as a webcam.\n" +
             "• Mac: open DexCast → Webcam → Open Webcam Mixer, then Add Android camera.\n" +
             "• Other phone/tablet: use Phone ↔ Tablet → \"Cast my camera\" instead.", 20f, BigUi.SOFT))
-        val st = ShareService.status
+        val st = ShareService.cam.status
         if (st.startsWith("Couldn't") || st.contains("camera", ignoreCase = true) && st != "Stopped")
             form.addView(ui.label(st, 20f, BigUi.NOTE))
         if (!cameraAllowed()) {
@@ -106,31 +103,31 @@ class CameraActivity : Activity() {
 
     private fun renderOn() {
         // The indicator: big, red, impossible to miss.
-        val which = CameraPlan.label(ShareService.cameraFacing.ifEmpty { CameraPlan.BACK })
-        if (ShareService.cameraLive)
+        val which = CameraPlan.label(ShareService.cam.cameraFacing.ifEmpty { CameraPlan.BACK })
+        if (ShareService.cam.cameraLive)
             form.addView(ui.label("● CAMERA ON — $which", 30f, BigUi.LIVE).apply { typeface = Typeface.DEFAULT_BOLD })
         else
             form.addView(ui.label("○ Camera ready (off) — $which", 30f, BigUi.SOFT).apply { typeface = Typeface.DEFAULT_BOLD })
-        val who = ShareService.peerViewer ?: ShareService.viewerName
-        form.addView(ui.label(if (who != null) "Streaming to $who" else ShareService.status, 22f, if (who != null) BigUi.GOOD else BigUi.SOFT))
-        if (ShareService.detail.isNotEmpty()) form.addView(ui.label(ShareService.detail, 18f, BigUi.SOFT))
-        if (who == null && ShareService.pairCode.isNotEmpty()) {
+        val who = ShareService.cam.peerViewer ?: ShareService.cam.viewerName
+        form.addView(ui.label(if (who != null) "Streaming to $who" else ShareService.cam.status, 22f, if (who != null) BigUi.GOOD else BigUi.SOFT))
+        if (ShareService.cam.detail.isNotEmpty()) form.addView(ui.label(ShareService.cam.detail, 18f, BigUi.SOFT))
+        if (who == null && ShareService.cam.pairCode.isNotEmpty()) {
             form.addView(ui.label("First time on the Mac? Type this code in the Webcam Mixer:", 20f, BigUi.SOFT))
-            form.addView(ui.label(ShareService.pairCode, 64f, BigUi.CODE_COLOR).apply { typeface = Typeface.MONOSPACE })
+            form.addView(ui.label(ShareService.cam.pairCode, 64f, BigUi.CODE_COLOR).apply { typeface = Typeface.MONOSPACE })
         }
         form.addView(ui.bigButton(StudioPresentation.STOP_CAMERA, BigUi.DANGER) { stopShare() }, ui.full())
         form.addView(ui.smallButton("Flip camera (front ↔ back)") {
-            startService(Intent(this, ShareService::class.java).setAction(ShareService.ACTION_FLIP_CAMERA))
+            startService(Intent(this, CameraShareService::class.java).setAction(ShareService.ACTION_FLIP_CAMERA))
             main.postDelayed({ render() }, 500)
         }, ui.full())
         val micOn = prefs.getBoolean(MicPlan.PREF, false)
         val micPerm = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-        form.addView(ui.label(MicPlan.label(micOn, micPerm, ShareService.micLive, ShareService.muted, who), 22f,
-            if (ShareService.micLive && !ShareService.muted) Color.rgb(255, 90, 90) else BigUi.SOFT))
-        if (ShareService.micNote.isNotEmpty()) form.addView(ui.label(ShareService.micNote, 18f, BigUi.SOFT))
+        form.addView(ui.label(MicPlan.label(micOn, micPerm, ShareService.cam.micLive, ShareService.cam.muted, who), 22f,
+            if (ShareService.cam.micLive && !ShareService.cam.muted) Color.rgb(255, 90, 90) else BigUi.SOFT))
+        if (ShareService.cam.micNote.isNotEmpty()) form.addView(ui.label(ShareService.cam.micNote, 18f, BigUi.SOFT))
         form.addView(ui.smallButton(if (micOn) "Send microphone to the Mac: On" else "Send microphone to the Mac: Off") { toggleMic(!micOn) }, ui.full())
-        if (ShareService.micLive) form.addView(ui.smallButton(if (ShareService.muted) "Unmute microphone" else "Mute microphone") {
-            startService(Intent(this, ShareService::class.java).setAction(ShareService.ACTION_MUTE)); main.postDelayed({ render() }, 300)
+        if (ShareService.cam.micLive) form.addView(ui.smallButton(if (ShareService.cam.muted) "Unmute microphone" else "Mute microphone") {
+            startService(Intent(this, CameraShareService::class.java).setAction(ShareService.ACTION_MUTE)); main.postDelayed({ render() }, 300)
         }, ui.full())
         val keep = prefs.getBoolean("keepAwake", true)
         val dim = prefs.getBoolean("dim", false)
@@ -155,12 +152,12 @@ class CameraActivity : Activity() {
         micChanged()
     }
     private fun micChanged() {
-        if (ShareService.running) startService(Intent(this, ShareService::class.java).setAction(ShareService.ACTION_MIC))
+        if (ShareService.cam.running) startService(Intent(this, CameraShareService::class.java).setAction(ShareService.ACTION_MIC))
         main.postDelayed({ render() }, 400)
     }
 
     private fun stopShare() {
-        startService(Intent(this, ShareService::class.java).setAction(ShareService.ACTION_STOP))
+        startService(Intent(this, CameraShareService::class.java).setAction(ShareService.ACTION_STOP))
         main.postDelayed({ render() }, 400)
     }
 
@@ -222,7 +219,7 @@ class CameraActivity : Activity() {
         private const val REQ_CAMERA_ONLY = 83
         /** Starts the camera share (from an activity in the foreground, as Android requires for camera services). */
         fun launch(a: Activity, facing: String, forPeer: Boolean) {
-            a.startForegroundService(Intent(a, ShareService::class.java)
+            a.startForegroundService(Intent(a, CameraShareService::class.java)
                 .putExtra(ShareService.EXTRA_SOURCE, ShareService.SOURCE_CAMERA)
                 .putExtra(ShareService.EXTRA_FACING, facing)
                 .putExtra(ShareService.EXTRA_FOR_PEER, forPeer))

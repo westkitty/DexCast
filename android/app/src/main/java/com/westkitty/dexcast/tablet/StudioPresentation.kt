@@ -44,8 +44,17 @@ internal object StudioPresentation {
     const val STOP_CASTING = "Stop casting"
     const val STOP_VIEWING = "Stop viewing"
     const val STOP_CAMERA = "Stop camera"
+    /** Camera screen: the screen share is separate and keeps going. */
+    const val SCREEN_SHARED_TOO = "Your screen is being shared too."
     const val SEND_CLIPBOARD = "Send clipboard"
     const val RECORD = "Record"
+
+    /** Phone and tablet: one share has one viewer, so say when casting it here takes it from another one. */
+    fun movesFrom(camera: Boolean, viewer: String?, target: String): String? {
+        val name = viewer?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val what = if (camera) "camera" else "screen"
+        return "Your $what is showing on $name. Casting it moves it to $target."
+    }
 
     /** The home card's stop button: the same words as the Camera screen and its notification. */
     fun stopShareLabel(camera: Boolean): String = if (camera) STOP_CAMERA else STOP_CASTING

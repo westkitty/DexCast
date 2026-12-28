@@ -21,7 +21,7 @@ class SendToMacActivity : Activity() {
             Intent.ACTION_SEND_MULTIPLE -> intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)?.let { uris += it }
         }
         val text = intent?.getStringExtra(Intent.EXTRA_TEXT)
-        val srv = ShareService.activeServer
+        val srv = ShareService.screen.activeServer
         if (srv == null || !srv.viewerConnected) {
             Toast.makeText(this, "Open View Tablet on the Mac first (and Start sharing here)", Toast.LENGTH_LONG).show()
             finish(); return
@@ -51,7 +51,7 @@ class SendToMacActivity : Activity() {
                     cr.openInputStream(u)?.use { s -> var n = 0L; val b = ByteArray(65536); while (true) { val k = s.read(b); if (k < 0) break; n += k }; n } ?: -1L
                 } catch (_: Exception) { -1L }
                 val ok = size >= 0 && srv.sendFile(name, size) { cr.openInputStream(u) ?: error("can't read $name") }
-                if (!ok) ShareService.lastFile = "Couldn't send $name"
+                if (!ok) ShareService.screen.lastFile = "Couldn't send $name"
             }
         }.start()
         finish()

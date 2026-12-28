@@ -292,6 +292,8 @@ interface PeerLink {
     val peerFeatures: Set<String>
     /** The Mac viewer (not a phone/tablet): it has no echo-free clipboard sync, so only deliberate sends reach it. */
     val isMac: Boolean get() = false
+    /** Someone watching this device's camera. Gives way to a link that shows a screen (see PeerBus). */
+    val secondary: Boolean get() = false
     /** Queue or write one control message. False when the link is gone. Call off the main thread. */
     fun send(o: JSONObject): Boolean
     /** Blocking file send (1.3 framing). Call off the main thread. */
@@ -313,10 +315,26 @@ object PeerBus {
     @Volatile var link: PeerLink? = null; private set
     @Volatile var handler: Handler? = null
 
-    fun attach(l: PeerLink) { link = l; handler?.onAttached(l) }
+    /** A camera viewer's link, waiting while a screen viewer's (or a watched device's) is in use. */
+    private var standby: PeerLink? = null
+
+    fun attach(l: PeerLink) {
+        synchronized(this) {
+            val current = link
+            if (l.secondary && current != null && !current.secondary) { standby = l; return }
+            if (!l.secondary && current?.secondary == true) standby = current
+            link = l
+        }
+        handler?.onAttached(l)
+    }
     fun detach(l: PeerLink) {
-        synchronized(this) { if (link !== l) return; link = null }
+        val next = synchronized(this) {
+            if (standby === l) standby = null
+            if (link !== l) return
+            standby.also { link = it; standby = null }
+        }
         handler?.onDetached(l)
+        if (next != null) handler?.onAttached(next)
     }
     fun incoming(o: JSONObject, from: PeerLink): Boolean = handler?.onMessage(o, from) ?: false
     fun send(o: JSONObject): Boolean = link?.send(o) ?: false

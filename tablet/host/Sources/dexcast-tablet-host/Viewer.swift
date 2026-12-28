@@ -19,6 +19,8 @@ struct ViewerOptions {
     var cameraControls = false
     var host: String?
     var port: UInt16 = ShareDefaults.controlPort
+    /// The address came from the last connection, not from the person: only tried after looking on the network.
+    var hostRemembered = false
     var pairCode = ""
     var trust = ""
     var bonjourName = ""
@@ -81,7 +83,10 @@ struct ViewerOptions {
             if let saved = saved, DeviceToken.isWellFormed(saved.token) {
                 if saved.requiresPairing != true { o.trust = saved.token }
                 if o.host == nil, let h = saved.host, !h.isEmpty { o.host = h }
-                if o.host == saved.host, let port = saved.port, port > 0 { o.port = port }
+                if o.host != nil, o.host == saved.host, o.port == ShareDefaults.controlPort {
+                    o.port = saved.rememberedPort(camera: false) ?? 0
+                    o.hostRemembered = true
+                }
                 if o.bonjourName.isEmpty { o.bonjourName = saved.bonjour ?? "" }
             }
         }
@@ -98,6 +103,15 @@ func describeHost(_ h: NWEndpoint.Host) -> String {
     case .ipv4(let a): return "\(a)"
     case .ipv6(let a): return "\(a)"
     @unknown default: return "\(h)"
+    }
+}
+
+extension NWBrowser.Result {
+    /// Screen or camera, from a `bonjourWithTXTRecord` search.
+    var shareKind: ShareKind {
+        guard case .service(let name, _, _, _) = endpoint else { return .unknown }
+        if case .bonjour(let txt) = metadata { return .of(bonjour: name, txt: txt["kind"]) }
+        return .of(bonjour: name, txt: nil)
     }
 }
 
@@ -239,6 +253,10 @@ final class ViewerSession {
     private var isCachedAttempt = false
     private var explicitFirstAttempt = false
     private var ambiguousDiscovery = false
+    /// The device answers on this network but shares only the other kind (screen or camera).
+    private var onlyOtherKind = false
+    private var shares: [(name: String, kind: ShareKind, endpoint: NWEndpoint)] = []
+    private var settling = false
     private var readyRequest: DirectReadyRequest?
     private var lastReadyRequest = Date.distantPast
     private var generation = 0
@@ -260,7 +278,7 @@ final class ViewerSession {
             let port = p ?? opts.port
             if port > 0 {
                 hostTarget = (h, port); lastKnownIP = h; lastKnownPort = port
-                explicitFirstAttempt = opts.trust.isEmpty && !opts.pairCode.isEmpty
+                explicitFirstAttempt = opts.trust.isEmpty && !opts.pairCode.isEmpty && !opts.hostRemembered
             }
         case .ownAddress(let a):
             Status.emit(["event": "error", "message": "\(a) is this Mac's own address. Leave the Tablet IP blank (DexCast finds the tablet itself) or type the address shown on the tablet."])
@@ -283,6 +301,7 @@ final class ViewerSession {
         generation += 1
         isCachedAttempt = false
         ambiguousDiscovery = false
+        onlyOtherKind = false
         if explicitFirstAttempt, let t = hostTarget {
             explicitFirstAttempt = false
             connect(to: .hostPort(host: NWEndpoint.Host(t.host), port: NWEndpoint.Port(rawValue: t.port)!))
@@ -293,39 +312,30 @@ final class ViewerSession {
     }
 
     private func fallback() -> Bool {
-        guard !ambiguousDiscovery, !direct.trust.isEmpty, let ip = lastKnownIP, let port = lastKnownPort,
+        // A device seen sharing only the other kind has nothing for us; its old port may now belong to that share.
+        guard !ambiguousDiscovery, !onlyOtherKind,
+              !direct.trust.isEmpty || (opts.hostRemembered && !direct.code.isEmpty), let ip = lastKnownIP, let port = lastKnownPort,
               port > 0, rejectedFallback != "\(ip):\(port)" else { return false }
-        isCachedAttempt = true
+        isCachedAttempt = !direct.trust.isEmpty   // with a typed code, a refusal must reach the person
         Status.emit(["event": "viewer-fallback", "host": ip, "reason": "trying the last authenticated address"])
         connect(to: .hostPort(host: NWEndpoint.Host(ip), port: NWEndpoint.Port(rawValue: port)!))
         return true
     }
 
     private func browse() {
-        title("looking for the tablet on this Wi-Fi…")
+        title(opts.cameraControls ? "looking for its camera on this Wi-Fi…" : "looking for the tablet on this Wi-Fi…")
         Status.emit(["event": "viewer-browsing"])
-        let b = NWBrowser(for: .bonjour(type: ShareDefaults.serviceType, domain: nil), using: .tcp)
+        let b = NWBrowser(for: .bonjourWithTXTRecord(type: ShareDefaults.serviceType, domain: nil), using: .tcp)
         browser = b
         let gen = generation
+        shares = []; settling = false
         b.browseResultsChangedHandler = { [weak self] results, _ in
             guard let self = self, gen == self.generation, self.control == nil else { return }
-            let want = self.opts.bonjourName
-            let candidates = results.compactMap { r -> (String, NWBrowser.Result)? in
-                if case .service(let name, _, _, _) = r.endpoint { return (name, r) }
-                return nil
+            self.shares = results.compactMap { r in
+                guard case .service(let name, _, _, _) = r.endpoint else { return nil }
+                return (name, r.shareKind, r.endpoint)
             }
-            self.ambiguousDiscovery = candidates.filter {
-                want.isEmpty || DeviceKey.model(fromBonjour: $0.0).caseInsensitiveCompare(DeviceKey.model(fromBonjour: want)) == .orderedSame
-            }.count > 1
-            guard let index = DirectReconnect.serviceIndex(names: candidates.map { $0.0 }, wanted: want) else { return }
-            let r = candidates[index].1
-            self.browser?.cancel(); self.browser = nil
-            if case .service(let name, _, _, _) = r.endpoint {
-                self.tabletName = name
-                self.deviceKey = name
-                Status.emit(["event": "viewer-resolved", "bonjour": name])
-            }
-            self.connect(to: r.endpoint)
+            self.chooseShare(settled: false)
         }
         b.start(queue: queue)
         queue.asyncAfter(deadline: .now() + 8) { [weak self] in
@@ -333,14 +343,48 @@ final class ViewerSession {
             self.browser?.cancel(); self.browser = nil
             self.requestScreenSharingIfReady()
             if !self.fallback() {
-                let message = self.ambiguousDiscovery
-                    ? "More than one matching device is sharing. Stop sharing on the other one before proceeding."
-                    : "Waiting for the tablet. On it, open DexCast → Share this screen → Start sharing (Entire screen). No Wireless debugging needed."
+                let message = self.waitingMessage()
                 self.title(message)
                 Status.emit(["event": "viewer-waiting", "message": message])
                 self.scheduleRetry()
             }
         }
+    }
+
+    private func chooseShare(settled: Bool) {
+        guard browser != nil, control == nil else { return }
+        let choice = ShareChoice.pick(shares.map { ($0.name, $0.kind) }, wanted: opts.bonjourName, camera: opts.cameraControls)
+        ambiguousDiscovery = choice == .ambiguous
+        onlyOtherKind = choice == .otherKind
+        let index: Int
+        switch choice {
+        case .take(let i): index = i
+        case .settle(let i) where settled: index = i
+        case .settle:
+            guard !settling else { return }
+            settling = true
+            let gen = generation
+            queue.asyncAfter(deadline: .now() + 1) { [weak self] in
+                guard let self, gen == self.generation else { return }
+                self.settling = false
+                self.chooseShare(settled: true)
+            }
+            return
+        default: return
+        }
+        browser?.cancel(); browser = nil
+        let share = shares[index]
+        tabletName = DeviceKey.model(fromBonjour: share.name)
+        deviceKey = DeviceKey.canonical(share.name)
+        Status.emit(["event": "viewer-resolved", "bonjour": share.name])
+        connect(to: share.endpoint)
+    }
+
+    private func waitingMessage() -> String {
+        if ambiguousDiscovery { return "More than one matching device is sharing. Stop sharing on the other one before proceeding." }
+        if opts.cameraControls { return "Waiting for its camera. On it, open DexCast → Use as a webcam → Start." }
+        if onlyOtherKind { return "It is sharing only its camera. To see its screen too, open DexCast on it → Share this screen → Start sharing." }
+        return "Waiting for the tablet. On it, open DexCast → Share this screen → Start sharing (Entire screen). No Wireless debugging needed."
     }
 
     private func requestScreenSharingIfReady() {
@@ -482,6 +526,13 @@ final class ViewerSession {
                 let name = d.name
                 DispatchQueue.main.async { self.onVideoSize?(size); self.onRemoteName?(name) }
             }
+            // A remembered address may have been handed to the device's other share since. Don't settle on that one.
+            let isCamera = DeviceKey.namesCamera(tabletName)
+            if isCachedAttempt, isCamera != opts.cameraControls {
+                rejectCachedEndpoint()
+                lost("old address is now the device's other share")
+                return
+            }
             // v8.3: whose pairing is this? The device's own name decides, not the address we dialed.
             if !opts.bonjourName.isEmpty, !DeviceKey.sameDevice(bonjour: opts.bonjourName, screenName: tabletName) {
                 if isCachedAttempt {
@@ -496,7 +547,7 @@ final class ViewerSession {
             }
             let key: String = {
                 if let k = deviceKey, DeviceKey.sameDevice(bonjour: k, screenName: tabletName) { return k }
-                if !opts.bonjourName.isEmpty { return opts.bonjourName }
+                if !opts.bonjourName.isEmpty { return DeviceKey.canonical(opts.bonjourName) }
                 return DeviceKey.bonjour(forScreenName: tabletName)
             }()
             deviceKey = key
@@ -516,7 +567,8 @@ final class ViewerSession {
                 Status.emit(["event": "viewer-resolved", "host": lastKnownIP ?? ""])
             }
             if DeviceToken.isWellFormed(direct.trust) {
-                store.remember(bonjour: key, token: direct.trust, host: lastKnownIP, name: tabletName, port: lastKnownPort)
+                store.remember(bonjour: key, token: direct.trust, host: lastKnownIP, name: DeviceKey.model(fromScreenName: tabletName),
+                               port: lastKnownPort, camera: isCamera)
                 Status.emit(["event": "viewer-trusted", "name": tabletName, "bonjour": key, "host": lastKnownIP ?? ""])
             }
             tabletFeatures = w.features ?? []

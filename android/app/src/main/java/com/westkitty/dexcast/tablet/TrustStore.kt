@@ -38,7 +38,24 @@ class TrustStore(private val prefsName: String = PREFS) {
             .edit().putString(KEY, wrapped).apply()
     }
 
-    fun forget(context: Context) {
+    /**
+     * The one list of paired viewers in use for this store. The screen and camera shares accept viewers
+     * against the same list, so pairing or forgetting through one always counts for the other.
+     */
+    fun live(context: Context): DeviceTrust = synchronized(live) {
+        val t = live.getOrPut(prefsName) { DeviceTrust() }
+        if (t.stored == null) t.restore(load(context))
+        t
+    }
+
+    /** Persists [live] as it is now; an empty list clears the store. */
+    fun saveLive(context: Context) = synchronized(live) {
+        val now = live[prefsName]?.stored
+        if (now != null) save(context, now) else forget(context)
+    }
+
+    fun forget(context: Context): Unit = synchronized(live) {
+        live[prefsName]?.forget()
         cached = null
         context.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
             .edit().remove(KEY).apply()
@@ -51,6 +68,7 @@ class TrustStore(private val prefsName: String = PREFS) {
         @Volatile var installed: String? = null   // process-wide cache / test seam
         /** v6: the share server's pairing for Android receivers (Phone and tablet). */
         const val PEER_PREFS = "dexcast_trust_peer"
+        private val live = HashMap<String, DeviceTrust>()
         private val others = java.util.concurrent.ConcurrentHashMap<String, String>()
 
         private fun secretKey(): SecretKey {
