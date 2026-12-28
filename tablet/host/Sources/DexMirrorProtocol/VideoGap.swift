@@ -2,7 +2,7 @@ import Foundation
 
 /// Tells a still screen from a broken stream.
 ///
-/// Android stops sending pictures about a second after a screen goes still, so silence alone is not a fault.
+/// Some Android devices may stop sending pictures while a screen is still, so silence alone is not a fault.
 /// A sender with the "still-refresh" feature redraws when asked; if it stays silent after that, the video is broken.
 public struct VideoGap {
     public static let feature = "still-refresh"

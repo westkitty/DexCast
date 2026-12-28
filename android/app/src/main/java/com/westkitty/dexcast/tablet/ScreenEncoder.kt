@@ -71,8 +71,8 @@ class ScreenEncoder(
                     setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
                     setInteger(MediaFormat.KEY_FRAME_RATE, fps)
                     setFloat(MediaFormat.KEY_I_FRAME_INTERVAL, 2f)
-                    // Repeat when the screen goes still so a lost frame heals quickly. Android stops after
-                    // 10 repeats (about a second); refreshIfStill() covers a screen that stays still.
+                    // Repeat when the screen goes still so a lost frame heals quickly. Some devices may
+                    // stop repeating after a while; refreshIfStill() covers those.
                     setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L)
                     if (caps.encoderCapabilities.isBitrateModeSupported(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)) {
                         setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
