@@ -152,7 +152,7 @@ private final class DirectReadyRequest {
                     let nonce = String(decoding: data.dropLast(), as: UTF8.self)
                     guard DeviceToken.isWellFormed(nonce) else { self.finish(false); return }
                     let key = SymmetricKey(data: Data(self.trust.utf8))
-                    let mac = HMAC<SHA256>.authenticationCode(for: Data(("DexCast.DirectReady.v1:" + nonce).utf8), using: key)
+                    let mac = CryptoKit.HMAC<CryptoKit.SHA256>.authenticationCode(for: Data(("DexCast.DirectReady.v1:" + nonce).utf8), using: key)
                     let response = mac.map { String(format: "%02x", $0) }.joined() + "\n"
                     c.send(content: Data(response.utf8), completion: .contentProcessed { [weak self, weak c] err in
                         guard let self, let c, !self.finished, err == nil else { self?.finish(false); return }
