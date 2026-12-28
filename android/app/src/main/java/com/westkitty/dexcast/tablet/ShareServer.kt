@@ -74,6 +74,8 @@ class ShareServer(
     @Volatile var height = 1848
     @Volatile var screenName = "Galaxy Tab"
     @Volatile var cameraControls = false
+    /** This share can redraw a still screen on request, so a viewer may treat a lasting gap as a fault. */
+    @Volatile var stillRefresh = false
 
     private class Viewer(val socket: Socket, val out: OutputStream, val token: Long, val name: String, val isPeer: Boolean = false, val cameraControls: Boolean = false) {
         @Volatile var videoTarget: SocketAddress? = null
@@ -374,7 +376,7 @@ class ShareServer(
                                         isPeer -> ProtoB.PEER_FEATURES
                                         canControlCamera -> listOf(CameraControl.FEATURE)
                                         else -> emptyList()
-                                    } + macLink.toList()
+                                    } + (if (stillRefresh) listOf(ShareControl.STILL_REFRESH) else emptyList()) + macLink.toList()
                                     send(out, ShareControl.welcome(v.token, boundUdpPort, codec, fps, screenName, width, height, r.token, supported))
                                     // The viewer rides the peer bus so "Send clipboard", files and (when negotiated) notifications reach it.
                                     // A Mac link only carries what the Mac asked for; its clipboard and files keep their own 1.3 paths below.

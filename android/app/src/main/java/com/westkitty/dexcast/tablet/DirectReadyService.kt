@@ -205,7 +205,7 @@ class DirectReadyService : Service() {
         lastPrompt = now
         val nm = getSystemService(NotificationManager::class.java)
         val note = Notification.Builder(this, REQUEST_CHANNEL).setSmallIcon(android.R.drawable.ic_menu_view)
-            .setContentTitle("Your Mac is ready to view this tablet")
+            .setContentTitle("Your Mac wants to view this ${DeviceWord.of(this)}")
             .setContentText("Tap to approve sharing your entire screen")
             .setContentIntent(openShare(true)).setAutoCancel(true).setTimeoutAfter(120_000L).build()
         try { nm.notify(REQUEST_ID, note) } catch (_: Exception) {}

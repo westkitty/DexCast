@@ -82,14 +82,18 @@ class ShareService : Service() {
     }
 
     /** v7.2: ends a phone/tablet cast that nobody is watching any more (see CastLifecycle). */
-    private val autoStop = Runnable { status = "Stopped: nobody was watching"; stopSelf() }
+    private val autoStop = Runnable { end("Stopped: nobody was watching.") }
+
+    /** Why this share is ending, kept so onDestroy can't replace it with a bare "Stopped". */
+    private var endReason: String? = null
+    private fun end(why: String) { endReason = why; status = why; stopSelf() }
 
     private fun applyCast(a: CastLifecycle.Action) = main.post {
         when (a) {
             CastLifecycle.Action.None -> {}
             CastLifecycle.Action.CancelPendingStop -> main.removeCallbacks(autoStop)
             is CastLifecycle.Action.StopAfter -> { main.removeCallbacks(autoStop); main.postDelayed(autoStop, a.ms) }
-            CastLifecycle.Action.StopNow -> { main.removeCallbacks(autoStop); status = "Stopped by the other device"; stopSelf() }
+            CastLifecycle.Action.StopNow -> { main.removeCallbacks(autoStop); end("Stopped by the other device.") }
         }
     }
 
@@ -142,8 +146,10 @@ class ShareService : Service() {
             p.registerCallback(object : MediaProjection.Callback() {
                 override fun onStop() {
                     main.post {
-                        status = "Screen capture ended. Android requires a new permission each time this happens — tap Start sharing again."
-                        stopSelf()
+                        if (ending) return@post   // our own stop() also lands here
+                        endedByAndroid = true
+                        end("Android ended sharing. Tap Share again to continue.")
+                        if (!forPeer) notifyEnded()
                     }
                 }
             }, main)
@@ -196,7 +202,10 @@ class ShareService : Service() {
                 if (srv.viewerIsPeer && !peerControlAllowed(this@ShareService)) return
                 InputService.instance?.handle(e)
             }
-            override fun onKeyframeRequested() { encoder?.requestKeyframe() }
+            override fun onKeyframeRequested() {
+                encoder?.requestKeyframe()
+                redrawStillScreen()
+            }
             override fun onViewerChanged(name: String?) {
                 viewerName = name
                 // Stay sharing after a drop so the Mac can press View Tablet again without a new capture prompt.
@@ -209,6 +218,7 @@ class ShareService : Service() {
                 applyCast(CastLifecycle.onViewerChanged(forPeer, name, srv.viewerIsPeer))
                 updateNotification()
                 encoder?.requestKeyframe()
+                if (name != null) redrawStillScreen()
             }
             override fun onPairingRejected() { status = "Someone tried a wrong pairing code" }
             override fun onTrusted(token: String, issuedNew: Boolean) {
@@ -260,6 +270,7 @@ class ShareService : Service() {
         srv.width = enc.width; srv.height = enc.height
         srv.screenName = if (cam != null) "${Build.MODEL ?: "Android"} camera" else Build.MODEL ?: "Galaxy Tab"
         srv.cameraControls = cam != null
+        srv.stillRefresh = cam == null
         if (cam != null) {
             // v8.1: the encoder is ready, but the camera itself only opens once a paired viewer connects.
             cameraSurface = enc.startForSurface()
@@ -281,6 +292,8 @@ class ShareService : Service() {
         srv.start()
         activeServer = srv
         running = true
+        endedByAndroid = false
+        getSystemService(NotificationManager::class.java).cancel(ENDED_ID)
         if (cam == null) watchRotation(enc, srv)
         main.removeCallbacks(healthTick); main.postDelayed(healthTick, 3_000)
         status = if (cam != null) "Camera ready — it turns on when a viewer connects" else "Waiting for the Mac"
@@ -617,9 +630,23 @@ class ShareService : Service() {
         }
     }
 
-    private fun fail(msg: String) {
-        status = msg
-        stopSelf()
+    private fun fail(msg: String) = end(msg)
+
+    private fun redrawStillScreen() {
+        val enc = encoder ?: return
+        if (camera != null) return
+        try { worker.execute { enc.refreshIfStill() } } catch (_: java.util.concurrent.RejectedExecutionException) {}
+    }
+
+    /** The person is usually in another app when Android ends a share, so say so where they can see it. */
+    private fun notifyEnded() {
+        val nm = getSystemService(NotificationManager::class.java)
+        val open = PendingIntent.getActivity(this, 8, Intent(this, ShareActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+        val note = Notification.Builder(this, CHANNEL).setSmallIcon(android.R.drawable.ic_menu_share)
+            .setContentTitle("Android ended sharing")
+            .setContentText("Tap to share your screen again")
+            .setContentIntent(open).setAutoCancel(true).build()
+        try { nm.notify(ENDED_ID, note) } catch (_: Exception) {}
     }
 
     override fun onDestroy() {
@@ -639,7 +666,7 @@ class ShareService : Service() {
         peerViewer = null
         main.removeCallbacks(overlayTick)
         overlay?.hide(); overlay = null
-        if (!status.startsWith("Couldn't") && !status.startsWith("No screen") && !status.startsWith("Screen capture ended")) status = "Stopped"
+        status = endReason ?: "Stopped"
         clearAdvertisement()
         try { displayListener?.let { getSystemService(DisplayManager::class.java)?.unregisterDisplayListener(it) } } catch (_: Exception) {}
         recorder?.let { r -> recorder = null; recording = false; recordNote = r.finish()?.let { "Saved Movies/DexCast/$it" } ?: "" }
@@ -733,6 +760,9 @@ class ShareService : Service() {
         @Volatile var cameraLive = false
         private const val CHANNEL = "share"
         private const val NOTIFICATION_ID = 7
+        private const val ENDED_ID = 8
+        /** The last share was ended by Android, not by a person pressing Stop here. */
+        @Volatile var endedByAndroid = false
         private const val TAG = "DexShare"
         @Volatile var running = false
         @Volatile var pairCode = ""

@@ -30,6 +30,9 @@ class ShareActivity : Activity() {
     private lateinit var statusText: TextView
     private lateinit var inputText: TextView
     private lateinit var addrText: TextView
+    private lateinit var promptText: TextView
+    private lateinit var codeHint: TextView
+    private lateinit var controlSetup: LinearLayout
     private lateinit var startButton: Button
     private lateinit var recordButton: Button
     private lateinit var extraText: TextView
@@ -49,34 +52,71 @@ class ShareActivity : Activity() {
     }
     private fun button(t: String, onClick: () -> Unit) = Button(this).apply { text = t; textSize = 18f; isAllCaps = false; setOnClickListener { onClick() } }
 
+    private fun heading(t: String, size: Float) = label(t, size).apply {
+        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        if (Build.VERSION.SDK_INT >= 28) isAccessibilityHeading = true
+    }
+    private fun full() = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) }
+    private fun show(v: android.view.View, on: Boolean) { v.visibility = if (on) android.view.View.VISIBLE else android.view.View.GONE }
+    /** Only touch the view on a real change, so TalkBack doesn't repeat the status every second. */
+    private fun set(v: TextView, s: String) { if (v.text.toString() != s) v.text = s }
+
+    private fun confirmForget() {
+        android.app.AlertDialog.Builder(this)
+            .setTitle("Forget this Mac?")
+            .setMessage("You will need a new code to share with it again.")
+            .setPositiveButton("Forget") { _, _ -> ShareService.forget(this); refresh() }
+            .setNegativeButton("Keep", null)
+            .show()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val form = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(48), dp(40), dp(48), dp(40)) }
-        form.addView(label("Share this tablet to the Mac", 36f).apply { typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL) })
-        form.addView(label("Shows this screen in DexCast on your Mac and lets the Mac tap, swipe, scroll and type here. " +
-            "After you pair once with the code, each side is just one button: Start sharing here, View Tablet on the Mac. Same Wi-Fi only.", 18f, Color.rgb(210, 210, 210)))
+        val device = DeviceWord.of(this)
+        val side = if (device == "tablet") 48 else 20
+        val soft = Color.rgb(190, 198, 206)
+        val form = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(side), dp(32), dp(side), dp(40)) }
 
-        form.addView(label("1. Let the Mac control this tablet", 24f).apply { setPadding(0, dp(24), 0, dp(4)) })
+        // The job first: what is happening, one button, and the code only when it is needed.
+        form.addView(heading("Share this $device with your Mac", if (device == "tablet") 34f else 28f))
+        statusText = label("", 20f).apply { accessibilityLiveRegion = android.view.View.ACCESSIBILITY_LIVE_REGION_POLITE }
+        form.addView(statusText)
+        startButton = button("Start sharing") { toggle() }.apply {
+            textSize = 22f; minHeight = dp(72); setTextColor(Color.rgb(8, 20, 24))
+        }
+        form.addView(startButton, full())
+        promptText = label(if (Build.VERSION.SDK_INT >= 34) "Android will ask you to approve sharing your whole screen."
+            else "When Android asks, approve sharing your screen.", 16f, soft)
+        form.addView(promptText)
+        codeHint = label("On your Mac: DexCast → this $device → type this code → View.", 18f)
+        form.addView(codeHint)
+        codeText = label("", 56f, Color.rgb(0, 220, 255)).apply { typeface = Typeface.MONOSPACE }
+        form.addView(codeText)
+        recordButton = button("● Record this screen") {
+            startService(android.content.Intent(this, ShareService::class.java).setAction(ShareService.ACTION_RECORD))
+            main.postDelayed({ refresh() }, 300)
+        }
+        form.addView(recordButton, full())
+        extraText = label("", 16f, soft)
+        form.addView(extraText)
+
+        form.addView(heading("Control from the Mac (optional)", 22f).apply { setPadding(0, dp(28), 0, dp(4)) })
         inputText = label("", 18f)
         form.addView(inputText)
-        form.addView(label("Settings → Accessibility → Installed apps → DexCast input → On. If the switch is greyed out " +
-            "(\"Restricted setting\"), open App info → ⋮ → Allow restricted settings, then try again.", 16f, Color.rgb(180, 180, 180)))
-        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        row.addView(button("Open Accessibility settings") { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) })
-        row.addView(button("Open App info") {
-            startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
-        })
-        form.addView(row)
+        controlSetup = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(button("Turn on control in Android settings") { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }, full())
+            addView(label("Choose DexCast input, then turn it on. If the switch is grey, open App info, tap ⋮, then Allow restricted settings.", 16f, soft))
+            addView(button("Open App info") {
+                startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+            }, full())
+        }
+        form.addView(controlSetup)
 
-        form.addView(label("2. Start sharing", 24f).apply { setPadding(0, dp(24), 0, dp(4)) })
-        form.addView(label("When Android asks, choose \"Entire screen\" (not a single app), then Start. " +
-            "Android 14 and later will ask again if this app is killed or capture ends — that's an Android rule, not something DexCast can skip. " +
-            "While sharing stays on, the Mac can disconnect and come back without a new prompt.", 16f, Color.rgb(180, 180, 180)))
-        startButton = button("Start sharing") { toggle() }
-        form.addView(startButton)
+        form.addView(heading("Options", 22f).apply { setPadding(0, dp(28), 0, dp(4)) })
         readySwitch = android.widget.CheckBox(this).apply {
-            text = "Always ready for my paired Mac (asks before sharing)"
-            textSize = 18f
+            text = "Let my paired Mac ask to view this $device. You still approve each time."
+            textSize = 18f; minHeight = dp(48)
             isChecked = DirectReadyService.enabled(this@ShareActivity)
             setTextColor(Color.WHITE)
             setOnCheckedChangeListener { _, checked ->
@@ -92,48 +132,31 @@ class ShareActivity : Activity() {
             }
         }
         form.addView(readySwitch)
-        form.addView(button("Forget this Mac") {
-            ShareService.forget(this)
-            refresh()
-        }.also { it.id = android.view.View.generateViewId(); forgetButton = it })
-        recordButton = button("● Record this screen") {
-            startService(android.content.Intent(this, ShareService::class.java).setAction(ShareService.ACTION_RECORD))
-            main.postDelayed({ refresh() }, 300)
-        }
-        form.addView(recordButton)
-        statusText = label("", 18f)
-        form.addView(statusText)
-        extraText = label("", 16f, Color.rgb(180, 180, 180))
-        form.addView(extraText)
-        val live = android.widget.CheckBox(this).apply {
-            text = "Live dragging (turn off if an app misbehaves while dragging)"; textSize = 16f; setTextColor(Color.WHITE)
+        form.addView(android.widget.CheckBox(this).apply {
+            text = "Live dragging (turn off if an app misbehaves while dragging)"; textSize = 18f; minHeight = dp(48); setTextColor(Color.WHITE)
             isChecked = InputService.liveEnabled
             setOnCheckedChangeListener { _, c -> InputService.liveEnabled = c }
-        }
-        form.addView(live)
-        overlayButton = button("Allow the floating toolbar (Display over other apps)") {
-            try {
-                startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
-            } catch (_: Exception) {
-                startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
-            }
-        }
-        form.addView(overlayButton)
+        })
         val prefs = getSharedPreferences(ShareService.PREFS, MODE_PRIVATE)
         form.addView(android.widget.CheckBox(this).apply {
-            text = "Show the floating toolbar while sharing (mute, quality, record, stop)"; textSize = 16f; setTextColor(Color.WHITE)
+            text = "Show the floating toolbar while sharing (mute, quality, record, stop)"; textSize = 18f; minHeight = dp(48); setTextColor(Color.WHITE)
             isChecked = prefs.getBoolean("overlay", true)
             setOnCheckedChangeListener { _, c ->
                 prefs.edit().putBoolean("overlay", c).apply()
                 if (ShareService.running) startService(Intent(this@ShareActivity, ShareService::class.java).setAction(ShareService.ACTION_OVERLAY))
             }
         })
-
-        form.addView(label("3. On the Mac", 24f).apply { setPadding(0, dp(24), 0, dp(4)) })
-        form.addView(label("First time: DexCast → Tablet → Tablet → Mac → type this code → View Tablet. After that, just press View Tablet.", 16f, Color.rgb(180, 180, 180)))
-        codeText = label("—", 64f, Color.rgb(0, 220, 255)).apply { typeface = Typeface.MONOSPACE }
-        form.addView(codeText)
-        addrText = label("", 18f)
+        overlayButton = button("Allow the floating toolbar") {
+            try {
+                startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+            } catch (_: Exception) {
+                startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+            }
+        }
+        form.addView(overlayButton, full())
+        forgetButton = button("Forget this Mac") { confirmForget() }
+        form.addView(forgetButton, full())
+        addrText = label("", 16f, soft)
         form.addView(addrText)
         setContentView(ScrollView(this).apply {
             setBackgroundColor(Color.rgb(16, 18, 24))
@@ -202,7 +225,7 @@ class ShareActivity : Activity() {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode != REQ_CAPTURE) return
         capturePending = false
-        if (resultCode != RESULT_OK || data == null) { ShareService.status = "Screen capture wasn't allowed"; refresh(); return }
+        if (resultCode != RESULT_OK || data == null) { ShareService.status = "Not approved, so nothing is being shared."; refresh(); return }
         getSystemService(android.app.NotificationManager::class.java)?.cancel(DirectReadyService.REQUEST_ID)
         startForegroundService(Intent(this, ShareService::class.java)
             .putExtra(ShareService.EXTRA_RESULT_CODE, resultCode)
@@ -225,31 +248,35 @@ class ShareActivity : Activity() {
 
     private fun refresh() {
         val on = InputService.enabled
-        inputText.text = if (on) "Input control: ON" else "Input control: OFF (the Mac can watch but not control)"
-        inputText.setTextColor(if (on) Color.rgb(120, 230, 140) else Color.rgb(255, 170, 60))
+        val running = ShareService.running
         val paired = ShareService.isPaired(this)
+        set(inputText, if (on) "On: the Mac can tap and type here" else "Off: the Mac can watch but not control")
+        inputText.setTextColor(if (on) Color.rgb(120, 230, 140) else Color.rgb(255, 190, 90))
+        show(controlSetup, !on)
         // Keep the sharing setup screen awake while visible; Android still controls other apps' timeout.
-        if (ShareService.running) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        if (running) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        startButton.text = if (ShareService.running) "Stop sharing" else "Start sharing"
-        forgetButton.visibility = if (paired) android.view.View.VISIBLE else android.view.View.GONE
-        statusText.text = listOf(ShareService.status, ShareService.detail.takeIf { ShareService.running } ?: "")
-            .filter { it.isNotEmpty() }.joinToString("  ·  ")
-        // After a lasting pairing the code is only needed to pair a different Mac (Forget first).
-        codeText.text = when {
-            !ShareService.running -> if (paired) "Paired — just press Start sharing" else "—"
-            paired && ShareService.viewerName != null -> "Paired with ${ShareService.viewerName}"
-            paired -> ShareService.pairCode + "  (already paired; code only if you need to pair again)"
-            else -> ShareService.pairCode
+        set(statusText, ShareScreen.status(running, ShareService.status))
+        set(startButton, ShareScreen.button(running, ShareService.endedByAndroid))
+        startButton.backgroundTintList = android.content.res.ColorStateList.valueOf(
+            if (running) Color.rgb(255, 150, 140) else Color.rgb(0, 220, 255))
+        show(promptText, !running)
+        val code = ShareScreen.showCode(running, paired)
+        show(codeHint, code); show(codeText, code)
+        if (code) {
+            set(codeText, ShareService.pairCode)
+            codeText.contentDescription = "Pairing code " + ShareService.pairCode.toList().joinToString(" ")
         }
-        if (paired && !ShareService.running) codeText.textSize = 22f else if (ShareService.running && !paired) codeText.textSize = 64f
-        recordButton.visibility = if (ShareService.running) android.view.View.VISIBLE else android.view.View.GONE
-        recordButton.text = if (ShareService.recording) "■ Stop recording" else "● Record this screen"
-        overlayButton.visibility = if (Settings.canDrawOverlays(this)) android.view.View.GONE else android.view.View.VISIBLE
-        extraText.text = listOf(ShareService.viewerStats, ShareService.autoNote, ShareService.audioNote,
+        show(forgetButton, paired)
+        show(recordButton, running)
+        set(recordButton, if (ShareService.recording) "■ Stop recording" else "● Record this screen")
+        show(overlayButton, !Settings.canDrawOverlays(this))
+        set(extraText, listOf(ShareService.detail, ShareService.viewerStats, ShareService.autoNote, ShareService.audioNote,
             if (ShareService.muted) "Sound to the Mac: muted" else "", ShareService.overlayNote, ShareService.recordNote, ShareService.lastFile)
-            .filter { it.isNotEmpty() && ShareService.running }.joinToString("\n")
-        addrText.text = "This tablet's address: " + (localAddresses().joinToString(", ").ifEmpty { "not on Wi-Fi?" })
+            .filter { it.isNotEmpty() && running }.joinToString("\n"))
+        show(extraText, extraText.text.isNotEmpty())
+        val address = localAddresses().joinToString(", ")
+        set(addrText, if (address.isEmpty()) "Not on Wi-Fi. Connect to the same Wi-Fi as your Mac." else "Address, if the Mac can't find this device: $address")
     }
 
     private fun localAddresses(): List<String> = try {

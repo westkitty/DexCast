@@ -263,7 +263,9 @@ class HomeActivity : Activity() {
     private fun launchRole(role: DeviceRole) {
         when (role) {
             DeviceRole.MIRROR_MACBOOK -> startActivity(Intent(this, MainActivity::class.java))
-            DeviceRole.CAST_TO_MACBOOK -> startActivity(Intent(this, ShareActivity::class.java))
+            // Once paired there is nothing to set up, so go straight to Android's own approval.
+            DeviceRole.CAST_TO_MACBOOK -> startActivity(Intent(this, ShareActivity::class.java)
+                .putExtra(ShareActivity.EXTRA_DIRECT_REQUEST, ShareService.isPaired(this)))
             DeviceRole.WEBCAM_FOR_MACBOOK -> startActivity(Intent(this, CameraActivity::class.java))
             DeviceRole.WEBCAM_MIXER -> startActivity(
                 Intent(this, MainActivity::class.java).putExtra(MainActivity.EXTRA_OPEN_MIXER, true),

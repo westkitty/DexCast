@@ -225,6 +225,8 @@ final class ViewerSession {
     private var lastKeyframeAsk = Date.distantPast
     private var firstFrame = false
     private var videoStartedAt = Date.distantPast
+    private var gap = VideoGap()
+    private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
     private var tabletName = "tablet"
     /// v8.3: the Bonjour name of the device this session is for (its pairing record's key).
     private var deviceKey: String?
@@ -519,6 +521,7 @@ final class ViewerSession {
             // v5: auto-tune runs on the tablet (it knows its encoder); old tablets keep the fixed preset.
             if autoQuality && tabletFeatures.contains("autotune") { send(.autoQuality(fallback: preset)) }
             firstFrame = false
+            gap = VideoGap()
             videoStartedAt = Date()
             Status.emit(["event": opts.cameraControls ? "viewer-connected" : "viewer-authenticated", "name": tabletName, "codec": w.codec])
             startVideo(host: host, port: UInt16(w.udpPort))
@@ -833,6 +836,7 @@ final class ViewerSession {
                         self.reconnect.reset()
                         self.direct.receivedFrame()
                         self.framesThisSecond += 1
+                        self.gap.frame(at: self.now)
                         self.lossMeter.delivered()
                         self.decoder.decode(f.data, ptsUs: Int64(f.captureUs))
                     case .needKeyframe:
@@ -873,15 +877,33 @@ final class ViewerSession {
                 if elapsed >= 15 { self.lost("no video received"); return }
                 if elapsed >= 3 { self.askKeyframe() }
             }
+            if self.firstFrame && !self.opts.cameraControls {
+                switch self.gap.tick(at: self.now, canRefresh: self.tabletFeatures.contains(VideoGap.feature)) {
+                case .none: break
+                case .ask: self.askKeyframe()
+                case .reconnect: self.lost("the picture stopped"); return
+                }
+            }
             let mbps = Double(self.bytesThisSecond) * 8 / 1_000_000
             let rtt = self.rttMs.map { String(format: " · RTT %.0f ms", $0) } ?? ""
-            if self.firstFrame { self.title("\(self.framesThisSecond) fps · " + String(format: "%.1f", mbps) + " Mbps" + rtt) }
+            if self.firstFrame {
+                switch self.gap.state {
+                case .live: self.title("\(self.framesThisSecond) fps · " + String(format: "%.1f", mbps) + " Mbps" + rtt)
+                case .still: self.title("connected · picture not changing")
+                case .paused: self.title("picture paused, getting it back…")
+                }
+            }
             // v4 status light: latency is half the control round trip (the two clocks aren't synced).
             let loss = self.lossMeter.take(totalLost: self.reassembler.framesLost)
             let lat = self.rttMs.map { $0 / 2 }
             let fps = Double(self.framesThisSecond)
-            let light = StatusLight.grade(fps: fps, latencyMs: lat, lossPct: loss)
-            let summary = StatusLight.summary(fps: fps, latencyMs: lat, lossPct: loss)
+            // A still screen sends almost nothing; grade the link, not the missing frames.
+            let watching = self.firstFrame && !self.opts.cameraControls
+            let still = watching && self.gap.state == .still
+            let paused = watching && self.gap.state == .paused
+            let light: StatusLight = paused ? .red : StatusLight.grade(fps: still ? 60 : fps, latencyMs: lat, lossPct: loss)
+            let summary = paused ? "Picture paused, getting it back…"
+                : still ? "Connected · picture not changing" : StatusLight.summary(fps: fps, latencyMs: lat, lossPct: loss)
             self.send(.stats(fps: fps, latencyMs: lat, lossPct: loss))
             DispatchQueue.main.async { self.onStats?(light, summary) }
             Status.emit(["event": "viewer-stats", "fps": self.framesThisSecond, "mbps": mbps, "rttMs": self.rttMs ?? -1])

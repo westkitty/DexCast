@@ -68,6 +68,8 @@ object ShareControl {
         "delete", "tab", "left", "right", "up", "down", "lineStart", "lineEnd",
         "shiftLeft", "shiftRight", "selectAll", "copy", "cut", "paste", "notifications", "quickSettings", "lock", "screenshot")
     const val MAX_TEXT = 2000
+    /** Welcome feature: a keyframe request also redraws a still screen. */
+    const val STILL_REFRESH = "still-refresh"
 
     fun welcome(session: Long, udpPort: Int, codec: String, fps: Int, name: String, width: Int, height: Int, trust: String? = null,
                 features: List<String>? = null): JSONObject {

@@ -31,6 +31,7 @@ class ScreenEncoder(
     private var thread: Thread? = null
     @Volatile private var running = false
     @Volatile private var lastSyncRequest = 0L
+    @Volatile private var lastOutputNs = 0L
     private var csd: ByteArray? = null
     /** v4 quality preset: output scale and bitrate. Change it with reconfigure(). */
     @Volatile var preset: QualityPreset = QualityPreset.BALANCED; private set
@@ -70,7 +71,8 @@ class ScreenEncoder(
                     setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
                     setInteger(MediaFormat.KEY_FRAME_RATE, fps)
                     setFloat(MediaFormat.KEY_I_FRAME_INTERVAL, 2f)
-                    // Keep sending (repeats) when the screen is still so a lost frame heals quickly.
+                    // Repeat when the screen goes still so a lost frame heals quickly. Android stops after
+                    // 10 repeats (about a second); refreshIfStill() covers a screen that stays still.
                     setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L)
                     if (caps.encoderCapabilities.isBitrateModeSupported(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)) {
                         setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
@@ -157,6 +159,20 @@ class ScreenEncoder(
         try { codec?.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) }) } catch (_: Exception) {}
     }
 
+    /**
+     * A still screen gives the encoder nothing to encode, so a keyframe request alone produces no picture.
+     * Re-attaching the surface makes Android draw the screen once more. Blocking; call off the main thread.
+     */
+    @Synchronized fun refreshIfStill() {
+        val d = display ?: return
+        val s = surface ?: return
+        if (!running || System.nanoTime() - lastOutputNs < STILL_NS) return
+        try {
+            d.surface = null
+            d.surface = s
+        } catch (e: Exception) { Log.w(TAG, "still-screen refresh failed", e) }
+    }
+
     private fun drain(c: MediaCodec) {
         val info = MediaCodec.BufferInfo()
         val hevc = codecName == "hevc"
@@ -165,6 +181,7 @@ class ScreenEncoder(
             if (idx < 0) continue
             val buf = c.getOutputBuffer(idx)
             if (buf != null && info.size > 0) {
+                lastOutputNs = System.nanoTime()
                 buf.position(info.offset); buf.limit(info.offset + info.size)
                 val data = ByteArray(info.size).also { buf.get(it) }
                 if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
@@ -195,5 +212,8 @@ class ScreenEncoder(
         codec = null; display = null; surface = null
     }
 
-    companion object { private const val TAG = "DexShareEncoder" }
+    companion object {
+        private const val TAG = "DexShareEncoder"
+        private const val STILL_NS = 300_000_000L
+    }
 }
