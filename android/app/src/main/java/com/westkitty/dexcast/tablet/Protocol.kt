@@ -238,6 +238,8 @@ data class CameraSettings(
     val aeAfLock: Boolean? = null,
     val torch: Boolean? = null,
     val preset: CameraPreset? = null,
+    /** State only: clockwise degrees that turn the camera's picture upright for how the device is held. */
+    val rotation: Int? = null,
 )
 
 object CameraControl {
@@ -248,7 +250,7 @@ object CameraControl {
 
     fun settings(type: String, settings: CameraSettings) = JSONObject().put("type", type)
         .put(type, JSONObject().put("lens", settings.lens).put("aeAfLock", settings.aeAfLock)
-            .put("torch", settings.torch).put("preset", settings.preset?.wire))
+            .put("torch", settings.torch).put("preset", settings.preset?.wire).put("rotation", settings.rotation))
 
     fun parse(message: JSONObject, type: String = COMMAND): CameraSettings? {
         if (message.optString("type") != type) return null
@@ -258,6 +260,7 @@ object CameraControl {
             aeAfLock = body.opt("aeAfLock") as? Boolean,
             torch = body.opt("torch") as? Boolean,
             preset = CameraPreset.parse(body.optString("preset")),
+            rotation = body.opt("rotation") as? Int,
         )
     }
 

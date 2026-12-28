@@ -206,6 +206,8 @@ final class ViewerSession {
     private let cancelLock = NSLock()
     private var canceled: Set<String> = []
     private var lastProgress: [String: Date] = [:]
+    /// A picture that was showing has ended (a notice), or a picture is showing again (nil).
+    var onPictureLost: ((LostNotice?) -> Void)?
     private(set) var connected = false
     private var lossMeter = LossMeter()
     let audio = ViewerAudio()
@@ -460,7 +462,9 @@ final class ViewerSession {
                     }
                 } catch { self.lost("bad data from tablet"); return }
             }
-            if done || err != nil { self.lost("tablet closed the connection"); return }
+            if done || err != nil {
+                self.lost("tablet closed the connection", closedByDevice: err == nil || Self.closedByPeer(err)); return
+            }
             self.receiveControl(c)
         }
     }
@@ -831,6 +835,7 @@ final class ViewerSession {
                     case .frame(let f):
                         if !self.firstFrame {
                             self.firstFrame = true
+                            DispatchQueue.main.async { self.onPictureLost?(nil) }
                             if !self.opts.cameraControls { Status.emit(["event": "viewer-connected", "name": self.tabletName]) }
                         }
                         self.reconnect.reset()
@@ -845,7 +850,7 @@ final class ViewerSession {
                 }
             }
             if err == nil { self.receiveVideo(v) }
-            else if self.connected { self.lost("video connection lost") }
+            else if self.connected { self.lost("video connection lost", closedByDevice: Self.closedByPeer(err)) }
         }
     }
 
@@ -976,8 +981,18 @@ final class ViewerSession {
         lost("connection failed: \(e)")
     }
 
-    private func lost(_ why: String) {
+    /// The device answered, but nothing is listening there any more: sharing ended, not the network.
+    private static func closedByPeer(_ e: NWError?) -> Bool {
+        guard case .posix(let code)? = e else { return false }
+        return code == .ECONNRESET || code == .ECONNREFUSED
+    }
+
+    private func lost(_ why: String, closedByDevice: Bool = false) {
         guard !stopped, !noRetry else { return }
+        if firstFrame {
+            let notice = LostNotice(device: tabletName, closedByDevice: closedByDevice)
+            DispatchQueue.main.async { self.onPictureLost?(notice) }
+        }
         Status.emit(["event": "viewer-disconnected", "reason": why])
         teardown()
         DispatchQueue.main.async { self.onPhoneReset?(false) }   // the phone's list is no longer current
@@ -1274,6 +1289,43 @@ final class ViewerDecoder {
     }
 }
 
+/// Black screen with a message, shown over the last picture once it has ended.
+final class LostCover: NSView {
+    let detail = NSTextField(wrappingLabelWithString: "")
+
+    init() {
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor.black.cgColor
+        let heading = NSTextField(labelWithString: LostNotice.title)
+        heading.font = .boldSystemFont(ofSize: 28)
+        heading.textColor = .white
+        detail.font = .systemFont(ofSize: 16)
+        detail.textColor = NSColor(white: 0.8, alpha: 1)
+        detail.alignment = .center
+        detail.isSelectable = false
+        let stack = NSStackView(views: [heading, detail])
+        stack.orientation = .vertical
+        stack.spacing = 10
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.centerXAnchor.constraint(equalTo: centerXAnchor),
+            stack.centerYAnchor.constraint(equalTo: centerYAnchor),
+            stack.widthAnchor.constraint(lessThanOrEqualToConstant: 460),
+            stack.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor, constant: -32).withPriority(.defaultHigh),
+        ])
+    }
+
+    required init?(coder: NSCoder) { fatalError("not used") }
+    /// Clicks and dropped files still go to the screen view underneath.
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+private extension NSLayoutConstraint {
+    func withPriority(_ p: NSLayoutConstraint.Priority) -> NSLayoutConstraint { priority = p; return self }
+}
+
 /// The video view: shows the tablet and turns mouse/keyboard into touch and text messages.
 final class TabletScreenView: NSView {
     let displayLayer = AVSampleBufferDisplayLayer()
@@ -1290,6 +1342,17 @@ final class TabletScreenView: NSView {
     private var lastMove = Date.distantPast
     private var scroll = ScrollAccumulator()
     private var scrollTimer: Timer?
+    private let lostCover = LostCover()
+
+    /// Covers the last picture, so a frozen frame never looks live. nil shows the picture again.
+    func showLost(_ notice: LostNotice?) {
+        lostCover.isHidden = notice == nil
+        guard let notice else { return }
+        lostCover.detail.stringValue = notice.detail
+        NSAccessibility.post(element: NSApp as Any, notification: .announcementRequested,
+                             userInfo: [.announcement: "\(LostNotice.title). \(notice.detail)",
+                                        .priority: NSAccessibilityPriorityLevel.high.rawValue])
+    }
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -1298,6 +1361,10 @@ final class TabletScreenView: NSView {
         displayLayer.videoGravity = .resizeAspect
         displayLayer.backgroundColor = NSColor.black.cgColor
         layer?.addSublayer(displayLayer)
+        lostCover.frame = bounds
+        lostCover.autoresizingMask = [.width, .height]
+        lostCover.isHidden = true
+        addSubview(lostCover)
         scrollTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in self?.flushScroll() }
         registerForDraggedTypes([.fileURL])
         layer?.borderWidth = 0
@@ -1516,6 +1583,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                 NSApp.terminate(nil)
             }
         }
+        session.onPictureLost = { [weak self] notice in self?.view.showLost(notice) }
         view.onInput = { [weak self] m in self?.sendInput(m) }
         view.onKey = { [weak self] k in self?.sendKey(k) }
         view.localShortcuts = localShortcutKeys()

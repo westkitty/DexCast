@@ -39,6 +39,16 @@ class ShareService : Service() {
     private val retryCamera = Runnable {
         if (server?.viewerConnected == true && !cameraLive) cameraForViewer(viewerName)
     }
+    /** How the device is held, in quarter turns from its natural position (camera sharing only). */
+    private var held = 0
+    private val tilt by lazy {
+        object : android.view.OrientationEventListener(this) {
+            override fun onOrientationChanged(degrees: Int) {
+                val now = CameraPlan.quarterTurn(held, degrees)
+                if (now != held) { held = now; publishCameraStatus() }
+            }
+        }
+    }
     private var wakeLock: android.os.PowerManager.WakeLock? = null
     private var encoder: ScreenEncoder? = null
     private var server: ShareServer? = null
@@ -321,13 +331,14 @@ class ShareService : Service() {
                 main.removeCallbacks(retryCamera)
                 cameraFrameReady = false
                 cameraLive = true
+                watchTilt()
                 status = "Camera on — streaming to $viewer"
                 cam.open(cam.facing, s, encoder?.fps ?: CameraPlan.FPS)
                 cameraFacing = cam.facing
                 main.postDelayed({ encoder?.requestKeyframe() }, 400)
                 main.postDelayed({ encoder?.requestKeyframe() }, 1200)
             }
-            CameraPlan.Step.CLOSE -> { cam.close(); cameraFrameReady = false; cameraLive = false }
+            CameraPlan.Step.CLOSE -> { cam.close(); cameraFrameReady = false; cameraLive = false; tilt.disable() }
             CameraPlan.Step.NONE -> Unit
         }
         publishCameraStatus()
@@ -342,6 +353,14 @@ class ShareService : Service() {
         applyCameraSettings(CameraSettings(lens = next))
     }
 
+    private fun watchTilt() {
+        // Until the sensor reports, go by how the screen is turned.
+        @Suppress("DEPRECATION")
+        val screen = getSystemService(WindowManager::class.java).defaultDisplay.rotation
+        held = (360 - screen * 90) % 360
+        if (tilt.canDetectOrientation()) tilt.enable()
+    }
+
     private fun publishCameraStatus() {
         val cam = camera ?: return
         val srv = server ?: return
@@ -350,7 +369,8 @@ class ShareService : Service() {
         srv.sendCameraStatus(CameraControl.capabilities(cam.available(), cam.canLock(), cam.hasTorch(),
             CameraPreset.entries.filter { cam.supports(cam.facing, it) }))
         srv.sendCameraStatus(CameraControl.settings(CameraControl.STATE,
-            CameraSettings(cam.facing, cam.aeAfLock, cam.torch, preset)))
+            CameraSettings(cam.facing, cam.aeAfLock, cam.torch, preset,
+                CameraPlan.upright(cam.sensorOrientation(), held, cam.facing))))
     }
 
     private fun applyCameraSettings(settings: CameraSettings) {
@@ -665,6 +685,7 @@ class ShareService : Service() {
         viewerName = null
         peerViewer = null
         main.removeCallbacks(overlayTick)
+        if (camera != null) tilt.disable()
         overlay?.hide(); overlay = null
         status = endReason ?: "Stopped"
         clearAdvertisement()

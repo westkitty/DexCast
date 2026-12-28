@@ -226,15 +226,39 @@ public enum PipEditor {
         var rects = MixEdit.pipRects(s)
         guard rects.indices.contains(index) else { return false }
         let r = rects[index], f = preset.fraction, m = 0.02
+        let upright = isPortrait(r)
+        let fw = upright ? f * H / W : f, fh = upright ? f * W / H : f
         let right = r.midX > 0.5, bottom = r.midY > 0.5
-        var x = right ? r.x + r.w - f : r.x
-        var y = bottom ? r.y + r.h - f : r.y
-        x = min(max(x, 0), 1 - f); y = min(max(y, 0), 1 - f)
-        if x < m && !right { x = min(m, 1 - f) }
-        if y < m && !bottom { y = min(m, 1 - f) }
-        if x + f > 1 - m && right { x = max(1 - m - f, 0) }
-        if y + f > 1 - m && bottom { y = max(1 - m - f, 0) }
-        rects[index] = MixRect(x: x, y: y, w: f, h: f)
+        var x = right ? r.x + r.w - fw : r.x
+        var y = bottom ? r.y + r.h - fh : r.y
+        x = min(max(x, 0), 1 - fw); y = min(max(y, 0), 1 - fh)
+        if x < m && !right { x = min(m, 1 - fw) }
+        if y < m && !bottom { y = min(m, 1 - fh) }
+        if x + fw > 1 - m && right { x = max(1 - m - fw, 0) }
+        if y + fh > 1 - m && bottom { y = max(1 - m - fh, 0) }
+        rects[index] = MixRect(x: x, y: y, w: fw, h: fh)
+        var p = s.currentParams; p.pip = rects; s.currentParams = p
+        return true
+    }
+
+    // MARK: portrait windows
+
+    /// Taller than wide on screen (`r` is normalized to the 16:9 output).
+    public static func isPortrait(_ r: MixRect) -> Bool { r.h * H > r.w * W }
+
+    /// Turns inset `index` upright (or back to wide) by swapping its sides, anchored at the corner it is nearest to.
+    /// False when it is locked or already has that shape.
+    @discardableResult
+    public static func setPortrait(_ s: inout MixScene, inset index: Int, _ portrait: Bool) -> Bool {
+        guard let slot = slot(ofInset: index, in: s), !s.isLocked(slot) else { return false }
+        var rects = MixEdit.pipRects(s)
+        guard rects.indices.contains(index), isPortrait(rects[index]) != portrait else { return false }
+        let r = rects[index]
+        var w = r.h * H / W, h = r.w * W / H
+        let shrink = min(1, 1 / w, 1 / h)
+        w *= shrink; h *= shrink
+        let x = r.midX > 0.5 ? r.x + r.w - w : r.x, y = r.midY > 0.5 ? r.y + r.h - h : r.y
+        rects[index] = MixRect(x: min(max(x, 0), 1 - w), y: min(max(y, 0), 1 - h), w: w, h: h)
         var p = s.currentParams; p.pip = rects; s.currentParams = p
         return true
     }

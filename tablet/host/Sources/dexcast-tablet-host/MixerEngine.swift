@@ -78,7 +78,8 @@ final class MixerEngine {
             var look = autoFraming[slot].map { $0.applied(to: scene.look(slot)) } ?? scene.look(slot)
             if look.hidden { continue }                                   // v8.8: hidden feed = black tile
             var placed = placeLook(CIImage(cvPixelBuffer: entry.0), look: look,
-                                   mode: LookGeometry.mode(look, framing: scene.framing[slot], sourcePrefersFill: entry.1), in: tile.rect)
+                                   mode: LookGeometry.mode(look, framing: scene.framing[slot], sourcePrefersFill: entry.1 && LookGeometry.cameraFills(
+                                    sourceW: Double(CVPixelBufferGetWidth(entry.0)), sourceH: Double(CVPixelBufferGetHeight(entry.0)), in: tile.rect)), in: tile.rect)
             if let motion = look.hueMotion, let began = hueStarted[slot] {
                 look.hue = min(180, max(-180, look.hue + motion.offset(at: now - began)))
             }

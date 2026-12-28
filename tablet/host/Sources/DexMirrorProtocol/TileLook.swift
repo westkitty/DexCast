@@ -128,6 +128,11 @@ public enum LookGeometry {
         }
     }
 
+    /// A camera fills its tile, except an upright (portrait) picture in a wide tile: filling would cut off most of it.
+    public static func cameraFills(sourceW: Double, sourceH: Double, in r: MixRect) -> Bool {
+        sourceW >= sourceH || r.h >= r.w
+    }
+
     public static func contentSize(sourceW: Double, sourceH: Double, look: TileLook) -> (w: Double, h: Double) {
         let cw = sourceW * max(0.1, 1 - look.cropLeft - look.cropRight)
         let ch = sourceH * max(0.1, 1 - look.cropTop - look.cropBottom)

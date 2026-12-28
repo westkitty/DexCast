@@ -76,6 +76,17 @@ object CameraPlan {
         else -> Step.NONE
     }
 
+    /** [degrees] from the tilt sensor as a quarter turn. Keeps [current] until clearly past halfway, so it can't flicker. */
+    fun quarterTurn(current: Int, degrees: Int): Int {
+        if (degrees < 0) return current   // lying flat
+        val away = Math.abs(degrees - current).let { minOf(it, 360 - it) }
+        return if (away <= 60) current else (degrees + 45) / 90 * 90 % 360
+    }
+
+    /** Clockwise turn that makes the raw camera picture upright (Android's JPEG orientation rule). */
+    fun upright(sensor: Int, held: Int, facing: String): Int =
+        (sensor + (if (facing == FRONT) -held else held) + 360) % 360
+
     /** Facing after [cmd] when this device only has some cameras ([has]); null = nothing to do. */
     fun next(current: String, cmd: String, has: (String) -> Boolean): String? =
         apply(current, cmd)?.takeIf(has)
@@ -108,6 +119,9 @@ class CameraSource(context: Context) {
     fun available(): List<String> = listOf(CameraPlan.BACK, CameraPlan.FRONT).filter { cameraId(it) != null }
 
     private fun characteristics(f: String) = cameraId(f)?.let { mgr.getCameraCharacteristics(it) }
+
+    fun sensorOrientation(f: String = facing): Int =
+        try { characteristics(f)?.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0 } catch (_: Exception) { 0 }
 
     fun hasTorch(f: String = facing): Boolean =
         characteristics(f)?.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true

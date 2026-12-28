@@ -40,6 +40,47 @@ protocol MixerSource: AnyObject {
     func stop()
 }
 
+/// Turns whole frames by 90° steps on the GPU, so a phone held upright gives an upright picture.
+final class FrameTurner {
+    private let lock = NSLock()
+    private var session: VTPixelRotationSession?
+    private var pool: CVPixelBufferPool?
+    private var poolSize = (0, 0)
+    private var angle = 0
+    var degrees: Int {
+        get { lock.lock(); defer { lock.unlock() }; return angle }
+        set { lock.lock(); angle = [90, 180, 270].contains(newValue) ? newValue : 0; lock.unlock() }
+    }
+
+    /// The turned frame, or the original when no turn is needed or it fails.
+    func turn(_ pb: CVPixelBuffer) -> CVPixelBuffer {
+        lock.lock(); defer { lock.unlock() }
+        guard angle != 0 else { return pb }
+        if session == nil { VTPixelRotationSessionCreate(kCFAllocatorDefault, &session) }
+        guard let session else { return pb }
+        let sideways = angle != 180
+        let w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb)
+        let size = sideways ? (h, w) : (w, h)
+        if pool == nil || poolSize != size {
+            let attrs: [CFString: Any] = [
+                kCVPixelBufferPixelFormatTypeKey: CVPixelBufferGetPixelFormatType(pb),
+                kCVPixelBufferWidthKey: size.0, kCVPixelBufferHeightKey: size.1,
+                kCVPixelBufferIOSurfacePropertiesKey: [CFString: Any]() as CFDictionary,
+                kCVPixelBufferMetalCompatibilityKey: true,
+            ]
+            pool = nil
+            CVPixelBufferPoolCreate(kCFAllocatorDefault, nil, attrs as CFDictionary, &pool)
+            poolSize = size
+        }
+        let mode = angle == 90 ? kVTRotation_CW90 : angle == 180 ? kVTRotation_180 : kVTRotation_CCW90
+        VTSessionSetProperty(session, key: kVTPixelRotationPropertyKey_Rotation, value: mode)
+        var out: CVPixelBuffer?
+        guard let pool, CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &out) == kCVReturnSuccess, let out,
+              VTPixelRotationSessionRotateImage(session, pb, out) == noErr else { return pb }
+        return out
+    }
+}
+
 /// H.264/HEVC sample buffers -> BGRA IOSurface pixel buffers (hardware VideoToolbox).
 final class PixelDecoder {
     /// decode() runs on the network queue, invalidate() on main: the lock keeps them off each other.
@@ -47,6 +88,9 @@ final class PixelDecoder {
     private var session: VTDecompressionSession?
     let out: LatestFrame
     private let decoded: ((CVPixelBuffer, CFTimeInterval) -> Void)?
+    private let turner = FrameTurner()
+    /// Clockwise degrees each frame is turned before anyone sees it.
+    var rotation: Int { get { turner.degrees } set { turner.degrees = newValue } }
     init(out: LatestFrame, decoded: ((CVPixelBuffer, CFTimeInterval) -> Void)? = nil) {
         self.out = out; self.decoded = decoded
     }
@@ -59,9 +103,10 @@ final class PixelDecoder {
         guard let s = session else { return }
         let status = VTDecompressionSessionDecodeFrame(s, sampleBuffer: sb, flags: [._EnableAsynchronousDecompression],
                                                        infoFlagsOut: nil) { [weak self] st, _, image, _, _ in
-            guard st == noErr, let pb = image else { return }
-            self?.out.put(pb)
-            self?.decoded?(pb, CACurrentMediaTime())
+            guard st == noErr, let raw = image, let self else { return }
+            let pb = self.turner.turn(raw)
+            self.out.put(pb)
+            self.decoded?(pb, CACurrentMediaTime())
         }
         if status == kVTInvalidSessionErr { invalidateLocked() }
     }
@@ -118,7 +163,23 @@ final class AndroidCameraSource: MixerSource {
             self.onNeedsCode?(self.name)
         }
     }
+    /// The device was turned upright (true) or sideways (false). Main thread.
+    var onTurn: ((Bool) -> Void)?
+    /// Kept through a reconnect, so a short drop doesn't flip the picture.
+    private var portrait = false
+    private func heldAt(_ turn: Int) {
+        pixel.rotation = turn
+        let now = turn == 90 || turn == 270
+        guard now != portrait else { return }
+        portrait = now
+        onTurn?(now)
+    }
     var pairCode = ""
+    /// True once the session gave up for good (another viewer took the device, or it refused us). It never retries
+    /// by itself, so picking the device again, or a new share from it, has to call start(). Main thread.
+    private(set) var gaveUp = false
+    /// It gave up because the device refused the pairing.
+    private(set) var refused = false
     /// What the phone/tablet shows as the viewer ("… is now showing on <label>").
     var viewerLabel = "Webcam Mixer on " + (Host.current().localizedName ?? "Mac")
     private var session: ViewerSession?
@@ -143,6 +204,7 @@ final class AndroidCameraSource: MixerSource {
 
     func start() {
         stopSession()
+        DispatchQueue.main.async { self.gaveUp = false; self.refused = false }
         var o = ViewerOptions()
         o.bonjourName = bonjour
         if let t = Self.savedTrust(bonjour) {
@@ -168,16 +230,19 @@ final class AndroidCameraSource: MixerSource {
         s.onCameraState = { [weak self, weak s] state in
             guard let self, self.session === s else { return }
             self.cameraState = state
+            if let turn = state.rotation { self.heldAt(turn) }   // older apps don't say how they are held
         }
         s.onTitle = { [weak self, weak s] t in
             guard let self, self.session === s else { return }
             if t.hasSuffix(" — connected") { self.pairCode = "" }
             self.set(t.components(separatedBy: " — ").last ?? t)
         }
-        s.onFatal = { [weak self] msg in
-            guard let self = self else { return }
+        s.onFatal = { [weak self, weak s] msg in
+            guard let self = self, self.session === s else { return }
+            let refused = msg.contains("refused") || msg.hasPrefix("Pair this device again")
+            DispatchQueue.main.async { if self.session === s { self.gaveUp = true; self.refused = refused } }
             self.set(msg)
-            if msg.contains("refused") || msg.hasPrefix("Pair this device again") { self.needCode() }
+            if refused { self.needCode() }
         }
         session = s
         set("connecting…")

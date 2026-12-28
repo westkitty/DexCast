@@ -13,11 +13,14 @@ public struct CameraSettings: Codable, Equatable {
     public var aeAfLock: Bool?
     public var torch: Bool?
     public var preset: CameraPreset?
-    public init(lens: CameraLens? = nil, aeAfLock: Bool? = nil, torch: Bool? = nil, preset: CameraPreset? = nil) {
+    /// State only: clockwise degrees (0, 90, 180, 270) that turn the camera's picture upright for how the device is held.
+    public var rotation: Int?
+    public init(lens: CameraLens? = nil, aeAfLock: Bool? = nil, torch: Bool? = nil, preset: CameraPreset? = nil, rotation: Int? = nil) {
         self.lens = lens
         self.aeAfLock = aeAfLock
         self.torch = torch
         self.preset = preset
+        self.rotation = rotation
     }
 }
 
