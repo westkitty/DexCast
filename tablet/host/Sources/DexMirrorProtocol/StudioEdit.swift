@@ -292,7 +292,7 @@ public enum SceneDiff {
         if live.params != draft.params || live.corner != draft.corner || live.order != draft.order { out.append("Tile positions or sizes") }
         let looksChanged = (0..<MixScene.slotCount).filter { live.look($0) != draft.look($0) || live.framing[$0] != draft.framing[$0] }
         if !looksChanged.isEmpty { out.append("Look or framing: tile " + looksChanged.map { letters[$0] }.joined(separator: ", ")) }
-        if live.overlays != draft.overlays { out.append("Overlays (lower third, watermark or break card)") }
+        if live.overlays != draft.overlays { out.append("Effects & overlays (Facade, lower third, watermark or break card)") }
         if live.transition != draft.transition { out.append("Switch: \(draft.transition == .cut ? "Cut" : "Fade")") }
         if live.locks != draft.locks { out.append("Tile locks") }
         return out
@@ -434,7 +434,7 @@ public struct SceneLibrary: Codable, Equatable {
 
     @discardableResult
     public mutating func add(_ name: String, _ scene: MixScene) -> NamedScene {
-        var s = scene; s.overlays?.brbCard?.enabled = nil         // never save "break card on" into a scene
+        var s = scene.forFacadePersistence(); s.overlays?.brbCard?.enabled = nil         // never save "break card on" into a scene
         let n = NamedScene(name: uniqueName(name), scene: s)
         scenes.append(n)
         return n
@@ -479,7 +479,7 @@ public struct SceneLibrary: Codable, Equatable {
 
     public mutating func update(_ id: String, scene: MixScene) {
         guard let i = scenes.firstIndex(where: { $0.id == id }) else { return }
-        var s = scene; s.overlays?.brbCard?.enabled = nil
+        var s = scene.forFacadePersistence(); s.overlays?.brbCard?.enabled = nil
         scenes[i].scene = s
     }
 

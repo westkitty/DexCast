@@ -8,6 +8,10 @@ DexCast is a native macOS SwiftUI app. Its main job is now the **Tablet Mirror**
 
 > ⚠️ **Untested on real hardware.** The code builds and its protocol is unit-tested, but nobody has run it on the real Mac and tablet yet. Latency numbers in [tablet/DESIGN.md](tablet/DESIGN.md) are estimates.
 
+### Dex Facade — live Effects & Overlays
+
+The Webcam Mixer has an optional, native Dex Facade effect: face-safe animated CRT panels, guided cue stages, a local PNG, pause and immediate hide. It uses the existing mixer output and does not need OBS or another camera service. [Setup and verification contract](docs/DEX-FACADE-INTEGRATION.md).
+
 ### Android device compatibility
 
 DexCast uses one Android app for supported phones and tablets. Its current Android build targets API 35 and has a minimum SDK of 26 (Android 8.0); screen dimensions are negotiated at runtime, and the sender selects a supported HEVC or H.264 encoder. The Samsung Galaxy Tab S6 Wi-Fi (SM-T860, Snapdragon 855, 2560 × 1600) meets the documented platform and device-class requirements and is expected to use the existing screen-share, receive, and remote-control paths. Camera sharing depends on Android camera permission and available camera hardware. **SM-T860 physical installation and operation have not been verified.**

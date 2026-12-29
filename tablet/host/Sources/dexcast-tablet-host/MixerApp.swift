@@ -639,13 +639,14 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         let r = sceneStore.load()
         if let v = r.value {
             if r.source == .previous { Status.emit(["event": "mixer-scene-recovered", "from": "previous", "moved": r.movedCorrupt?.lastPathComponent ?? ""]) }
-            return v
+            return v.forFacadePersistence()
         }
-        if let d = UserDefaults.standard.data(forKey: Self.sceneKey), let s = try? JSONDecoder().decode(MixScene.self, from: d) { return s }
+        if let d = UserDefaults.standard.data(forKey: Self.sceneKey), let s = try? JSONDecoder().decode(MixScene.self, from: d) { return s.forFacadePersistence() }
         return nil
     }
 
-    private func saveScene(_ s: MixScene) {
+    private func saveScene(_ scene: MixScene) {
+        let s = scene.forFacadePersistence()
         do { try sceneStore.save(s) } catch { Status.emit(["event": "mixer-scene-save-failed", "error": error.localizedDescription]) }
         if let d = try? JSONEncoder().encode(s) { UserDefaults.standard.set(d, forKey: Self.sceneKey) }   // older builds still read it
     }
@@ -824,9 +825,43 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             guard let self else { return }
             var overlays = value
             overlays.brbCard?.enabled = self.scene.overlays?.brbCard?.enabled
+            overlays.facade = self.scene.overlays?.facade
             self.scene.overlays = overlays
             self.applyScene()
         }
+    }
+
+    @objc private func editFacade() {
+        guard let window else { return }
+        FacadeSheet().show(in: window, settings: scene.overlays?.facade, isDraft: studio.enabled) { [weak self] settings in
+            guard let self else { return }
+            var overlays = self.scene.overlays ?? MixOverlays()
+            overlays.facade = settings
+            self.scene.overlays = overlays
+            self.applyScene()
+        }
+    }
+
+    @objc private func advanceFacade() {
+        guard var overlays = scene.overlays, var facade = overlays.facade, facade.enabled else { return }
+        facade.advance()
+        overlays.facade = facade
+        scene.overlays = overlays
+        applyScene()
+    }
+
+    @objc private func pauseFacade() {
+        guard var overlays = scene.overlays, var facade = overlays.facade, facade.enabled else { return }
+        facade.paused.toggle()
+        overlays.facade = facade
+        scene.overlays = overlays
+        applyScene()
+    }
+
+    @objc private func hideFacadeNow() {
+        studio.hideFacade()
+        applyScene(recordUndo: false)
+        showNotice("Dex Facade hidden from live output and draft.")
     }
 
     @objc private func toggleBRB() {
@@ -1419,7 +1454,8 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         um.registerUndo(withTarget: self) { $0.restoreForUndo(current, um: um, draft: draft) }
         um.setActionName("Mixer Edit")
         restoringUndo = true
-        scene = s
+        // An ordinary scene undo must not re-arm a session the operator has hidden.
+        scene = current.overlays?.facade?.enabled == true ? s : s.forFacadePersistence()
         applyScene()
         restoringUndo = false
     }
@@ -2368,7 +2404,7 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         let outputItem = item("Pause Zoom output", #selector(toggleZoomOutput), target: self)
         outputItem.toolTip = "Pause or resume sending the mixer picture to Zoom"
         zoomOutputItem = outputItem
-        let editOverlaysItem = item("Overlays & BRB…", #selector(editOverlays), target: self)
+        let editOverlaysItem = item("Effects & Overlays: Static & BRB…", #selector(editOverlays), target: self)
         editOverlaysItem.toolTip = "Edit the lower third, watermark, and Be Right Back card"
         let brb = item("Be Right Back", #selector(toggleBRB), "b", [.command, .option], target: self)
         brb.toolTip = "Cover or restore the live picture while cameras stay connected"
@@ -2396,7 +2432,12 @@ final class MixerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             item("Add Marker", #selector(addStudioMarker), "m", [.command, .control], target: self),
             item("Add Named Marker…", #selector(addNamedStudioMarker), "m", [.command, .control, .shift], target: self),
             item("Recordings…", #selector(showRecordingBrowser), target: self),
-            .separator(), editOverlaysItem, brb, outputItem,
+            .separator(), editOverlaysItem,
+            item("Dex Facade…", #selector(editFacade), target: self),
+            item("Advance Facade stage", #selector(advanceFacade), target: self),
+            item("Pause / resume Facade", #selector(pauseFacade), target: self),
+            item("Hide Facade now", #selector(hideFacadeNow), "e", [.command, .option], target: self),
+            brb, outputItem,
         ])
         let scenesRoot = NSMenuItem(title: "Scenes", action: nil, keyEquivalent: "")
         let scenesMenu = NSMenu(title: "Scenes")
@@ -3183,7 +3224,7 @@ extension MixerAppDelegate: NSMenuDelegate {
 
     /// Puts `target` into the editor (the draft in Studio Mode, else live). Missing sources ask for a replacement first.
     private func switchScene(to target: MixScene, name: String) {
-        var t = target
+        var t = target.forFacadePersistence()
         // Keep the current break-card state: a scene switch never turns Be Right Back on or off.
         let brbOn = scene.overlays?.brbCard?.enabled == true
         if brbOn {
@@ -3567,10 +3608,10 @@ extension MixerAppDelegate: NSMenuDelegate {
         let avail = availableSources
         for case let b as NSButton in sceneStrip.arrangedSubviews {
             guard let id = b.identifier?.rawValue, let sc = all.first(where: { $0.id == id }) else { continue }
-            var comparison = studio.liveScene
+            var comparison = studio.liveScene.forFacadePersistence()
             comparison.overlays?.brbCard?.enabled = nil
             let isLive = sc.scene == comparison
-            comparison = studio.draftScene
+            comparison = studio.draftScene.forFacadePersistence()
             comparison.overlays?.brbCard?.enabled = nil
             let isDraft = studio.enabled && id == shelfSelection && sc.scene == comparison
             let missing = SourceReplacement.missing(sc.scene, available: avail)
@@ -3595,7 +3636,7 @@ extension MixerAppDelegate: NSMenuDelegate {
         }
         if !studio.enabled { toggleStudio() }
         guard studio.enabled else { return }
-        var t = saved.scene
+        var t = saved.scene.forFacadePersistence()
         if studio.liveScene.overlays?.brbCard?.enabled == true {
             var o = t.overlays ?? MixOverlays()
             var card = o.brbCard ?? studio.liveScene.overlays?.brbCard ?? MixOverlays.BRBCard()
@@ -5509,6 +5550,31 @@ enum MixerSelfTest {
         overlayScene.overlays?.brbCard?.enabled = nil
         e.setScene(overlayScene, now: 208)
         expect("camera picture returns after Be Right Back", e.render(e.compose(now: 208) { frames[$0] }), [(960, 540, red)])
+
+        // Dex Facade: real synthetic compositor proof, not just a protocol or UI assertion.
+        var facadeScene = c
+        facadeScene.overlays = MixOverlays(facade: .init(enabled: true, stage: .mainLoop))
+        e.setScene(facadeScene, now: 210)
+        if let fx = e.render(e.compose(now: 210) { frames[$0] }) {
+            let edge = pixel(fx, 100, 100)
+            check("Facade draws a peripheral panel over camera pixels", edge.r < 200)
+            check("Face-safe Facade preserves the center", near(pixel(fx, 960, 540), red))
+        } else { check("Facade renders", false) }
+        facadeScene.overlays?.brbCard = .init(headline: "Be right back", enabled: true)
+        e.setScene(facadeScene, now: 211)
+        if let card = e.render(e.compose(now: 211) { frames[$0] }) {
+            let p = pixel(card, 100, 100)
+            check("BRB takes priority over Facade", p.r < 45 && p.b > 15)
+        } else { check("BRB with Facade renders", false) }
+        facadeScene.overlays?.brbCard?.enabled = nil
+        e.setScene(facadeScene, now: 212)
+        _ = e.render(e.compose(now: 212) { frames[$0] })
+        facadeScene.overlays?.facade?.enabled = false
+        facadeScene.transition = .fade
+        e.setScene(facadeScene, now: 213, take: true)
+        check("Hide Facade cancels stale output fade", !e.fading)
+        expect("Hide Facade restores camera immediately", e.render(e.compose(now: 213) { frames[$0] }),
+               [(960, 540, red), (100, 100, red)])
 
         // Throughput (2x2, all four inputs).
         let start = CACurrentMediaTime()

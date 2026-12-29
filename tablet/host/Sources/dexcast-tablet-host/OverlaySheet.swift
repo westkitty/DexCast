@@ -17,7 +17,7 @@ final class OverlaySheet: NSObject {
     private var pngPath: String?
 
     func show(in window: NSWindow, overlays: MixOverlays?, completion: @escaping (MixOverlays) -> Void) {
-        alert.messageText = "Overlays & BRB"
+        alert.messageText = "Effects & Overlays · Static & BRB"
         alert.addButton(withTitle: "Apply")
         alert.addButton(withTitle: "Cancel")
 
@@ -76,7 +76,7 @@ final class OverlaySheet: NSObject {
                                       opacity: self.opacity.doubleValue, scale: self.scale.doubleValue)
             }
             completion(MixOverlays(lowerThird: lower, watermark: watermark, brbCard: .init(
-                headline: self.value(self.headline), subtext: self.value(self.subtext), enabled: overlays?.brbCard?.enabled)))
+                headline: self.value(self.headline), subtext: self.value(self.subtext), enabled: overlays?.brbCard?.enabled), facade: overlays?.facade))
         }
     }
 
