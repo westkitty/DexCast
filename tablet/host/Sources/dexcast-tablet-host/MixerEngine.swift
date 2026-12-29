@@ -14,6 +14,7 @@ final class MixerEngine {
     let height = MixGeometry.outputHeight
     private let ctx: CIContext
     private lazy var overlays = MixerOverlays(width: width, height: height)
+    private lazy var facade = FacadeRenderer(width: width, height: height)
     private var pool: CVPixelBufferPool?
     private let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
     private(set) var scene = MixScene()
@@ -46,11 +47,13 @@ final class MixerEngine {
 
     /// New layout/slots/program. Fades from the frame on air when the scene's transition is Fade.
     func setScene(_ next: MixScene, now: CFTimeInterval, take: Bool = false) {
-        let fade = take ? next.transition == .fade && scene != next : scene.shouldFade(to: next)
+        let facadeHidden = scene.overlays?.facade?.enabled == true &&
+            (next.overlays?.facade?.enabled != true || next.overlays?.brbCard?.enabled == true)
+        let fade = !facadeHidden && (take ? next.transition == .fade && scene != next : scene.shouldFade(to: next))
         if fade, let last = lastRendered {
             fadeFrom = last
             fadeStart = now
-        } else if next.transition == .cut {
+        } else if next.transition == .cut || facadeHidden {
             fadeFrom = nil
         }
         for slot in next.slots.indices {
@@ -93,6 +96,9 @@ final class MixerEngine {
             case .rect: img = placed.composited(over: img)
             case .diagonalA, .diagonalB: img = blendDiagonal(placed, over: img, sideA: tile.clip == .diagonalA)
             }
+        }
+        if let effect = facade.image(scene.overlays?.facade, now: now, covered: scene.overlays?.brbCard?.enabled == true) {
+            img = effect.composited(over: img).cropped(to: canvas)
         }
         img = overlays.composite(scene.overlays, over: img)
         if let from = fadeFrom {

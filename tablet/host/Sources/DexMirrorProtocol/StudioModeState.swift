@@ -40,5 +40,11 @@ public struct StudioModeState: Equatable {
         update(&draftScene)
     }
 
+    /// Operator safety action: disarm both staged and on-air effects immediately.
+    public mutating func hideFacade() {
+        liveScene = liveScene.forFacadePersistence()
+        draftScene = draftScene.forFacadePersistence()
+    }
+
     public mutating func discardDraft() { draftScene = liveScene }
 }
